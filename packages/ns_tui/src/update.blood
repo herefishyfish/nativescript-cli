@@ -1,0 +1,369 @@
+namespace ns.tui.update
+
+priv fn clamp_index(cur: u64, delta: i64, len: u64) -> u64 {
+    if len == 0 { return 0 }
+    if delta < 0 {
+        let back = (0i64 - delta).to_u64()
+        if back >= cur { 0 } else { cur - back }
+    } else {
+        let next = cur + delta.to_u64()
+        if next >= len { len - 1 } else { next }
+    }
+}
+
+priv fn pop_last_utf8_char(s: str) -> str {
+    if s.is_empty() { return "" }
+    let cut = s.floor_char_boundary(s.len() - 1)
+    let prefix: view str = s[0..cut]
+    prefix.to_owned()
+}
+
+priv fn append_ascii_code(s: str, code: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_byte(code.to_u8())
+    b.to_str() ?? s.clone()
+}
+
+priv fn apply_progress_event(mut state: ns.tui.state.TuiState, ev: ns.core.progress.ProgressEvent) {
+    match ev {
+        .StageStart { stage, detail } => {
+            state.active_stage = stage.clone()
+            let line = if detail.is_empty() {
+                "Stage: $stage"
+            } else {
+                "Stage: $stage - $detail"
+            }
+            state.push_log("stage", .Info, line)
+        }
+        .StageDone { stage, elapsed_ms, ok } => {
+            state.active_stage = stage.clone()
+            if ok {
+                state.progress_permille = 1000u16
+                state.push_log("stage", .Success, "$stage completed (${elapsed_ms}ms)")
+            } else {
+                state.push_log("stage", .Error, "$stage failed (${elapsed_ms}ms)")
+            }
+        }
+        .LogLine { source, level, text } => {
+            state.push_log(source, level, text)
+        }
+        .Percent { stage, current, total } => {
+            state.active_stage = stage.clone()
+            if total > 0 {
+                let scaled = (current * 1000) / total
+                state.progress_permille = if scaled > 1000 { 1000u16 } else { scaled.to_u16() }
+            }
+        }
+        .Artifact { platform, path } => {
+            state.push_log("artifact", .Success, "[$platform] $path")
+        }
+    }
+}
+
+/// Pure deterministic Elm state transition. Never performs I/O; queues side effects in `state.pending_actions`.
+pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -> tui.Action {
+    match msg {
+        .SwitchTab(tab) => {
+            state.active_tab = tab
+            state.toast = .None
+            .Redraw
+        }
+        .TogglePalette => {
+            state.palette_open = !state.palette_open
+            if state.palette_open {
+                state.palette_query = ""
+                state.palette_selected = 0
+                state.refilter_palette()
+            }
+            .Redraw
+        }
+        .ClosePalette => {
+            state.palette_open = false
+            .Redraw
+        }
+        .PaletteSetQuery(q) => {
+            state.palette_query = q.clone()
+            state.palette_selected = 0
+            state.refilter_palette()
+            .Redraw
+        }
+        .PaletteMove(delta) => {
+            state.palette_selected = clamp_index(state.palette_selected, delta, state.palette_filtered.len())
+            .Redraw
+        }
+        .PaletteSelectIndex(idx) => {
+            if idx < state.palette_filtered.len() {
+                state.palette_selected = idx
+                return update(mut state, .PaletteExecute)
+            }
+            .None
+        }
+        .PaletteExecute => {
+            if state.palette_filtered.get_view(state.palette_selected) is .Some(spec_idx_view) {
+                let spec_idx = spec_idx_view.to_owned()
+                if state.palette_command_ids.get_view(spec_idx) is .Some(cid_view) {
+                    let cid = cid_view.to_owned()
+                    state.palette_open = false
+                    if cid == "tui" || cid == "start" {
+                        state.toast = .Some("Already running NativeScript TUI")
+                        return .Redraw
+                    }
+                    return update(mut state, .RunCommand { command_id: move cid, args: [] })
+                }
+            }
+            state.palette_open = false
+            .Redraw
+        }
+        .ListMove(delta) => {
+            let len = state.current_list_len()
+            let next = clamp_index(state.selected_row(), delta, len)
+            state.set_selected_row(next)
+            .Redraw
+        }
+        .ScrollLogs(delta) => {
+            if delta < 0 {
+                state.follow_tail = false
+                state.log_vlist.set_follow_tail(false, state.log_viewport_h)
+            }
+            state.log_vlist.scroll_by(delta, state.log_viewport_h)
+            let vr = state.log_vlist.visible_range(state.log_viewport_h, 2)
+            if vr.at_bottom && delta > 0 {
+                state.follow_tail = true
+                state.log_vlist.set_follow_tail(true, state.log_viewport_h)
+            }
+            .Redraw
+        }
+        .ToggleFollowTail => {
+            state.follow_tail = !state.follow_tail
+            state.log_vlist.set_follow_tail(state.follow_tail, state.log_viewport_h)
+            .Redraw
+        }
+        .ClearLogs => {
+            state.logs = []
+            state.log_vlist.clear()
+            state.follow_tail = true
+            state.log_vlist.set_follow_tail(true, state.log_viewport_h)
+            .Redraw
+        }
+        .RunCommand { command_id, args } => {
+            state.active_tab = .Runner
+            state.active_command = .Some(command_id.clone())
+            state.active_stage = "starting"
+            state.progress_permille = 0u16
+            state.last_exit_code = .None
+            state.toast = .None
+            state.push_log("cmd", .Info, "Running `$command_id`...")
+            state.pending_actions.push(.RunCommand {
+                command_id: command_id.clone(),
+                args: args.clone(),
+            })
+            .Redraw
+        }
+        .LogEvent(ev) => {
+            apply_progress_event(mut state, ev)
+            .Redraw
+        }
+        .CommandStarted { command_id } => {
+            state.active_command = .Some(command_id.clone())
+            state.progress_permille = 0u16
+            state.last_exit_code = .None
+            .Redraw
+        }
+        .CommandFinished { command_id, exit_code, summary } => {
+            state.active_command = .None
+            state.last_exit_code = .Some(exit_code)
+            state.progress_permille = if exit_code == 0u8 { 1000u16 } else { state.progress_permille }
+            let lvl: ns.core.progress.ProgressLevel = if exit_code == 0u8 { .Success } else { .Error }
+            let msg_text = if summary.is_empty() {
+                "Command `$command_id` finished (exit $exit_code)"
+            } else {
+                "Command `$command_id` finished (exit $exit_code): $summary"
+            }
+            state.push_log("cmd", lvl, msg_text)
+            if exit_code != 0u8 {
+                state.toast = .Some("`$command_id` exited with code $exit_code")
+            }
+            .Redraw
+        }
+        .ProjectLoaded(snap) => {
+            state.project_dir = .Some(snap.project_dir.clone())
+            state.project = .Some(snap.clone())
+            .Redraw
+        }
+        .DevicesLoaded(devs) => {
+            state.devices = devs.clone()
+            .Redraw
+        }
+        .PluginsLoaded(rep) => {
+            state.plugins = .Some(rep.clone())
+            .Redraw
+        }
+        .HooksLoaded(hs) => {
+            state.hooks = hs.clone()
+            .Redraw
+        }
+        .HookVerifyLoaded(res) => {
+            state.hook_verify = .Some(res.clone())
+            .Redraw
+        }
+        .FontsLoaded(fs) => {
+            state.fonts = fs.clone()
+            .Redraw
+        }
+        .DoctorLoaded(rep) => {
+            state.doctor = .Some(rep.clone())
+            .Redraw
+        }
+        .RefreshAll => {
+            state.toast = .Some("Refreshing project, devices, plugins, hooks, fonts & doctor...")
+            state.pending_actions.push(.RefreshAll)
+            .Redraw
+        }
+        .RefreshDevices => {
+            state.toast = .Some("Refreshing devices...")
+            state.pending_actions.push(.RefreshDevices)
+            .Redraw
+        }
+        .RefreshDoctor => {
+            state.toast = .Some("Running doctor diagnostics...")
+            state.pending_actions.push(.RefreshDoctor)
+            .Redraw
+        }
+        .RefreshPluginsHooks => {
+            state.toast = .Some("Refreshing plugins & hooks...")
+            state.pending_actions.push(.RefreshPluginsHooks)
+            .Redraw
+        }
+        .SetToast(msg_text) => {
+            state.toast = .Some(msg_text.clone())
+            .Redraw
+        }
+        .ClearToast => {
+            state.toast = .None
+            .Redraw
+        }
+        .Quit => {
+            state.user_quit = true
+            .Quit
+        }
+    }
+}
+
+/// Pure terminal event mapper driving `update()`.
+pub fn handle_event(mut state: ns.tui.state.TuiState, ev: terminal.Event, raw: [u8]) -> tui.Action {
+    match ev {
+        .Resize { rows, .. } => {
+            let vp = if rows > 10 { (rows - 10).to_i64() } else { 4i64 }
+            state.log_viewport_h = vp
+            if state.follow_tail {
+                state.log_vlist.set_follow_tail(true, vp)
+            }
+            .Redraw
+        }
+        .Paste { span } => {
+            if state.palette_open {
+                let start = span.off.to_u64()
+                let end_ex = start + span.len.to_u64()
+                if end_ex <= raw.len() {
+                    let pasted = std.text.from_utf8_lossy(raw[start..end_ex])
+                    let clean = ns.tui.state.strip_ansi_str(pasted).replace("\r", "").replace("\n", "")
+                    let next_q = "${state.palette_query}$clean"
+                    return update(mut state, .PaletteSetQuery(move next_q))
+                }
+            }
+            .None
+        }
+        .Key { code, mods, kind, .. } if kind != terminal.KEY_RELEASE => {
+            let has_ctrl = (mods & terminal.MOD_CTRL) != 0
+            let has_alt = (mods & terminal.MOD_ALT) != 0
+            let has_shift = (mods & terminal.MOD_SHIFT) != 0
+
+            if has_ctrl && (code == 'c' || code == 'C') {
+                return update(mut state, .Quit)
+            }
+            if has_ctrl && (code == 'p' || code == 'P') {
+                return update(mut state, .TogglePalette)
+            }
+
+            if state.palette_open {
+                if code == terminal.KEY_ESCAPE {
+                    return update(mut state, .ClosePalette)
+                }
+                if code == terminal.KEY_ENTER {
+                    return update(mut state, .PaletteExecute)
+                }
+                if code == terminal.KEY_UP {
+                    return update(mut state, .PaletteMove(-1))
+                }
+                if code == terminal.KEY_DOWN {
+                    return update(mut state, .PaletteMove(1))
+                }
+                if code == terminal.KEY_BACKSPACE {
+                    let next_q = pop_last_utf8_char(state.palette_query)
+                    return update(mut state, .PaletteSetQuery(move next_q))
+                }
+                if !has_ctrl && !has_alt && code >= 32 && code <= 126 {
+                    let next_q = append_ascii_code(state.palette_query, code)
+                    return update(mut state, .PaletteSetQuery(move next_q))
+                }
+                return .None
+            }
+
+            // Palette closed: global & tab navigation
+            if !has_ctrl && !has_alt {
+                if code == 'q' {
+                    return update(mut state, .Quit)
+                }
+                if code == '1' { return update(mut state, .SwitchTab(.Overview)) }
+                if code == '2' { return update(mut state, .SwitchTab(.Runner)) }
+                if code == '3' { return update(mut state, .SwitchTab(.Devices)) }
+                if code == '4' { return update(mut state, .SwitchTab(.PluginsHooks)) }
+                if code == '5' { return update(mut state, .SwitchTab(.ConfigFonts)) }
+                if code == '6' { return update(mut state, .SwitchTab(.Doctor)) }
+                if code == terminal.KEY_TAB {
+                    let next_tab = if has_shift { state.active_tab.prev() } else { state.active_tab.next() }
+                    return update(mut state, .SwitchTab(next_tab))
+                }
+                if code == 'j' || code == terminal.KEY_DOWN {
+                    return match state.active_tab {
+                        .Runner => update(mut state, .ScrollLogs(1))
+                        _ => update(mut state, .ListMove(1))
+                    }
+                }
+                if code == 'k' || code == terminal.KEY_UP {
+                    return match state.active_tab {
+                        .Runner => update(mut state, .ScrollLogs(-1))
+                        _ => update(mut state, .ListMove(-1))
+                    }
+                }
+                if code == terminal.KEY_PAGE_DOWN {
+                    return match state.active_tab {
+                        .Runner => update(mut state, .ScrollLogs(10))
+                        _ => update(mut state, .ListMove(5))
+                    }
+                }
+                if code == terminal.KEY_PAGE_UP {
+                    return match state.active_tab {
+                        .Runner => update(mut state, .ScrollLogs(-10))
+                        _ => update(mut state, .ListMove(-5))
+                    }
+                }
+                if code == 'f' {
+                    return update(mut state, .ToggleFollowTail)
+                }
+                if code == 'c' {
+                    return update(mut state, .ClearLogs)
+                }
+                if code == 'r' {
+                    return update(mut state, .RefreshAll)
+                }
+                if code == terminal.KEY_ESCAPE {
+                    return update(mut state, .ClearToast)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}

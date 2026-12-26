@@ -1,0 +1,349 @@
+namespace ns.tui.tests
+
+priv fn sample_state() -> ns.tui.state.TuiState {
+    let s = ns.tui.state.TuiState.new(.Some("/workspace/demo-app"), .Overview)
+    let cfg = ns.core.config.NativeScriptConfig {
+        id: "org.nativescript.demo",
+        app_path: "src",
+        app_resources_path: "App_Resources",
+        build_path: "platforms",
+        bundler: "vite",
+        source_kind: .NativeStaticTs,
+        source_file: .Some("nativescript.config.ts"),
+    }
+    cfg.android.v8_flags = .Some("--expose_gc")
+    cfg.custom_blocks_raw_json.insert("windows", "{\"arch\":\"x64\"}")
+
+    let snap = ns.core.ports.ProjectSnapshot {
+        project_dir: "/workspace/demo-app",
+        name: "demo-app",
+        version: "1.2.3",
+        framework: .Angular,
+        config: move cfg,
+        core_version: .Some("9.0.1"),
+        bundler_version: .Some("1.0.0"),
+        platforms: [
+            ns.core.ports.InstalledPlatformSummary {
+                platform: .Android,
+                runtime_package: "@nativescript/android",
+                runtime_version: .Some("9.0.0"),
+                prepared: true,
+                platform_dir: "/workspace/demo-app/platforms/android",
+            },
+            ns.core.ports.InstalledPlatformSummary {
+                platform: .Ios,
+                runtime_package: "@nativescript/ios",
+                runtime_version: .Some("9.0.0"),
+                prepared: false,
+                platform_dir: "/workspace/demo-app/platforms/ios",
+            },
+        ],
+    }
+    let _ = ns.tui.update.update(mut s, .ProjectLoaded(move snap))
+
+    let _ = ns.tui.update.update(mut s, .DevicesLoaded([
+        ns.core.ports.DeviceInfo {
+            id: "emulator-5554",
+            name: "Pixel_8_API_35",
+            platform: .Android,
+            os_version: "15",
+            is_emulator: true,
+            state: .EmulatorRunning,
+        },
+        ns.core.ports.DeviceInfo {
+            id: "R3CW10ABC",
+            name: "Galaxy S24",
+            platform: .Android,
+            os_version: "14",
+            is_emulator: false,
+            state: .Connected,
+        },
+    ]))
+
+    let _ = ns.tui.update.update(mut s, .PluginsLoaded(ns.core.plugins.PluginScanReport {
+        included: [
+            ns.core.plugins.PluginPackageInfo {
+                name: "@nativescript/core",
+                version: "9.0.1",
+                package_dir: "node_modules/@nativescript/core",
+                is_ns_plugin: true,
+                has_android_native: true,
+                has_ios_native: true,
+            },
+        ],
+        excluded_by_config: [
+            ns.core.plugins.PluginPackageInfo {
+                name: "@nativescript/unused",
+                version: "1.0.0",
+                package_dir: "node_modules/@nativescript/unused",
+                is_ns_plugin: true,
+            },
+        ],
+    }))
+
+    let _ = ns.tui.update.update(mut s, .HooksLoaded([
+        ns.core.ports.DiscoveredHook {
+            hook_type: "before-prepare",
+            name: "check-env.js",
+            full_path: "/workspace/demo-app/hooks/before-prepare/check-env.js",
+            source: "project",
+            sha256: "abcdef0123456789abcdef0123456789",
+        },
+    ]))
+
+    let _ = ns.tui.update.update(mut s, .HookVerifyLoaded(ns.core.ports.HookVerifyResult {
+        ok: true,
+        matched: 1,
+    }))
+
+    let _ = ns.tui.update.update(mut s, .FontsLoaded([
+        ns.core.ports.FontEntry {
+            file_name: "Inter-Bold.ttf",
+            full_path: "/workspace/demo-app/src/fonts/Inter-Bold.ttf",
+            font_family: "Inter",
+            font_subfamily: "Bold",
+            css_weight: 700u32,
+            format: "ttf",
+        },
+    ]))
+
+    let _ = ns.tui.update.update(mut s, .DoctorLoaded(ns.core.ports.DoctorReport {
+        host_os: .Windows,
+        cli_version: ns.core.model.CLI_VERSION,
+        checks: [
+            ns.core.ports.DoctorCheckResult {
+                id: "node",
+                category: "Core",
+                title: "Node.js",
+                status: .Pass,
+                detail: "v22.12.0",
+            },
+            ns.core.ports.DoctorCheckResult {
+                id: "android-sdk",
+                category: "Android",
+                title: "Android SDK",
+                status: .Warn,
+                detail: "Build-tools 35 recommended",
+                remediation: .Some("Install Android SDK Build-Tools 35"),
+            },
+        ],
+    }))
+
+    s
+}
+
+test "tui renders all 6 tabs at 120x40 and 80x24" {
+    let state = sample_state()
+    let app_lg = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 40u16)
+    let app_sm = tui.TestApp.new<ns.tui.state.TuiMsg>(80u16, 24u16)
+
+    // 1. Overview
+    let _ = app_lg.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    assert app_lg.contains("NativeScript")
+    assert app_lg.contains("demo-app")
+    assert app_lg.contains("org.nativescript.demo")
+    assert app_lg.contains("Angular")
+    assert app_lg.contains("@nativescript/android")
+    let _ = app_sm.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    assert app_sm.contains("demo-app")
+
+    // 2. Runner
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: '2', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.active_tab == .Runner
+    let _ = app_lg.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    assert app_lg.contains("Follow: ON")
+    let _ = app_sm.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    assert app_sm.contains("Clear Logs")
+
+    // 3. Devices
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: '3', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.active_tab == .Devices
+    let _ = app_lg.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    assert app_lg.contains("Pixel_8_API_35")
+    assert app_lg.contains("EmulatorRunning")
+    assert app_lg.contains("Galaxy S24")
+    let _ = app_sm.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    assert app_sm.contains("Devices")
+
+    // 4. Plugins & Hooks
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: '4', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.active_tab == .PluginsHooks
+    let _ = app_lg.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    assert app_lg.contains("@nativescript/core")
+    assert app_lg.contains("check-env.js")
+    assert app_lg.contains("Verified OK")
+    let _ = app_sm.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    assert app_sm.contains("Plugins")
+
+    // 5. Config & Fonts
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: '5', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.active_tab == .ConfigFonts
+    let _ = app_lg.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    assert app_lg.contains("nativescript.config")
+    assert app_lg.contains("--expose_gc")
+    assert app_lg.contains("windows:")
+    assert app_lg.contains("Inter-Bold.ttf")
+    assert app_lg.contains("font-family: 'Inter'")
+    let _ = app_sm.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    assert app_sm.contains("Fonts")
+
+    // 6. Doctor
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: '6', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.active_tab == .Doctor
+    let _ = app_lg.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    assert app_lg.contains("Node.js")
+    assert app_lg.contains("PASS")
+    assert app_lg.contains("Android SDK")
+    assert app_lg.contains("Install Android SDK Build-Tools 35")
+    let _ = app_sm.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    assert app_sm.contains("Doctor")
+}
+
+test "ctrl+p command palette fuzzy filters all 110 commands and executes selection" {
+    let state = sample_state()
+    assert state.palette_specs.len() == 110
+
+    // Open with Ctrl+P
+    let act = ns.tui.update.handle_event(mut state, .Key { code: 'p', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+    assert act is .Redraw
+    assert state.palette_open
+
+    // Type "bld"
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'b', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'l', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'd', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.palette_query == "bld"
+    assert !state.palette_filtered.is_empty()
+
+    // Confirm "build android" is matched
+    let found_build_android = false
+    for idx in state.palette_filtered {
+        if state.palette_specs[idx].title == "build android" {
+            found_build_android = true
+        }
+    }
+    assert found_build_android
+
+    // Render palette overlay
+    let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 40u16)
+    let _ = app.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    assert app.contains("Command Palette")
+    assert app.contains("build android")
+
+    // Press Enter -> closes palette, switches to Runner, queues PendingAction.RunCommand
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert !state.palette_open
+    assert state.active_tab == .Runner
+    let pending = state.drain_pending_actions()
+    assert pending.len() == 1
+    assert pending[0] is .RunCommand { .. }
+}
+
+test "ansi log stripping, vlist scroll, follow-tail toggle, and clear logs" {
+    let state = ns.tui.state.TuiState.new(.None, .Runner)
+    assert state.follow_tail
+
+    // Feed ANSI-colored progress log lines
+    for i in 0..30u64 {
+        let _ = ns.tui.update.update(mut state, .LogEvent(.LogLine {
+            source: "gradle",
+            level: .Info,
+            text: "\x1b[32mTask :app:step_$i OK\x1b[0m",
+        }))
+    }
+    assert state.logs.len() == 31
+    assert state.logs[30].text == "Task :app:step_29 OK"
+    assert !terminal.has_term_hazard(state.logs[30].text)
+
+    // Scroll up disables follow-tail
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'k', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert !state.follow_tail
+
+    // Toggle follow-tail back on with 'f'
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'f', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.follow_tail
+
+    // Progress event updates permille
+    let _ = ns.tui.update.update(mut state, .LogEvent(.Percent { stage: "gradle", current: 1, total: 2 }))
+    assert state.progress_permille == 500u16
+
+    // Clear logs with 'c'
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'c', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.logs.is_empty()
+}
+
+test "keyboard navigation tab cycle, list selection, refresh, and quit" {
+    let state = sample_state()
+    assert state.active_tab == .Overview
+
+    // Tab cycles forward, Shift+Tab cycles backward
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: terminal.KEY_TAB, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.active_tab == .Runner
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }, b"")
+    assert state.active_tab == .Overview
+
+    // Move selection in Devices tab
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: '3', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.selected_row() == 0
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'j', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.selected_row() == 1
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'k', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.selected_row() == 0
+
+    // 'r' queues RefreshAll
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'r', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    let acts = state.drain_pending_actions()
+    assert acts.len() == 1
+    assert acts[0] is .RefreshAll
+
+    // 'q' returns Quit and marks user_quit
+    let quit_act = ns.tui.update.handle_event(mut state, .Key { code: 'q', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert quit_act is .Quit
+    assert state.user_quit
+}
+
+test "palette backspace, esc, resize, toast dismiss, and ChannelProgressSink bridge" {
+    let state = sample_state()
+
+    // Open palette, type "xy", backspace to "x", then Esc closes without queuing command
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'p', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'x', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'y', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.palette_query == "xy"
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: terminal.KEY_BACKSPACE, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.palette_query == "x"
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert !state.palette_open
+    assert state.drain_pending_actions().is_empty()
+
+    // Resize updates log viewport height
+    let _ = ns.tui.update.handle_event(mut state, .Resize { cols: 100u32, rows: 35u32, width: 0u32, height: 0u32, inband: false }, b"")
+    assert state.log_viewport_h == 25i64
+
+    // Nonzero command finish sets toast, Esc clears it
+    let _ = ns.tui.update.update(mut state, .CommandFinished { command_id: "build|android", exit_code: 2u8, summary: "gradle failed" })
+    assert state.toast is .Some(_)
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.toast is .None
+
+    // ChannelProgressSink forwards ProgressEvent into Channel<TuiMsg>
+    let ch: std.sync.Channel<ns.tui.state.TuiMsg> = std.sync.Channel.new(16)
+    let sink = ch.sink()
+    provide { ns.tui.app.ChannelProgressSink(move sink) } {
+        ns.core.progress.ProgressSink.emit(.StageStart { stage: "prepare", detail: "android" })
+        ns.core.progress.ProgressSink.emit(.Artifact { platform: "android", path: "app-debug.apk" })
+    }
+    let received: u64 = 0
+    loop {
+        match ch.try_recv() {
+            .Ok(m) => {
+                received += 1
+                let _ = ns.tui.update.update(mut state, move m)
+            }
+            .Err(_) => break
+        }
+    }
+    std.sync.Channel.release(move ch)
+    assert received == 2
+    assert state.active_stage == "prepare"
+}

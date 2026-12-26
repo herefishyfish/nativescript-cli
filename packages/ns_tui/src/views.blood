@@ -1,0 +1,237 @@
+namespace ns.tui.views
+
+priv fn config_source_label(kind: ns.core.config.ConfigSourceKind) -> str {
+    match kind {
+        .NativeStaticTs => "Static TS"
+        .NativeStaticJs => "Static JS"
+        .NodeDynamicEval => "Dynamic Node"
+        .LegacyNsConfigJson => "nsconfig.json"
+        .LegacyPackageJson => "package.json"
+        .DefaultInferred => "Inferred"
+    }
+}
+
+priv fn render_header(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.state.TuiMsg>) {
+    let theme = v.theme()
+    v.row(tui.Box {
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        background: theme.raised,
+        justify: .SpaceBetween,
+        padding: tui.Insets.x(1),
+    }) { v =>
+        v.row(tui.Box { gap: 1 }) { v =>
+            v.badge("NativeScript", tui.Style { foreground: theme.accent.foreground, bold: true })
+            v.text(ns.core.model.CLI_VERSION, tui.TextOptions { foreground: theme.quiet.foreground })
+            match state.project {
+                .Some(snap) => {
+                    v.text("|", tui.TextOptions { foreground: theme.faint.foreground })
+                    v.text_untrusted(snap.name, tui.TextOptions { bold: true, foreground: theme.title.foreground })
+                    if !snap.config.id.is_empty() {
+                        v.text_untrusted("(${snap.config.id})", tui.TextOptions { foreground: theme.quiet.foreground })
+                    }
+                    v.badge(snap.framework.label(), tui.Style { foreground: theme.ok.foreground })
+                    v.badge(config_source_label(snap.config.source_kind), tui.Style { foreground: theme.link.foreground })
+                }
+                .None => {
+                    v.text("|", tui.TextOptions { foreground: theme.faint.foreground })
+                    v.text("No project detected", tui.TextOptions { foreground: theme.warn.foreground })
+                }
+            }
+        }
+        v.button(
+            "hdr-palette",
+            "Ctrl+P Palette",
+            .TogglePalette,
+            tui.ButtonOptions { foreground: theme.accent.foreground, bold: true },
+        )
+    }
+}
+
+priv fn render_tab_bar(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.state.TuiMsg>) {
+    let theme = v.theme()
+    let tabs: [ns.tui.state.TuiTab; 6] = [
+        .Overview,
+        .Runner,
+        .Devices,
+        .PluginsHooks,
+        .ConfigFonts,
+        .Doctor,
+    ]
+    v.row(tui.Box {
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        background: theme.sunken,
+        gap: 1,
+        padding: tui.Insets.x(1),
+    }) { v =>
+        for i in 0..6u64 {
+            let tab = tabs[i]
+            let is_active = state.active_tab == tab
+            let num = i + 1
+            let title = if is_active {
+                "[$num:${tab.label()}]"
+            } else {
+                "$num:${tab.label()}"
+            }
+            let opts = if is_active {
+                tui.ButtonOptions {
+                    foreground: theme.accent.foreground,
+                    background: theme.selected,
+                    bold: true,
+                }
+            } else {
+                tui.ButtonOptions {
+                    foreground: theme.quiet.foreground,
+                }
+            }
+            v.button("tab-$num", title, .SwitchTab(tab), opts)
+        }
+    }
+}
+
+priv fn render_footer(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.state.TuiMsg>) {
+    let theme = v.theme()
+    if state.toast is .Some(toast_msg) {
+        v.row(tui.Box {
+            width: .Fill,
+            height: .Fixed { cells: 1 },
+            background: theme.raised,
+            justify: .SpaceBetween,
+            padding: tui.Insets.x(1),
+        }) { v =>
+            v.text_untrusted("Notice: $toast_msg", tui.TextOptions { foreground: theme.warn.foreground, bold: true })
+            v.button("toast-dismiss", "[Esc] Dismiss", .ClearToast, tui.ButtonOptions { foreground: theme.quiet.foreground })
+        }
+    }
+
+    v.row(tui.Box {
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        background: theme.sunken,
+        justify: .SpaceBetween,
+        padding: tui.Insets.x(1),
+    }) { v =>
+        let status = match state.active_command {
+            .Some(cmd) => "Running: $cmd (${state.active_stage})"
+            .None => match state.last_exit_code {
+                .Some(0u8) => "Ready (last exit: 0)"
+                .Some(code) => "Last exit: $code"
+                .None => "Ready"
+            }
+        }
+        v.text_untrusted(status, tui.TextOptions { foreground: theme.quiet.foreground })
+        v.text("1-6:Tabs  Tab:Next  j/k:Nav  Ctrl+P:Palette  r:Refresh  q:Quit", tui.TextOptions { foreground: theme.faint.foreground })
+    }
+}
+
+priv fn render_palette_overlay(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.state.TuiMsg>) {
+    let theme = v.theme()
+    v.overlay("cmd-palette", tui.Overlay {
+        width: .Percent { percent: 75 },
+        height: .Fixed { cells: 18 },
+        background: theme.overlay,
+        border: .Rounded,
+        border_color: theme.border_focus,
+        padding: tui.Insets.all(1),
+        gap: 1,
+        anchor: .TopCenter,
+        offset_y: 2i16,
+        backdrop: true,
+        trap_focus: true,
+    }) { v =>
+        v.on_backdrop_click(.ClosePalette)
+        v.row(tui.Box { width: .Fill, justify: .SpaceBetween }) { v =>
+            v.text("Command Palette (${state.palette_filtered.len()} / ${state.palette_specs.len()})", tui.TextOptions { bold: true, foreground: theme.accent.foreground })
+            v.text("Enter:Run  Esc:Close", tui.TextOptions { foreground: theme.quiet.foreground })
+        }
+
+        let display_q = if state.palette_query.is_empty() {
+            "Type to filter commands (e.g. bld, doc, dev)..."
+        } else {
+            state.palette_query.clone()
+        }
+        v.input_box("palette-query", display_q, tui.InputOptions {
+            width: .Fill,
+            border: .Single,
+            border_color: theme.border_focus,
+            background: theme.base,
+            foreground: theme.text.foreground,
+            placeholder_color: theme.faint.foreground,
+            is_placeholder: state.palette_query.is_empty(),
+            cursor_col: state.palette_query.len().to_u32(),
+        })
+
+        if state.palette_filtered.is_empty() {
+            v.text("No matching NativeScript commands.", tui.TextOptions { foreground: theme.warn.foreground })
+        } else {
+            let total = state.palette_filtered.len()
+            let max_rows: u64 = 10
+            let win_start: u64 = if state.palette_selected >= max_rows {
+                state.palette_selected + 1 - max_rows
+            } else {
+                0
+            }
+            let win_end = if win_start + max_rows < total { win_start + max_rows } else { total }
+            for row_i in win_start..win_end {
+                let spec_idx = state.palette_filtered[row_i]
+                let item = state.palette_specs[spec_idx]
+                let is_sel = row_i == state.palette_selected
+                let marker = if is_sel { ">" } else { " " }
+                let row_bg = if is_sel { theme.selected } else { tui.Color.default() }
+                let label = "$marker ${item.title}  [${item.group}]  ${item.hint}"
+                v.button(
+                    "pal-row-$row_i",
+                    label,
+                    .PaletteSelectIndex(row_i),
+                    tui.ButtonOptions {
+                        width: .Fill,
+                        background: row_bg,
+                        foreground: if is_sel { theme.title.foreground } else { theme.text.foreground },
+                        bold: is_sel,
+                    },
+                )
+            }
+        }
+    }
+}
+
+/// Top-level Elm view rendering header, tabs, active workspace panel, footer, and optional `Ctrl+P` palette.
+pub fn render_root(mut state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.state.TuiMsg>) {
+    let theme = v.theme()
+    let vh = v.height()
+    if vh > 10 {
+        state.log_viewport_h = (vh - 10).to_i64()
+    }
+
+    v.col(tui.Box {
+        width: .Fill,
+        height: .Fill,
+        background: theme.base,
+    }) { v =>
+        render_header(state, mut v)
+        render_tab_bar(state, mut v)
+        v.divider(tui.DividerOptions { foreground: theme.border })
+
+        v.col(tui.Box {
+            width: .Fill,
+            height: .Fill,
+            padding: tui.Insets.xy(1, 0),
+        }) { v =>
+            match state.active_tab {
+                .Overview => render_overview_tab(state, mut v)
+                .Runner => render_runner_tab(state, mut v)
+                .Devices => render_devices_tab(state, mut v)
+                .PluginsHooks => render_plugins_hooks_tab(state, mut v)
+                .ConfigFonts => render_config_fonts_tab(state, mut v)
+                .Doctor => render_doctor_tab(state, mut v)
+            }
+        }
+
+        render_footer(state, mut v)
+    }
+
+    if state.palette_open {
+        render_palette_overlay(state, mut v)
+    }
+}

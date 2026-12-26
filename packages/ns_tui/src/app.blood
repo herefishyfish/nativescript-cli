@@ -1,0 +1,237 @@
+namespace ns.tui.app
+
+priv fn release_tui_sink(move sink: std.sync.Sink<ns.tui.state.TuiMsg>) {
+    std.sync.Sink.release(move sink)
+}
+
+/// Reusable `ProgressSink` layer that forwards live `ProgressEvent`s into a TUI message channel.
+pub layer ChannelProgressSink(move sink: std.sync.Sink<ns.tui.state.TuiMsg>): ns.core.progress.ProgressSink {
+    defer release_tui_sink(move sink)
+    fn emit(ev: ns.core.progress.ProgressEvent) {
+        match std.sync.Sink.try_send(sink, .LogEvent(ev.clone())) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+}
+
+priv fn load_project_and_related(
+    mut state: ns.tui.state.TuiState,
+    explicit_dir: Option<str>,
+) needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.HookRunner,
+} {
+    let target_dir: Option<str> = match explicit_dir {
+        .Some(d) => .Some(d.clone())
+        .None => match try ns.core.ports.ProjectScanner.find_project_root(".") {
+            .Ok(found) => found
+            .Err(_) => .None
+        }
+    }
+
+    if target_dir is .Some(pdir) {
+        match try ns.core.ports.ProjectScanner.inspect_project(pdir, .None) {
+            .Ok(snap) => {
+                let app_path = snap.config.app_path.clone()
+                let cfg_copy = snap.config.clone()
+                let root = snap.project_dir.clone()
+                let _ = ns.tui.update.update(mut state, .ProjectLoaded(move snap))
+
+                match try ns.core.ports.ProjectScanner.scan_plugins(root, cfg_copy) {
+                    .Ok(rep) => {
+                        let _ = ns.tui.update.update(mut state, .PluginsLoaded(move rep))
+                    }
+                    .Err(e) => state.push_log("plugins", .Warn, e.message)
+                }
+
+                match try ns.core.ports.ProjectScanner.scan_fonts(root, app_path) {
+                    .Ok(fs) => {
+                        let _ = ns.tui.update.update(mut state, .FontsLoaded(move fs))
+                    }
+                    .Err(e) => state.push_log("fonts", .Warn, e.message)
+                }
+
+                match try ns.core.ports.HookRunner.list_hooks(root) {
+                    .Ok(hs) => {
+                        let _ = ns.tui.update.update(mut state, .HooksLoaded(move hs))
+                    }
+                    .Err(e) => state.push_log("hooks", .Warn, e.message)
+                }
+
+                match try ns.core.ports.HookRunner.verify_hooks(root) {
+                    .Ok(hv) => {
+                        let _ = ns.tui.update.update(mut state, .HookVerifyLoaded(move hv))
+                    }
+                    .Err(e) => state.push_log("hooks", .Warn, e.message)
+                }
+            }
+            .Err(e) => {
+                state.push_log("project", .Warn, e.message)
+            }
+        }
+    }
+}
+
+priv fn load_devices_snapshot(mut state: ns.tui.state.TuiState) needs { ns.core.ports.DeviceBridge } {
+    match try ns.core.ports.DeviceBridge.list_devices(.None, true) {
+        .Ok(devs) => {
+            let _ = ns.tui.update.update(mut state, .DevicesLoaded(move devs))
+        }
+        .Err(e) => state.push_log("devices", .Warn, e.message)
+    }
+}
+
+priv fn load_doctor_snapshot(mut state: ns.tui.state.TuiState, bypass_cache: bool) needs { ns.core.ports.DoctorService } {
+    match try ns.core.ports.DoctorService.run_checks(state.project_dir, .None, bypass_cache) {
+        .Ok(rep) => {
+            let _ = ns.tui.update.update(mut state, .DoctorLoaded(move rep))
+        }
+        .Err(e) => state.push_log("doctor", .Warn, e.message)
+    }
+}
+
+priv fn drain_channel_msgs(mut state: ns.tui.state.TuiState, rx: std.sync.Channel<ns.tui.state.TuiMsg>) {
+    loop {
+        match rx.try_recv() {
+            .Ok(m) => {
+                let _ = ns.tui.update.update(mut state, move m)
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn execute_pending_actions(
+    mut state: ns.tui.state.TuiState,
+    rx: std.sync.Channel<ns.tui.state.TuiMsg>,
+) needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.DeviceBridge,
+    ns.core.ports.HookRunner,
+    ns.core.ports.DoctorService,
+    ns.core.ports.CommandExecutor,
+} {
+    let actions = state.drain_pending_actions()
+    for act in actions {
+        match act {
+            .RefreshAll => {
+                load_project_and_related(mut state, state.project_dir.clone())
+                load_devices_snapshot(mut state)
+                load_doctor_snapshot(mut state, false)
+                state.toast = .Some("Workspace refreshed")
+            }
+            .RefreshDevices => {
+                load_devices_snapshot(mut state)
+                state.toast = .Some("Devices refreshed")
+            }
+            .RefreshDoctor => {
+                load_doctor_snapshot(mut state, true)
+                state.toast = .Some("Doctor checks updated")
+            }
+            .RefreshPluginsHooks => {
+                load_project_and_related(mut state, state.project_dir.clone())
+                state.toast = .Some("Plugins & hooks refreshed")
+            }
+            .RunCommand { command_id, args } => {
+                let req = ns.core.ports.CommandRequest {
+                    command_id: command_id.clone(),
+                    args: args.clone(),
+                    global: ns.core.model.GlobalOptions {
+                        project_path: state.project_dir.clone(),
+                        no_tui: true,
+                    },
+                }
+                let sink = rx.sink()
+                provide { ChannelProgressSink(move sink) } {
+                    match try ns.core.ports.CommandExecutor.execute(req) {
+                        .Ok(outcome) => {
+                            drain_channel_msgs(mut state, rx)
+                            let _ = ns.tui.update.update(mut state, .CommandFinished {
+                                command_id: command_id.clone(),
+                                exit_code: outcome.exit_code,
+                                summary: outcome.summary.clone(),
+                            })
+                        }
+                        .Err(e) => {
+                            drain_channel_msgs(mut state, rx)
+                            state.push_log("error", .Error, e.message)
+                            let _ = ns.tui.update.update(mut state, .CommandFinished {
+                                command_id: command_id.clone(),
+                                exit_code: e.exit_code,
+                                summary: e.message.clone(),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn on_msg_pump(mut s: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -> tui.Action {
+    let act = ns.tui.update.update(mut s, move msg)
+    if !s.pending_actions.is_empty() {
+        return .Quit
+    }
+    act
+}
+
+priv fn on_event_pump(mut s: ns.tui.state.TuiState, ev: terminal.Event, raw: [u8]) -> tui.Action {
+    let act = ns.tui.update.handle_event(mut s, ev, raw)
+    if !s.pending_actions.is_empty() {
+        return .Quit
+    }
+    act
+}
+
+/// Runs the interactive NativeScript Elm TUI over `ns.core.ports.*` services.
+/// Call from `ns_cli`'s `main()` inside `provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, ... }`.
+pub fn run_tui(
+    project_dir: Option<str>,
+    initial_tab: ns.tui.state.TuiTab,
+) -> u8 needs {
+    std.sys.Env,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.DeviceBridge,
+    ns.core.ports.HookRunner,
+    ns.core.ports.DoctorService,
+    ns.core.ports.CommandExecutor,
+} {
+    let state = ns.tui.state.TuiState.new(project_dir, initial_tab)
+    load_project_and_related(mut state, project_dir)
+    load_devices_snapshot(mut state)
+    load_doctor_snapshot(mut state, false)
+
+    let caps = terminal.caps_from_env()
+    let cfg = tui.RunConfig {
+        title: "NativeScript CLI",
+        tick_ms: 50u64,
+    }
+    let rt = tui.Runtime.new<ns.tui.state.TuiMsg>(120u16, 40u16, .Dark, caps, cfg)
+    let wch = terminal.WakeChannel.open()
+    let rx: std.sync.Channel<ns.tui.state.TuiMsg> = std.sync.Channel.new(256)
+
+    let exit_code: u8 = 0u8
+    loop {
+        let rc = tui.run(mut rt, mut state, cfg, wch, rx, ns.tui.views.render_root, on_msg_pump, on_event_pump)
+        if state.user_quit {
+            exit_code = if rc == 0 { 0u8 } else { 1u8 }
+            break
+        }
+        if !state.pending_actions.is_empty() {
+            execute_pending_actions(mut state, rx)
+            continue
+        }
+        exit_code = if rc == 0 { 0u8 } else { 1u8 }
+        break
+    }
+
+    terminal.WakeChannel.close(move wch)
+    std.sync.Channel.release(move rx)
+    exit_code
+}
