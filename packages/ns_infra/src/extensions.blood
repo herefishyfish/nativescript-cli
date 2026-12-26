@@ -118,39 +118,13 @@ priv fn scan_loaded_extensions(ext_root: str) -> Vec<LoadedExtension> needs { st
     }
 
     // 1. Scan <profileDir>/extensions/node_modules/* (npm-installed extensions)
-    let nm_dir = ns.infra.join_path(ext_root, "node_modules")
-    if ns.infra.is_dir(nm_dir) {
-        let entries = try {
-            std.sys.Fs.list(nm_dir)?
-        } catch {
-            e => fail ns.infra.io_to_cli(nm_dir, e)
-        }
-        for e in entries {
-            if !(e.kind is .Dir) || e.name.starts_with(".") { continue }
-            let full = ns.infra.join_path(nm_dir, e.name)
-            if e.name.starts_with("@") {
-                let scoped = try {
-                    std.sys.Fs.list(full)?
-                } catch {
-                    std.sys.IoError { .. } => continue
-                }
-                for se in scoped {
-                    if !(se.kind is .Dir) || se.name.starts_with(".") { continue }
-                    let pkg_dir = ns.infra.join_path(full, se.name)
-                    if parse_extension_dir(pkg_dir) is .Some(ext) {
-                        if !seen.contains(ext.info.name) {
-                            let _ = seen.insert(ext.info.name.clone())
-                            out.push(move ext)
-                        }
-                    }
-                }
-            } else {
-                if parse_extension_dir(full) is .Some(ext) {
-                    if !seen.contains(ext.info.name) {
-                        let _ = seen.insert(ext.info.name.clone())
-                        out.push(move ext)
-                    }
-                }
+    let nm_dir = ns.fs.join_path(ext_root, "node_modules")
+    let nm_pkgs = ns.infra.list_node_module_packages(nm_dir)?
+    for pair in nm_pkgs {
+        if parse_extension_dir(pair.1) is .Some(ext) {
+            if !seen.contains(ext.info.name) {
+                let _ = seen.insert(ext.info.name.clone())
+                out.push(move ext)
             }
         }
     }
@@ -236,23 +210,48 @@ pub layer ExtensionHostLive: ns.core.ports.ExtensionHost needs {
             fail ns.core.error.usage("extension uninstall requires a package name")
         }
         let prof = ns.core.ports.SettingsStore.profile_dir()?
-        let ext_root = ns.infra.join_path(prof, "extensions")
-        let direct_dir = ns.infra.join_path(ext_root, trimmed)
-        if ns.infra.is_dir(direct_dir) {
-            try {
-                std.sys.Fs.remove_tree(direct_dir)?
-            } catch {
-                e => fail ns.infra.io_to_cli(direct_dir, e)
+        let ext_root = ns.fs.join_path(prof, "extensions")
+
+        // Scoped npm package names (`@scope/pkg`) cannot be standalone direct dirs; validate and delegate to PM.
+        if trimmed.starts_with("@") {
+            if trimmed.contains("\\") {
+                fail ns.core.error.usage("Invalid scoped extension name: '$name'")
             }
+            let parts = trimmed.split("/")
+            if parts.len() != 2 {
+                fail ns.core.error.usage("Invalid scoped extension name: '$name'")
+            }
+            let scope_raw = parts[0]
+            if scope_raw.len() < 2 {
+                fail ns.core.error.usage("Invalid scoped extension name: '$name'")
+            }
+            let scope_body = {
+                let sv: view str = scope_raw[1..]
+                sv.to_owned()
+            }
+            let _ = ns.fs.validate_single_segment(scope_body, true)?
+            let _ = ns.fs.validate_single_segment(parts[1], true)?
+            let pm = ns.core.ports.PackageManager.resolve_kind(.None, .None)?
+            ns.core.ports.PackageManager.remove_packages(ext_root, pm, [trimmed])?
+            return
+        }
+
+        let seg = ns.fs.validate_single_segment(trimmed, true)?
+        if seg.starts_with("-") {
+            fail ns.core.error.usage("Invalid extension name: '$name'")
+        }
+        let direct_dir = ns.fs.resolve_contained_descendant(ext_root, seg)?
+        if ns.fs.is_dir(direct_dir) {
+            ns.fs.remove_tree_if_exists(direct_dir)?
             ns.core.progress.ProgressSink.emit(.LogLine {
                 source: "extensions",
                 level: .Info,
-                text: "Removed standalone extension $trimmed",
+                text: "Removed standalone extension $seg",
             })
             return
         }
         let pm = ns.core.ports.PackageManager.resolve_kind(.None, .None)?
-        ns.core.ports.PackageManager.remove_packages(ext_root, pm, [trimmed])?
+        ns.core.ports.PackageManager.remove_packages(ext_root, pm, [seg])?
     }
 
     fn dispatch_extension(
@@ -296,12 +295,8 @@ pub layer ExtensionHostLive: ns.core.ports.ExtensionHost needs {
         }
 
         if target.blood_binary is .Some(bin_rel) {
-            let bin_path = if std.path.is_abs_in(std.path.host_flavor(), bin_rel) {
-                bin_rel.clone()
-            } else {
-                ns.infra.join_path(target.info.install_dir, bin_rel)
-            }
-            let resolved_bin = if (std.os.target() is .Windows) && !ns.infra.is_file(bin_path) && ns.infra.is_file("$bin_path.exe") {
+            let bin_path = ns.fs.resolve_contained_descendant(target.info.install_dir, bin_rel)?
+            let resolved_bin = if (std.os.target() is .Windows) && !ns.fs.is_file(bin_path) && ns.fs.is_file("$bin_path.exe") {
                 "$bin_path.exe"
             } else {
                 bin_path
@@ -326,11 +321,7 @@ pub layer ExtensionHostLive: ns.core.ports.ExtensionHost needs {
             .Some(s) => s.to_owned()
             .None => target.default_entry.clone() ?? "index.js"
         }
-        let script_path = if std.path.is_abs_in(std.path.host_flavor(), script_rel) {
-            script_rel
-        } else {
-            ns.infra.join_path(target.info.install_dir, script_rel)
-        }
+        let script_path = ns.fs.resolve_contained_descendant(target.info.install_dir, script_rel)?
         let node_args: Vec<str> = ["-e", NODE_EXT_SHIM, "--", script_path, command_id.clone()]
         for a in args {
             node_args.push(a.clone())

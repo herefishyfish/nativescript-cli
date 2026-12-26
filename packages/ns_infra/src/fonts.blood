@@ -9,6 +9,7 @@ priv const TAG_TTF1: u32 = 0x00010000u32 // TrueType 1.0
 priv const TAG_TRUE: u32 = 0x74727565u32 // "true" (Apple TrueType)
 priv const TAG_NAME: u32 = 0x6E616D65u32 // "name"
 priv const TAG_OS2: u32 = 0x4F532F32u32  // "OS/2"
+priv const MAX_FONT_FILE_BYTES: u64 = 67_108_864u64 // 64 MiB cap
 
 priv fn decode_utf16_be(raw: [u8]) -> str {
     let out = std.bytes.Bytes.with_capacity(raw.len())
@@ -21,17 +22,25 @@ priv fn decode_utf16_be(raw: [u8]) -> str {
         if code == 0 {
             continue
         }
-        // Handle UTF-16 surrogate pair
-        if code >= 0xD800 && code <= 0xDBFF && i + 1 < raw.len() {
-            let lo_hi = raw[i].to_u64()
-            let lo_lo = raw[i + 1].to_u64()
-            let low = (lo_hi << 8) | lo_lo
-            if low >= 0xDC00 && low <= 0xDFFF {
-                i += 2
-                let cp = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
-                push_utf8_cp(mut out, cp)
-                continue
+        // Handle UTF-16 surrogate pair; replace unpaired surrogates with U+FFFD
+        if code >= 0xD800 && code <= 0xDBFF {
+            if i + 1 < raw.len() {
+                let lo_hi = raw[i].to_u64()
+                let lo_lo = raw[i + 1].to_u64()
+                let low = (lo_hi << 8) | lo_lo
+                if low >= 0xDC00 && low <= 0xDFFF {
+                    i += 2
+                    let cp = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                    push_utf8_cp(mut out, cp)
+                    continue
+                }
             }
+            push_utf8_cp(mut out, 0xFFFD)
+            continue
+        }
+        if code >= 0xDC00 && code <= 0xDFFF {
+            push_utf8_cp(mut out, 0xFFFD)
+            continue
         }
         push_utf8_cp(mut out, code)
     }
@@ -219,7 +228,7 @@ pub fn parse_sfnt_font(bytes: [u8], file_name: str, full_path: str) -> ns.core.p
 
     // Parse OS/2 table usWeightClass (offset +4 inside OS/2)
     let os2_weight: Option<u32> = .None
-    if os2_len >= 6 && os2_offset + 6 <= bytes.len() {
+    if os2_len >= 6 && os2_offset <= bytes.len() && os2_len <= bytes.len() - os2_offset {
         let raw_w = (read_u16_be_at(bytes, os2_offset + 4) ?? 0u16).to_u64()
         if raw_w >= 1 && raw_w <= 9 {
             os2_weight = .Some((raw_w * 100).to_u32())
@@ -238,45 +247,49 @@ pub fn parse_sfnt_font(bytes: [u8], file_name: str, full_path: str) -> ns.core.p
     let sub17: str = ""
     let sub17_prio: u8 = 0
 
-    if name_len >= 6 && name_offset + 6 <= bytes.len() {
+    if name_len >= 6 && name_offset <= bytes.len() && name_len <= bytes.len() - name_offset {
+        let name_end = name_offset + name_len
         let count = (read_u16_be_at(bytes, name_offset + 2) ?? 0u16).to_u64()
         let string_offset = (read_u16_be_at(bytes, name_offset + 4) ?? 0u16).to_u64()
-        let storage_base = name_offset + string_offset
+        if string_offset <= name_len {
+            let storage_base = name_offset + string_offset
 
-        for i in 0..count {
-            let rec = name_offset + 6 + i * 12
-            if rec + 12 > bytes.len() { break }
-            let platform_id = read_u16_be_at(bytes, rec) ?? 0u16
-            let encoding_id = read_u16_be_at(bytes, rec + 2) ?? 0u16
-            let language_id = read_u16_be_at(bytes, rec + 4) ?? 0u16
-            let name_id = read_u16_be_at(bytes, rec + 6) ?? 0u16
-            let str_len = (read_u16_be_at(bytes, rec + 8) ?? 0u16).to_u64()
-            let str_off = (read_u16_be_at(bytes, rec + 10) ?? 0u16).to_u64()
+            for i in 0..count {
+                let rec = name_offset + 6 + i * 12
+                if rec + 12 > name_end { break }
+                let platform_id = read_u16_be_at(bytes, rec) ?? 0u16
+                let encoding_id = read_u16_be_at(bytes, rec + 2) ?? 0u16
+                let language_id = read_u16_be_at(bytes, rec + 4) ?? 0u16
+                let name_id = read_u16_be_at(bytes, rec + 6) ?? 0u16
+                let str_len = (read_u16_be_at(bytes, rec + 8) ?? 0u16).to_u64()
+                let str_off = (read_u16_be_at(bytes, rec + 10) ?? 0u16).to_u64()
 
-            if name_id != 1u16 && name_id != 2u16 && name_id != 16u16 && name_id != 17u16 {
-                continue
-            }
-            let prio = name_priority(platform_id, encoding_id, language_id)
-            if prio == 0u8 { continue }
-            let s_start = storage_base + str_off
-            let s_end = s_start + str_len
-            if s_end > bytes.len() || s_start > s_end { continue }
+                if name_id != 1u16 && name_id != 2u16 && name_id != 16u16 && name_id != 17u16 {
+                    continue
+                }
+                let prio = name_priority(platform_id, encoding_id, language_id)
+                if prio == 0u8 { continue }
+                if str_off > name_end - storage_base { continue }
+                let s_start = storage_base + str_off
+                if str_len > name_end - s_start { continue }
+                let s_end = s_start + str_len
 
-            let decoded = decode_name_bytes(platform_id, encoding_id, bytes[s_start..s_end]).trim()
-            if decoded.is_empty() { continue }
+                let decoded = decode_name_bytes(platform_id, encoding_id, bytes[s_start..s_end]).trim()
+                if decoded.is_empty() { continue }
 
-            if name_id == 1u16 && prio > fam1_prio {
-                fam1 = decoded
-                fam1_prio = prio
-            } else if name_id == 16u16 && prio > fam16_prio {
-                fam16 = decoded
-                fam16_prio = prio
-            } else if name_id == 2u16 && prio > sub2_prio {
-                sub2 = decoded
-                sub2_prio = prio
-            } else if name_id == 17u16 && prio > sub17_prio {
-                sub17 = decoded
-                sub17_prio = prio
+                if name_id == 1u16 && prio > fam1_prio {
+                    fam1 = decoded
+                    fam1_prio = prio
+                } else if name_id == 16u16 && prio > fam16_prio {
+                    fam16 = decoded
+                    fam16_prio = prio
+                } else if name_id == 2u16 && prio > sub2_prio {
+                    sub2 = decoded
+                    sub2_prio = prio
+                } else if name_id == 17u16 && prio > sub17_prio {
+                    sub17 = decoded
+                    sub17_prio = prio
+                }
             }
         }
     }
@@ -333,10 +346,18 @@ priv fn collect_fonts_in_dir(
         match entry.kind {
             .File => {
                 if is_font_file(entry.name) {
-                    let data = try {
-                        std.sys.Fs.read(full)?
+                    let st = try {
+                        std.sys.Fs.stat(full)?
                     } catch {
-                        e => fail ns.infra.io_to_cli(full, e)
+                        e => fail ns.fs.io_to_cli(full, e)
+                    }
+                    if st.len > MAX_FONT_FILE_BYTES {
+                        fail ns.core.error.io_err(full, "font file exceeds 64 MiB limit")
+                    }
+                    let data = try {
+                        std.sys.Fs.read_regular_bounded(full, MAX_FONT_FILE_BYTES)?.into_vec()
+                    } catch {
+                        e => fail ns.fs.io_to_cli(full, e)
                     }
                     out.push(parse_sfnt_font(data, entry.name, full))
                 }

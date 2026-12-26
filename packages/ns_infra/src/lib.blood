@@ -51,3 +51,61 @@ pub fn read_text_cli(path: str) -> str needs { std.sys.Fs } fails { ns.core.erro
 pub fn read_json_value(path: str) -> std.json.Value needs { std.sys.Fs } fails { ns.core.error.CliError } {
     ns.fs.read_json_value(path)?
 }
+
+/// Lists packages inside a `node_modules` directory as `(package_name, package_dir)` pairs,
+/// handling `@scope/*` scoped packages and sorting deterministically by package name.
+pub fn list_node_module_packages(nm_dir: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let out: Vec<(str, str)> = []
+    if !ns.fs.is_dir(nm_dir) {
+        return out
+    }
+    let entries = ns.fs.list_dir_cli(nm_dir)?
+    for e in entries {
+        if !(e.kind is .Dir) || e.name.starts_with(".") {
+            continue
+        }
+        let full = ns.fs.join_path(nm_dir, e.name)
+        if e.name.starts_with("@") {
+            let scoped = try {
+                std.sys.Fs.list(full)?
+            } catch {
+                std.sys.IoError { .. } => continue
+            }
+            for se in scoped {
+                if !(se.kind is .Dir) || se.name.starts_with(".") {
+                    continue
+                }
+                let pkg_name = "${e.name}/${se.name}"
+                let pkg_dir = ns.fs.join_path(full, se.name)
+                out.push((pkg_name, pkg_dir))
+            }
+        } else {
+            out.push((e.name.clone(), full))
+        }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+/// Looks up the first non-empty environment variable from `names`, with case-insensitive fallback on Windows.
+pub fn env_var_any(names: Vec<str>) -> Option<str> needs { std.sys.Env } {
+    for name in names {
+        if std.sys.Env.var(name) is .Some(val) {
+            if !val.trim().is_empty() {
+                return .Some(val)
+            }
+        }
+    }
+    if std.os.target() is .Windows {
+        let all_vars = std.sys.Env.vars()
+        for name in names {
+            let want = std.text.ascii_lower_str(name)
+            for pair in all_vars {
+                if std.text.ascii_lower_str(pair.0) == want && !pair.1.trim().is_empty() {
+                    return .Some(pair.1.clone())
+                }
+            }
+        }
+    }
+    .None
+}

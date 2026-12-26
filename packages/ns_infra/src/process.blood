@@ -23,7 +23,7 @@ priv fn process_io_error(program: str, err: std.sys.IoError) -> ns.core.error.Cl
     }
 }
 
-priv fn build_merged_env(overrides: Map<str, str>) -> Vec<str> needs { std.sys.Env } {
+priv fn build_merged_env_pairs(overrides: Map<str, str>) -> Vec<(str, str)> needs { std.sys.Env } {
     let base_vars = std.sys.Env.vars()
     let is_win = std.os.target() is .Windows
     let merged: Map<str, str> = Map.new()
@@ -50,11 +50,63 @@ priv fn build_merged_env(overrides: Map<str, str>) -> Vec<str> needs { std.sys.E
         merged.insert(k.clone(), v.clone())
     }
 
-    let out: Vec<str> = []
+    let out: Vec<(str, str)> = []
     merged.for_each { k, v =>
-        out.push("$k=$v")
+        out.push((k.clone(), v.clone()))
     }
     out
+}
+
+priv fn build_merged_env(overrides: Map<str, str>) -> Vec<str> needs { std.sys.Env } {
+    let pairs = build_merged_env_pairs(overrides)
+    let out: Vec<str> = []
+    for pair in pairs {
+        out.push("${pair.0}=${pair.1}")
+    }
+    out
+}
+
+priv fn build_raw_command(spec: ns.core.ports.ProcessSpec) -> std.sys.RawCommand needs { std.sys.Env } {
+    let argv: Vec<std.bytes.Bytes> = []
+    let prog_b = std.bytes.Bytes.new()
+    prog_b.push_str(spec.program)
+    argv.push(move prog_b)
+    for a in spec.args {
+        let ab = std.bytes.Bytes.new()
+        ab.push_str(a)
+        argv.push(move ab)
+    }
+    let raw = std.sys.RawCommand.new(move argv)
+    if spec.cwd is .Some(dir) {
+        raw.in_dir(dir)
+    }
+    if !spec.env.is_empty() {
+        let pairs = build_merged_env_pairs(spec.env)
+        if (try std.sys.EnvMap.from_in(std.sys.EnvCase.host(), pairs)).ok() is .Some(env_map) {
+            raw.env = .Some(move env_map)
+        }
+    }
+    raw
+}
+
+priv fn inherit_spawn_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+}
+
+priv fn ensure_zero_exit(
+    program: str,
+    move res: ns.core.ports.ProcessOutput,
+) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+    if res.exit_code != 0 {
+        fail ns.core.error.process_failed(program, res.exit_code, concise_failure_detail(res))
+    }
+    res
 }
 
 priv fn build_command(spec: ns.core.ports.ProcessSpec) -> std.sys.Command needs { std.sys.Env } {
@@ -151,46 +203,113 @@ priv fn resolve_which(program: str) -> Option<str> needs { std.sys.Env, std.sys.
     if trimmed.is_empty() {
         return .None
     }
-    if std.sys.which(trimmed, std.sys.WhichMode.AllowScripts) is .Some(found) {
-        return .Some(found)
-    }
-
-    // Fallback PATH + PATHEXT scan (also works smoothly with virtual MemFs where POSIX mode bits are 0).
-    let path_var = match std.sys.Env.var("PATH") {
-        .Some(p) => p
-        .None => match std.sys.Env.var("Path") {
-            .Some(p) => p
-            .None => return .None
+    let is_win = std.os.target() is .Windows
+    if !is_win {
+        if std.sys.which(trimmed, std.sys.WhichMode.AllowScripts) is .Some(found) {
+            return .Some(found)
         }
     }
-    let is_win = std.os.target() is .Windows
-    let exts: Vec<str> = [""]
+
+    // PATH + PATHEXT scan (also works smoothly with virtual MemFs where POSIX mode bits are 0).
+    // On Windows, check PATHEXT extensions BEFORE bare `""` so `.cmd`/`.exe` shadow extensionless POSIX shims.
+    let exts: Vec<str> = []
     if is_win {
-        let pathext = std.sys.Env.var("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD"
+        let pathext = ns.infra.env_var_any(["PATHEXT", "PathExt"]) ?? ".COM;.EXE;.BAT;.CMD"
+        let low_prog = std.text.ascii_lower_str(trimmed)
+        let has_pathext = false
+        let parsed_exts: Vec<str> = []
         let raw_exts = pathext.split(";")
         for e in raw_exts {
             let te = e.trim()
             if !te.is_empty() {
-                exts.push(te)
+                let low_ext = std.text.ascii_lower_str(te)
+                if low_prog.ends_with(low_ext) {
+                    has_pathext = true
+                }
+                parsed_exts.push(te.clone())
+                if low_ext != te {
+                    parsed_exts.push(low_ext)
+                }
+            }
+        }
+        if has_pathext {
+            exts.push("")
+            for te in parsed_exts {
+                exts.push(te.clone())
+            }
+        } else {
+            for te in parsed_exts {
+                exts.push(te.clone())
+            }
+            exts.push("")
+        }
+    } else {
+        exts.push("")
+    }
+
+    if trimmed.contains("/") || trimmed.contains("\\") {
+        for ext in exts {
+            let cand = if ext.is_empty() { trimmed.clone() } else { "$trimmed$ext" }
+            if ns.fs.is_file(cand) {
+                return .Some(cand)
+            }
+        }
+        return .None
+    }
+
+    if ns.infra.env_var_any(["PATH", "Path"]) is .Some(path_var) {
+        let dirs = std.path.split_paths(path_var)
+        for d in dirs {
+            if d.is_empty() { continue }
+            for ext in exts {
+                let full = if ext.is_empty() {
+                    ns.fs.join_path(d, trimmed)
+                } else {
+                    ns.fs.join_path(d, "$trimmed$ext")
+                }
+                if ns.fs.is_file(full) {
+                    return .Some(full)
+                }
             }
         }
     }
 
-    let dirs = std.path.split_paths(path_var)
-    for d in dirs {
-        if d.is_empty() { continue }
-        for ext in exts {
-            let full = if ext.is_empty() {
-                ns.infra.join_path(d, trimmed)
-            } else {
-                ns.infra.join_path(d, "$trimmed$ext")
-            }
-            if ns.infra.is_file(full) {
-                return .Some(full)
-            }
-        }
+    if is_win {
+        return std.sys.which(trimmed, std.sys.WhichMode.AllowScripts)
     }
     .None
+}
+
+priv fn run_live_status(
+    spec: ns.core.ports.ProcessSpec,
+) -> ns.core.ports.ProcessOutput needs { std.sys.Process, std.sys.Env } fails { ns.core.error.CliError } {
+    if spec.inherit_stdio && spec.timeout_ms.is_none() {
+        let raw = build_raw_command(spec)
+        let exit = try {
+            std.sys.run_raw_inherit(raw, inherit_spawn_options())?
+        } catch {
+            e => fail process_io_error(spec.program, e)
+        }
+        return ns.core.ports.ProcessOutput {
+            exit_code: exit_to_i32(exit),
+            stdout: "",
+            stderr: "",
+        }
+    }
+    let cmd = build_command(spec)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail process_io_error(spec.program, e)
+    }
+    if out.timed_out {
+        fail ns.core.error.process_failed(spec.program, 124, "command timed out")
+    }
+    ns.core.ports.ProcessOutput {
+        exit_code: exit_to_i32(out.status),
+        stdout: out.stdout,
+        stderr: out.stderr,
+    }
 }
 
 // =========================================================================
@@ -204,44 +323,25 @@ pub layer ProcessRunnerLive: ns.core.ports.ProcessRunner needs {
     ns.core.progress.ProgressSink,
 } {
     fn run_status(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
-        let cmd = build_command(spec)
-        let out = try {
-            std.sys.Process.run_status(cmd)?
-        } catch {
-            e => fail process_io_error(spec.program, e)
-        }
-        if out.timed_out {
-            fail ns.core.error.process_failed(spec.program, 124, "command timed out")
-        }
-        ns.core.ports.ProcessOutput {
-            exit_code: exit_to_i32(out.status),
-            stdout: out.stdout,
-            stderr: out.stderr,
-        }
+        run_live_status(spec)?
     }
 
     fn run(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
-        let cmd = build_command(spec)
-        let out = try {
-            std.sys.Process.run_status(cmd)?
-        } catch {
-            e => fail process_io_error(spec.program, e)
-        }
-        if out.timed_out {
-            fail ns.core.error.process_failed(spec.program, 124, "command timed out")
-        }
-        let res = ns.core.ports.ProcessOutput {
-            exit_code: exit_to_i32(out.status),
-            stdout: out.stdout,
-            stderr: out.stderr,
-        }
-        if res.exit_code != 0 {
-            fail ns.core.error.process_failed(spec.program, res.exit_code, concise_failure_detail(res))
-        }
-        res
+        let res = run_live_status(spec)?
+        ensure_zero_exit(spec.program, move res)?
     }
 
     fn run_streaming(spec: ns.core.ports.ProcessSpec) -> i32 fails { ns.core.error.CliError } {
+        if spec.inherit_stdio {
+            let raw = build_raw_command(spec)
+            let exit = try {
+                std.sys.run_raw_inherit(raw, inherit_spawn_options())?
+            } catch {
+                e => fail process_io_error(spec.program, e)
+            }
+            return exit_to_i32(exit)
+        }
+
         let cmd = build_command(spec)
         let child = try {
             std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
@@ -258,42 +358,71 @@ pub layer ProcessRunnerLive: ns.core.ports.ProcessRunner needs {
         let stderr_buf = std.bytes.Bytes.new()
         let stdout_eof = false
         let stderr_eof = false
+        let last_active = false
 
         while !stdout_eof || !stderr_eof {
+            let made_progress = false
+            let poll_ns: u64 = if stdout_eof || stderr_eof {
+                10_000_000u64
+            } else if last_active {
+                1_000_000u64
+            } else {
+                5_000_000u64
+            }
+
             if !stdout_eof {
-                match try child.read_stdout_within(mut stdout_buf, 20_000_000u64) {
-                    .Ok(n) => {
-                        if n == 0 {
-                            stdout_eof = true
-                        } else {
+                let burst: u64 = 0
+                let out_wait = poll_ns
+                while burst < 8 && !stdout_eof {
+                    match try child.read_stdout_within(mut stdout_buf, out_wait) {
+                        .Ok(n) => {
+                            if n == 0 {
+                                stdout_eof = true
+                                made_progress = true
+                                break
+                            }
+                            made_progress = true
                             flush_stream_lines(mut stdout_buf, source, .Info, false)
+                            out_wait = 1_000_000u64
+                            burst += 1
                         }
-                    }
-                    .Err(e) => {
-                        if !(e.kind is .TimedOut | .WouldBlock) {
-                            std.sys.IoChild.abort(move child)
-                            fail process_io_error(spec.program, e)
+                        .Err(e) => {
+                            if !(e.kind is .TimedOut | .WouldBlock) {
+                                std.sys.IoChild.abort(move child)
+                                fail process_io_error(spec.program, e)
+                            }
+                            break
                         }
                     }
                 }
             }
             if !stderr_eof {
-                match try child.read_stderr_within(mut stderr_buf, 20_000_000u64) {
-                    .Ok(n) => {
-                        if n == 0 {
-                            stderr_eof = true
-                        } else {
+                let burst: u64 = 0
+                let err_wait = if made_progress { 1_000_000u64 } else { poll_ns }
+                while burst < 8 && !stderr_eof {
+                    match try child.read_stderr_within(mut stderr_buf, err_wait) {
+                        .Ok(n) => {
+                            if n == 0 {
+                                stderr_eof = true
+                                made_progress = true
+                                break
+                            }
+                            made_progress = true
                             flush_stream_lines(mut stderr_buf, source, .Warn, false)
+                            err_wait = 1_000_000u64
+                            burst += 1
                         }
-                    }
-                    .Err(e) => {
-                        if !(e.kind is .TimedOut | .WouldBlock) {
-                            std.sys.IoChild.abort(move child)
-                            fail process_io_error(spec.program, e)
+                        .Err(e) => {
+                            if !(e.kind is .TimedOut | .WouldBlock) {
+                                std.sys.IoChild.abort(move child)
+                                fail process_io_error(spec.program, e)
+                            }
+                            break
                         }
                     }
                 }
             }
+            last_active = made_progress
         }
 
         flush_stream_lines(mut stdout_buf, source, .Info, true)
@@ -432,36 +561,31 @@ priv fn fake_eval_spec(
     .Ok(state.default_output.clone())
 }
 
+priv fn run_fake_status(
+    state: view std.sync.Shared<std.sync.Mutex<FakeProcessState>>,
+    spec: ns.core.ports.ProcessSpec,
+) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+    let res = std.sync.Shared.with_mutex(state, |mut st| fake_eval_spec(mut st, spec))
+    match res {
+        .Ok(out) => out
+        .Err(e) => fail e
+    }
+}
+
 pub layer ProcessRunnerFake(
     state: view std.sync.Shared<std.sync.Mutex<FakeProcessState>>,
 ): ns.core.ports.ProcessRunner needs { ns.core.progress.ProgressSink } {
     fn run_status(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
-        let res = std.sync.Shared.with_mutex(state, |mut st| fake_eval_spec(mut st, spec))
-        match res {
-            .Ok(out) => out
-            .Err(e) => fail e
-        }
+        run_fake_status(state, spec)?
     }
 
     fn run(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
-        let res = std.sync.Shared.with_mutex(state, |mut st| fake_eval_spec(mut st, spec))
-        match res {
-            .Ok(out) => {
-                if out.exit_code != 0 {
-                    fail ns.core.error.process_failed(spec.program, out.exit_code, concise_failure_detail(out))
-                }
-                out
-            }
-            .Err(e) => fail e
-        }
+        let out = run_fake_status(state, spec)?
+        ensure_zero_exit(spec.program, move out)?
     }
 
     fn run_streaming(spec: ns.core.ports.ProcessSpec) -> i32 fails { ns.core.error.CliError } {
-        let res = std.sync.Shared.with_mutex(state, |mut st| fake_eval_spec(mut st, spec))
-        let out = match res {
-            .Ok(o) => o
-            .Err(e) => fail e
-        }
+        let out = run_fake_status(state, spec)?
         let source = match spec.stream_tag {
             .Some(t) if !t.is_empty() => t.clone()
             _ => spec.program.clone()

@@ -182,3 +182,87 @@ test "parse_sfnt_font falls back safely to filename on invalid bytes and scan_fo
         assert scanned[1].format == .Ttf
     }
 }
+
+test "parse_sfnt_font replaces unpaired UTF-16 surrogates with U+FFFD and enforces name table bounds" {
+    // Build a synthetic font whose family name contains an unpaired high surrogate (0xD83D) and low surrogate (0xDC00)
+    let raw_family = std.bytes.Bytes.new()
+    // "Ab"
+    raw_family.push_u16_be(0x0041u16)
+    raw_family.push_u16_be(0x0062u16)
+    // unpaired high surrogate 0xD83D followed by 'C'
+    raw_family.push_u16_be(0xD83Du16)
+    raw_family.push_u16_be(0x0043u16)
+    // unpaired low surrogate 0xDC00 followed by 'd'
+    raw_family.push_u16_be(0xDC00u16)
+    raw_family.push_u16_be(0x0064u16)
+    let fam_payload = raw_family.into_vec()
+    let sub_payload = encode_utf16_be_ascii("Regular")
+
+    let name_tbl = std.bytes.Bytes.new()
+    name_tbl.push_u16_be(0u16)
+    name_tbl.push_u16_be(2u16)
+    name_tbl.push_u16_be(30u16) // 6 + 2 * 12
+    // Record 1: family ID 1
+    name_tbl.push_u16_be(3u16)
+    name_tbl.push_u16_be(1u16)
+    name_tbl.push_u16_be(0x0409u16)
+    name_tbl.push_u16_be(1u16)
+    name_tbl.push_u16_be(fam_payload.len().to_u16())
+    name_tbl.push_u16_be(0u16)
+    // Record 2: subfamily ID 2
+    name_tbl.push_u16_be(3u16)
+    name_tbl.push_u16_be(1u16)
+    name_tbl.push_u16_be(0x0409u16)
+    name_tbl.push_u16_be(2u16)
+    name_tbl.push_u16_be(sub_payload.len().to_u16())
+    name_tbl.push_u16_be(fam_payload.len().to_u16())
+    name_tbl.push_bytes(fam_payload)
+    name_tbl.push_bytes(sub_payload)
+
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0x00010000u32)
+    out.push_u16_be(1u16)
+    out.push_u16_be(16u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
+    out.push_u32_be(0x6E616D65u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(28u32)
+    out.push_u32_be(name_tbl.len().to_u32())
+    out.push_bytes(name_tbl.view_of())
+
+    let entry = ns.infra.fonts.parse_sfnt_font(out.into_vec(), "Fallback-Regular.ttf", "/app/fonts/Fallback-Regular.ttf")
+    assert entry.font_family.starts_with("Ab")
+    assert entry.font_family.contains("C")
+    assert entry.font_family.ends_with("d")
+    assert entry.font_family != "Fallback"
+    assert entry.font_family.contains("\u{FFFD}")
+
+    // Crafted name table whose record points past `name_len` (into trailing bytes) must be ignored
+    let oob_name = std.bytes.Bytes.new()
+    oob_name.push_u16_be(0u16)
+    oob_name.push_u16_be(1u16)
+    oob_name.push_u16_be(18u16) // 6 + 1 * 12
+    oob_name.push_u16_be(3u16)
+    oob_name.push_u16_be(1u16)
+    oob_name.push_u16_be(0x0409u16)
+    oob_name.push_u16_be(1u16)
+    oob_name.push_u16_be(10u16) // 10 bytes past end of name_len!
+    oob_name.push_u16_be(0u16)
+
+    let oob_font = std.bytes.Bytes.new()
+    oob_font.push_u32_be(0x00010000u32)
+    oob_font.push_u16_be(1u16)
+    oob_font.push_u16_be(16u16)
+    oob_font.push_u16_be(0u16)
+    oob_font.push_u16_be(0u16)
+    oob_font.push_u32_be(0x6E616D65u32)
+    oob_font.push_u32_be(0u32)
+    oob_font.push_u32_be(28u32)
+    oob_font.push_u32_be(oob_name.len().to_u32()) // exact name_len = 18
+    oob_font.push_bytes(oob_name.view_of())
+    oob_font.push_bytes(encode_utf16_be_ascii("Leaked")) // trailing bytes outside name_len
+
+    let oob_entry = ns.infra.fonts.parse_sfnt_font(oob_font.into_vec(), "SafeName-Bold.ttf", "/app/fonts/SafeName-Bold.ttf")
+    assert oob_entry.font_family == "SafeName"
+}

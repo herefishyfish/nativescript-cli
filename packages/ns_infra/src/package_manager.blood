@@ -1,12 +1,11 @@
 namespace ns.infra.package_manager
 
-priv fn pm_program(pm: ns.core.model.PackageManagerKind) -> str {
-    match pm {
-        .Npm => "npm"
-        .Yarn | .Yarn2 => "yarn"
-        .Pnpm => "pnpm"
-        .Bun => "bun"
+priv fn validate_package_spec(raw: str) -> str fails { ns.core.error.CliError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.starts_with("-") {
+        fail ns.core.error.usage("Invalid package specification: '$raw'")
     }
+    trimmed
 }
 
 priv fn run_pm_streaming(
@@ -18,7 +17,7 @@ priv fn run_pm_streaming(
     ns.core.ports.ProcessRunner,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
-    let prog = pm_program(pm)
+    let prog = ns.core.model.PackageManagerKind.program_name(pm)
     if dry_run {
         let cmd_str = std.text.join(args, " ")
         ns.core.progress.ProgressSink.emit(.LogLine {
@@ -169,8 +168,9 @@ pub layer PackageManagerLive: ns.core.ports.PackageManager needs {
                 }
             }
         }
+        args.push("--")
         for pkg in packages {
-            args.push(pkg.clone())
+            args.push(validate_package_spec(pkg)?)
         }
         run_pm_streaming(project_dir, pm, args, opts.dry_run)?
     }
@@ -188,8 +188,9 @@ pub layer PackageManagerLive: ns.core.ports.PackageManager needs {
             .Npm => args.push("uninstall")
             .Yarn | .Yarn2 | .Pnpm | .Bun => args.push("remove")
         }
+        args.push("--")
         for pkg in packages {
-            args.push(pkg.clone())
+            args.push(validate_package_spec(pkg)?)
         }
         run_pm_streaming(project_dir, pm, args, false)?
     }
@@ -198,14 +199,15 @@ pub layer PackageManagerLive: ns.core.ports.PackageManager needs {
         pm: ns.core.model.PackageManagerKind,
         pkg_name: str,
     ) -> Option<str> fails { ns.core.error.CliError } {
+        let safe_pkg = validate_package_spec(pkg_name)?
         let prog = match pm {
             .Bun => "npm"
-            _ => pm_program(pm)
+            _ => ns.core.model.PackageManagerKind.program_name(pm)
         }
         let args: Vec<str> = match pm {
-            .Npm | .Pnpm | .Bun => ["view", pkg_name.clone(), "version"]
-            .Yarn => ["info", pkg_name.clone(), "version", "--silent"]
-            .Yarn2 => ["npm", "info", pkg_name.clone(), "--fields", "version", "--json"]
+            .Npm | .Pnpm | .Bun => ["view", safe_pkg, "version"]
+            .Yarn => ["info", safe_pkg, "version", "--silent"]
+            .Yarn2 => ["npm", "info", safe_pkg, "--fields", "version", "--json"]
         }
         let spec = ns.core.ports.ProcessSpec {
             program: prog,

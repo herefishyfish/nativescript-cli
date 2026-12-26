@@ -15,6 +15,8 @@ test "ProjectScannerLive finds project root upward and detects framework priorit
     } {
         std.sys.Fs.make_dir_all("/ws/myapp/src/app/pages")?
         std.sys.Fs.make_dir_all("/ws/myapp/platforms/android")?
+        std.sys.write_text("/ws/myapp/platforms/android/build.gradle", "// gradle\n")?
+        std.sys.Fs.make_dir_all("/ws/myapp/platforms/ios")?
         std.sys.Fs.make_dir_all("/ws/myapp/node_modules/@nativescript/core")?
         std.sys.Fs.make_dir_all("/ws/myapp/node_modules/@nativescript/android")?
         std.sys.Fs.make_dir_all("/ws/myapp/node_modules/@nativescript/webpack")?
@@ -48,10 +50,18 @@ test "ProjectScannerLive finds project root upward and detects framework priorit
         assert snap.core_version == .Some("8.9.4")
         assert snap.bundler_version == .Some("5.0.22")
         assert snap.local_cli_version == .Some("9.2.2")
-        assert snap.platforms.len() == 2
+        assert snap.platforms.len() == 3
         assert snap.platforms[0].platform == .Android
         assert snap.platforms[0].prepared
-        assert snap.platforms[1].platform == .Custom("windows")
+        assert snap.platforms[1].platform == .Ios
+        assert !snap.platforms[1].prepared
+        assert snap.platforms[2].platform == .Custom("windows")
+
+        // Adding an .xcodeproj marker marks iOS prepared
+        std.sys.Fs.make_dir_all("/ws/myapp/platforms/ios/myapp.xcodeproj")?
+        let snap2 = ns.core.ports.ProjectScanner.inspect_project("/ws/myapp", .None)?
+        assert snap2.platforms[1].platform == .Ios
+        assert snap2.platforms[1].prepared
 
         // Verify remaining framework detection priority: Vue -> React -> Svelte -> Solid -> TS -> JS
         let empty: Map<str, str> = Map.new()
@@ -143,5 +153,72 @@ test "ProjectScannerLive scans plugin graph transitively and resolves clean_targ
         // scan_fonts delegates to fonts.scan_fonts_dir (empty when no fonts dir)
         let fonts = ns.core.ports.ProjectScanner.scan_fonts("/pproj", "app")?
         assert fonts.is_empty()
+    }
+}
+
+test "ProjectScannerLive enforces containment in clean_targets and extracts raw pluginVariables strings" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.scanner.ProjectScannerLive,
+    } {
+        // 1. clean_targets rejects traversal, absolute paths, root itself, and escaping buildPath
+        let bad_cfgs: Vec<ns.core.config.NativeScriptConfig> = [
+            ns.core.config.NativeScriptConfig {
+                id: "org.bad",
+                cli: ns.core.config.CliConfigSection { paths_to_clean: .Some(["../escape"]) },
+            },
+            ns.core.config.NativeScriptConfig {
+                id: "org.bad",
+                cli: ns.core.config.CliConfigSection { paths_to_clean: .Some(["/etc"]) },
+            },
+            ns.core.config.NativeScriptConfig {
+                id: "org.bad",
+                cli: ns.core.config.CliConfigSection { paths_to_clean: .Some(["C:\\Windows"]) },
+            },
+            ns.core.config.NativeScriptConfig {
+                id: "org.bad",
+                cli: ns.core.config.CliConfigSection { paths_to_clean: .Some(["."]) },
+            },
+            ns.core.config.NativeScriptConfig {
+                id: "org.bad",
+                cli: ns.core.config.CliConfigSection { additional_paths_to_clean: .Some(["a/../../outside"]) },
+            },
+            ns.core.config.NativeScriptConfig {
+                id: "org.bad",
+                build_path: "../outside-platforms",
+            },
+        ]
+        for bcfg in bad_cfgs {
+            let res = try ns.core.ports.ProjectScanner.clean_targets("/safe/proj", bcfg)
+            assert res.is_err()
+            if res.err() is .Some(err) {
+                assert err.code == "NS_PATH_ESCAPE"
+            }
+        }
+
+        // 2. pluginVariables stores raw string without double-quoting, and JSON-encodes non-strings
+        std.sys.Fs.make_dir_all("/vproj/node_modules/var-plug/platforms/android")?
+        std.sys.write_text(
+            "/vproj/package.json",
+            "{\"name\":\"vapp\",\"dependencies\":{\"var-plug\":\"1.0.0\"}}",
+        )?
+        std.sys.write_text(
+            "/vproj/node_modules/var-plug/package.json",
+            "{\"name\":\"var-plug\",\"version\":\"1.0.0\",\"nativescript\":{\"platforms\":{\"android\":\"8.9.0\"},\"pluginVariables\":{\"API_KEY\":\"secret-val\",\"ENABLED\":true,\"RETRIES\":3}}}",
+        )?
+        let rep = ns.core.ports.ProjectScanner.scan_plugins("/vproj", ns.core.config.NativeScriptConfig { id: "org.v" })?
+        assert rep.included.len() == 1
+        let vars = rep.included[0].plugin_variables.clone()
+        assert match vars.get_view("API_KEY") { .Some(v) => v.to_owned(), .None => "" } == "secret-val"
+        assert match vars.get_view("ENABLED") { .Some(v) => v.to_owned(), .None => "" } == "true"
+        assert match vars.get_view("RETRIES") { .Some(v) => v.to_owned(), .None => "" } == "3"
     }
 }

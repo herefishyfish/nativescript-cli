@@ -2,17 +2,17 @@ namespace ns.infra.hooks
 
 priv const HOOKS_LOCK_FILE: str = ".ns-hooks.lock.json"
 
-priv const NODE_HOOK_SHIM: str = "const path=require('path');(async()=>{const hookPath=path.resolve(process.argv[1]);const hookArgs=JSON.parse(process.argv[2]||'{}');const mod=require(hookPath);const fn=mod&&mod.__esModule&&typeof mod.default==='function'?mod.default:(typeof mod==='function'?mod:null);if(!fn)return;const logger={info:console.log,warn:console.warn,error:console.error,trace:()=>{},debug:()=>{}};const injector={resolve:n=>n==='$$logger'?logger:hookArgs};let res=fn.length<=1?fn(hookArgs):fn(logger,hookArgs,injector);if(res&&typeof res.then==='function')await res;})().catch(e=>{process.stderr.write(String(e&&e.stack||e));process.exit(1);});"
+priv const NODE_HOOK_SHIM: str = "const path=require('path');(async()=>{const hookPath=path.resolve(process.argv[1]);const hookArgs=JSON.parse(process.env.NS_HOOK_ARGS||'{}');const mod=require(hookPath);const fn=mod&&mod.__esModule&&typeof mod.default==='function'?mod.default:(typeof mod==='function'?mod:null);if(!fn)return;const logger={info:console.log,warn:console.warn,error:console.error,trace:()=>{},debug:()=>{}};const injector={resolve:n=>n==='$$logger'?logger:hookArgs};let res=fn.length<=1?fn(hookArgs):fn(logger,hookArgs,injector);if(res&&typeof res.then==='function')await res;})().catch(e=>{process.stderr.write(String(e&&e.stack||e));process.exit(1);});"
 
-priv fn sha256_file_if_exists(path: str) -> str needs { std.sys.Fs } fails { ns.core.error.CliError } {
-    if !ns.infra.is_file(path) {
-        return ""
+priv fn sha256_hook_file(path: str) -> str needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if !ns.fs.is_file(path) {
+        fail ns.core.error.CliError.new(
+            .HookFailed,
+            "NS_HOOK_MISSING",
+            "Hook script file does not exist: $path",
+        )
     }
-    let data = try {
-        std.sys.Fs.read(path)?
-    } catch {
-        e => fail ns.infra.io_to_cli(path, e)
-    }
+    let data = ns.fs.read_bytes_cli(path)?
     ns.core.hashes.sha256_hex(data)
 }
 
@@ -57,7 +57,7 @@ priv fn discover_all_hooks(project_dir: str) -> Vec<ns.core.ports.DiscoveredHook
                 let full_path = ns.infra.join_path(type_dir, fe.name)
                 let norm = ns.infra.normalize_slashes(full_path)
                 let _ = seen_paths.insert(norm)
-                let digest = sha256_file_if_exists(full_path)?
+                let digest = sha256_hook_file(full_path)?
                 hooks.push(ns.core.ports.DiscoveredHook {
                     hook_type: te.name.clone(),
                     name: fe.name.clone(),
@@ -83,7 +83,7 @@ priv fn discover_all_hooks(project_dir: str) -> Vec<ns.core.ports.DiscoveredHook
                 continue
             }
             let _ = seen_paths.insert(norm)
-            let digest = sha256_file_if_exists(full_path)?
+            let digest = sha256_hook_file(full_path)?
             hooks.push(ns.core.ports.DiscoveredHook {
                 hook_type: entry.r#type.clone(),
                 name: ns.infra.file_basename(full_path),
@@ -109,19 +109,19 @@ priv fn build_hook_spec(
     hook: ns.core.ports.DiscoveredHook,
     hook_args_json: str,
 ) -> ns.core.ports.ProcessSpec {
+    let args_payload = if hook_args_json.trim().is_empty() { "{}" } else { hook_args_json.clone() }
     let env_map: Map<str, str> = Map.new()
     env_map.insert("TNS-COMMANDLINE", "ns")
     env_map.insert("TNS-HOOK_FULL_PATH", hook.full_path.clone())
     env_map.insert("TNS-VERSION", ns.core.model.COMPAT_CLI_VERSION.clone())
-    env_map.insert("NS_HOOK_ARGS", hook_args_json.clone())
+    env_map.insert("NS_HOOK_ARGS", args_payload)
     env_map.insert("NS_PROJECT_DIR", project_dir.clone())
 
     let low = std.text.ascii_lower_str(hook.full_path)
-    let args_payload = if hook_args_json.trim().is_empty() { "{}" } else { hook_args_json.clone() }
     if low.ends_with(".js") || low.ends_with(".cjs") || low.ends_with(".mjs") {
         return ns.core.ports.ProcessSpec {
             program: "node",
-            args: ["-e", NODE_HOOK_SHIM, "--", hook.full_path.clone(), args_payload],
+            args: ["-e", NODE_HOOK_SHIM, "--", hook.full_path.clone()],
             cwd: .Some(project_dir.clone()),
             env: env_map,
             stream_tag: .Some("hook:${hook.hook_type}"),
@@ -201,50 +201,32 @@ priv fn install_hooks_from_pkg_dir(
         }
         for fe in files {
             if !(fe.kind is .File) || fe.name.starts_with(".") { continue }
-            let dest_dir = ns.infra.join_path(ns.infra.join_path(project_dir, "hooks"), te.name)
-            let dest_file = ns.infra.join_path(dest_dir, "$safe_name-${fe.name}")
-            if ns.infra.is_file(dest_file) { continue }
-            let src_file = ns.infra.join_path(src_type_dir, fe.name)
-            let data = try {
-                std.sys.Fs.read(src_file)?
-            } catch {
-                e => fail ns.infra.io_to_cli(src_file, e)
+            let dest_dir = ns.fs.join_path(ns.fs.join_path(project_dir, "hooks"), te.name)
+            let dest_file = ns.fs.join_path(dest_dir, "$safe_name-${fe.name}")
+            let src_file = ns.fs.join_path(src_type_dir, fe.name)
+            let data = ns.fs.read_bytes_cli(src_file)?
+            let src_hash = ns.core.hashes.sha256_hex(data)
+            let existed = ns.fs.is_file(dest_file)
+            if existed {
+                let existing = ns.fs.read_bytes_cli(dest_file)?
+                if ns.core.hashes.sha256_hex(existing) == src_hash {
+                    continue
+                }
             }
-            try {
-                std.sys.Fs.make_dir_all(dest_dir)?
-                std.sys.Fs.write_atomic(dest_file, data)?
-            } catch {
-                e => fail ns.infra.io_to_cli(dest_file, e)
-            }
+            ns.fs.write_bytes_atomic(dest_file, data)?
+            let action = if existed { "Updated" } else { "Installed" }
             ns.core.progress.ProgressSink.emit(.LogLine {
                 source: "hooks",
                 level: .Info,
-                text: "Installed plugin hook ${te.name}/$safe_name-${fe.name}",
+                text: "$action plugin hook ${te.name}/$safe_name-${fe.name}",
             })
         }
     }
 }
 
 priv fn encode_hooks_lock(entries: Map<str, str>) -> str {
-    let keys: Vec<str> = []
-    entries.for_each { k, _v => keys.push(k.clone()) }
-    keys.sort()
-
-    let b = std.bytes.Bytes.new()
-    b.push_str("{\"version\":1,\"hooks\":{")
-    for i in 0..keys.len() {
-        if i > 0 { b.push_byte(',') }
-        let k = keys[i]
-        let digest = match entries.get_view(k) {
-            .Some(v) => v.to_owned()
-            .None => ""
-        }
-        b.push_str(std.json.encode(k))
-        b.push_byte(':')
-        b.push_str(std.json.encode(digest))
-    }
-    b.push_str("}}")
-    let raw = b.to_str() ?? "{\"version\":1,\"hooks\":{}}"
+    let hooks_json = ns.core.encode_sorted_str_map(entries)
+    let raw = "{\"version\":1,\"hooks\":$hooks_json}"
     std.json.format_pretty(raw) ?? raw
 }
 
@@ -290,10 +272,42 @@ pub layer HookRunnerLive(no_hooks: bool): ns.core.ports.HookRunner needs {
             return
         }
         let all = discover_all_hooks(project_dir)?
+        let matching: Vec<ns.core.ports.DiscoveredHook> = []
         for hook in all {
-            if hook.hook_type != hook_name {
-                continue
+            if hook.hook_type == hook_name {
+                matching.push(hook.clone())
             }
+        }
+        if matching.is_empty() {
+            return
+        }
+
+        // Verify ALL matching hooks against `.ns-hooks.lock.json` before executing ANY hook.
+        let lock_path = ns.fs.join_path(project_dir, HOOKS_LOCK_FILE)
+        if ns.fs.is_file(lock_path) {
+            let locked_map = decode_hooks_lock(lock_path)?
+            for hook in matching {
+                let rel = relative_hook_key(project_dir, hook.full_path)
+                match locked_map.get_view(rel) {
+                    .None => fail ns.core.error.CliError.new(
+                        .HookVerifyFailed,
+                        "NS_HOOK_UNLOCKED",
+                        "Hook '$rel' is not recorded in $HOOKS_LOCK_FILE",
+                    ).with_hint("Run 'ns hooks lock' after auditing project hooks.")
+                    .Some(expected) => {
+                        if expected.to_owned() != hook.sha256 {
+                            fail ns.core.error.CliError.new(
+                                .HookVerifyFailed,
+                                "NS_HOOK_TAMPERED",
+                                "Hook '$rel' SHA-256 mismatch against $HOOKS_LOCK_FILE",
+                            ).with_hint("Inspect the hook for tampering or run 'ns hooks lock'.")
+                        }
+                    }
+                }
+            }
+        }
+
+        for hook in matching {
             ns.core.progress.ProgressSink.emit(.StageStart {
                 stage: "hook:$hook_name",
                 detail: hook.name.clone(),
@@ -321,35 +335,10 @@ pub layer HookRunnerLive(no_hooks: bool): ns.core.ports.HookRunner needs {
     }
 
     fn install_plugin_hooks(project_dir: str) fails { ns.core.error.CliError } {
-        let nm_dir = ns.infra.join_path(project_dir, "node_modules")
-        if !ns.infra.is_dir(nm_dir) {
-            return
-        }
-        let entries = try {
-            std.sys.Fs.list(nm_dir)?
-        } catch {
-            e => fail ns.infra.io_to_cli(nm_dir, e)
-        }
-        for e in entries {
-            if !(e.kind is .Dir) || e.name.starts_with(".") {
-                continue
-            }
-            let full = ns.infra.join_path(nm_dir, e.name)
-            if e.name.starts_with("@") {
-                let scoped = try {
-                    std.sys.Fs.list(full)?
-                } catch {
-                    std.sys.IoError { .. } => continue
-                }
-                for se in scoped {
-                    if !(se.kind is .Dir) || se.name.starts_with(".") { continue }
-                    let pkg_name = "${e.name}/${se.name}"
-                    let pkg_dir = ns.infra.join_path(full, se.name)
-                    install_hooks_from_pkg_dir(project_dir, pkg_name, pkg_dir)?
-                }
-            } else {
-                install_hooks_from_pkg_dir(project_dir, e.name, full)?
-            }
+        let nm_dir = ns.fs.join_path(project_dir, "node_modules")
+        let pkgs = ns.infra.list_node_module_packages(nm_dir)?
+        for pair in pkgs {
+            install_hooks_from_pkg_dir(project_dir, pair.0, pair.1)?
         }
     }
 

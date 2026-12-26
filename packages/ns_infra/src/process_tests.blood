@@ -122,6 +122,23 @@ test "ProcessRunnerLive runs real streaming command and resolves which on MemFs"
         }
         let code = ns.core.ports.ProcessRunner.run_streaming(spec)?
         assert code == 0
+
+        // Inherit stdio path runs via std.sys.run_raw_inherit and returns exit code cleanly
+        let inherit_spec = if is_win {
+            ns.core.ports.ProcessSpec {
+                program: "cmd",
+                args: ["/c", "exit 0"],
+                inherit_stdio: true,
+            }
+        } else {
+            ns.core.ports.ProcessSpec {
+                program: "sh",
+                args: ["-c", "exit 0"],
+                inherit_stdio: true,
+            }
+        }
+        let inherit_code = ns.core.ports.ProcessRunner.run_streaming(inherit_spec)?
+        assert inherit_code == 0
     }
 
     let saw_streamed = std.sync.Shared.with_mutex(shared_events, |mut st| {
@@ -149,6 +166,8 @@ test "ProcessRunnerLive runs real streaming command and resolves which on MemFs"
     } {
         if std.os.target() is .Windows {
             std.sys.Fs.make_dir_all("C:\\fakebin")?
+            // Create both extensionless POSIX shim and .cmd wrapper; PATHEXT must win over bare ""
+            std.sys.write_text("C:\\fakebin\\mytool", "#!/bin/sh\necho posix\n")?
             std.sys.write_text("C:\\fakebin\\mytool.cmd", "@echo off\n")?
             std.sys.Env.Test.set("PATH", "C:\\fakebin")
             std.sys.Env.Test.set("PATHEXT", ".EXE;.CMD;.BAT")

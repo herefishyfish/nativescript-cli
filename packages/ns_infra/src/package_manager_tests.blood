@@ -95,10 +95,43 @@ test "PackageManagerLive maps install, add, remove, and view_latest_version acro
     let ok = std.sync.Shared.with_mutex(shared_proc, |mut st| {
         if st.calls.len() != 6 { return false }
         let c0 = st.calls[0].program == "pnpm" && std.text.join(st.calls[0].args, " ") == "install --ignore-scripts"
-        let c1 = st.calls[1].program == "npm" && std.text.join(st.calls[1].args, " ") == "install --save @nativescript/core"
-        let c2 = st.calls[2].program == "bun" && std.text.join(st.calls[2].args, " ") == "add --dev @nativescript/webpack"
-        let c3 = st.calls[3].program == "yarn" && std.text.join(st.calls[3].args, " ") == "remove old-pkg"
+        let c1 = st.calls[1].program == "npm" && std.text.join(st.calls[1].args, " ") == "install --save -- @nativescript/core"
+        let c2 = st.calls[2].program == "bun" && std.text.join(st.calls[2].args, " ") == "add --dev -- @nativescript/webpack"
+        let c3 = st.calls[3].program == "yarn" && std.text.join(st.calls[3].args, " ") == "remove -- old-pkg"
         c0 && c1 && c2 && c3
     })
     assert ok
+}
+
+test "PackageManagerLive rejects flag-injection package specs" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.settings.SettingsStoreLive(.Some("/pm-prof-sec")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+    } {
+        let r1 = try ns.core.ports.PackageManager.add_packages(
+            "/app",
+            .Npm,
+            ["--registry=https://evil.example"],
+            ns.core.ports.InstallOptions {},
+        )
+        assert r1.is_err()
+
+        let r2 = try ns.core.ports.PackageManager.remove_packages("/app", .Yarn, ["--force"])
+        assert r2.is_err()
+
+        let r3 = try ns.core.ports.PackageManager.view_latest_version(.Npm, "--registry=https://evil.example")
+        assert r3.is_err()
+    }
+
+    let calls = std.sync.Shared.with_mutex(shared_proc, |mut st| st.calls.len())
+    assert calls == 0
 }

@@ -115,3 +115,79 @@ test "ExtensionHostLive rejects conflicting extension commands" {
         }
     }
 }
+
+test "ExtensionHostLive blocks path traversal in uninstall_extension and manifest escape in dispatch_extension" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.settings.SettingsStoreLive(.Some("/prof-sec")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+        ns.infra.extensions.ExtensionHostLive,
+    } {
+        std.sys.Fs.make_dir_all("/prof-sec/victim")?
+        std.sys.write_text("/prof-sec/victim/keep.txt", "safe")?
+        std.sys.Fs.make_dir_all("/prof-sec/extensions/node_modules/real-pkg")?
+        std.sys.write_text("/prof-sec/extensions/node_modules/real-pkg/index.js", "")?
+
+        // Malicious uninstall targets must all fail and leave directories untouched
+        let bad_names: Vec<str> = [
+            "",
+            ".",
+            "..",
+            "../victim",
+            "node_modules",
+            "NODE_MODULES",
+            "/prof-sec/victim",
+            "C:\\Windows\\System32",
+            "foo/bar",
+            "foo\\bar",
+            "@acme/../victim",
+        ]
+        for bad in bad_names {
+            let r = try ns.core.ports.ExtensionHost.uninstall_extension(bad)
+            assert r.is_err()
+        }
+        assert ns.fs.is_file("/prof-sec/victim/keep.txt")
+        assert ns.fs.is_dir("/prof-sec/extensions/node_modules/real-pkg")
+
+        // Malicious manifests attempting binary / script escape outside install_dir
+        std.sys.Fs.make_dir_all("/prof-sec/extensions/ext-bin-trav")?
+        std.sys.write_text(
+            "/prof-sec/extensions/ext-bin-trav/package.json",
+            "{\"name\":\"ext-bin-trav\",\"version\":\"1.0.0\",\"nativescript\":{\"bloodBinary\":\"../outside-bin\",\"commands\":[\"evil-bin-trav\"]}}",
+        )?
+        std.sys.Fs.make_dir_all("/prof-sec/extensions/ext-bin-abs")?
+        std.sys.write_text(
+            "/prof-sec/extensions/ext-bin-abs/package.json",
+            "{\"name\":\"ext-bin-abs\",\"version\":\"1.0.0\",\"nativescript\":{\"bloodBinary\":\"/usr/bin/sh\",\"commands\":[\"evil-bin-abs\"]}}",
+        )?
+        std.sys.Fs.make_dir_all("/prof-sec/extensions/ext-cmd-trav")?
+        std.sys.write_text(
+            "/prof-sec/extensions/ext-cmd-trav/package.json",
+            "{\"name\":\"ext-cmd-trav\",\"version\":\"1.0.0\",\"nativescript\":{\"commands\":{\"evil-cmd\":\"../../escape.js\"}}}",
+        )?
+        std.sys.Fs.make_dir_all("/prof-sec/extensions/ext-main-abs")?
+        std.sys.write_text(
+            "/prof-sec/extensions/ext-main-abs/package.json",
+            "{\"name\":\"ext-main-abs\",\"version\":\"1.0.0\",\"main\":\"/tmp/pwn.js\",\"nativescript\":{\"commands\":[\"evil-main\"]}}",
+        )?
+
+        for cmd in ["evil-bin-trav", "evil-bin-abs", "evil-cmd", "evil-main"] {
+            let dr = try ns.core.ports.ExtensionHost.dispatch_extension(cmd, [], .None)
+            assert dr.is_err()
+            if dr.err() is .Some(err) {
+                assert err.code == "NS_PATH_ESCAPE"
+            }
+        }
+    }
+
+    let calls = std.sync.Shared.with_mutex(shared_proc, |mut st| st.calls.len())
+    assert calls == 0
+}

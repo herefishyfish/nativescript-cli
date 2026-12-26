@@ -258,5 +258,33 @@ export default defineConfig((env: ConfigEnv) => mergeConfig(
         assert cjs_cfg.id == "org.nativescript.cjs"
         assert cjs_cfg.app_path == "visionos"
         assert cjs_cfg.source_kind is .NodeDynamicEval
+
+        // Lexer-aware TS transform: comments & strings containing `export default` / `as` / `satisfies` must not be corrupted
+        std.sys.write_text(
+            "$dir/commented.config.ts",
+            """
+// export default { id: 'wrong.line.comment' } as NativeScriptConfig
+/* export default { id: 'wrong.block.comment' } satisfies NativeScriptConfig */
+import { defineConfig } from 'nativescript';
+import type { ConfigEnv, NativeScriptConfig } from 'nativescript';
+
+export default defineConfig((env: ConfigEnv) => ({
+  id: 'org.nativescript.lexerok',
+  appPath: env.platform === 'ios' ? 'src-ios' : 'src',
+  android: {
+    v8Flags: "export default keep as string satisfies literal",
+  },
+} as NativeScriptConfig));
+""",
+        )?
+        let lex_cfg = ns.core.ports.ConfigLoader.load_project_config(
+            dir,
+            ns.core.config.ConfigEnv { platform: .Some("ios"), project_dir: dir.clone() },
+            .Some("commented.config.ts"),
+        )?
+        assert lex_cfg.id == "org.nativescript.lexerok"
+        assert lex_cfg.app_path == "src-ios"
+        assert lex_cfg.android.v8_flags == .Some("export default keep as string satisfies literal")
+        assert lex_cfg.source_kind is .NodeDynamicEval
     }
 }

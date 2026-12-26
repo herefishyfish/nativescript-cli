@@ -62,3 +62,28 @@ test "SettingsStoreLive resolves platform profile dir and legacy user-settings p
         assert ns.core.ports.SettingsStore.get_package_manager()? == .Some(.Yarn)
     }
 }
+
+test "SettingsStoreLive preserves non-string JSON types in user-settings.json on write and delete" {
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.infra.settings.SettingsStoreLive(.Some("/typed-prof")),
+    } {
+        std.sys.Fs.make_dir_all("/typed-prof")?
+        std.sys.write_text(
+            "/typed-prof/user-settings.json",
+            "{\"analytics\":true,\"retryCount\":3,\"nested\":{\"enabled\":false},\"tags\":[\"a\",\"b\"],\"obsolete\":\"bye\"}",
+        )?
+
+        ns.core.ports.SettingsStore.set_setting("theme", "dark")?
+        ns.core.ports.SettingsStore.delete_setting("obsolete")?
+
+        let val = ns.fs.read_json_value("/typed-prof/user-settings.json")?
+        assert match val.get_view("analytics") { .Some(v) => v.to_owned() is .Bool { value: true }, .None => false }
+        assert match val.get_view("retryCount") { .Some(v) => v.to_owned() is .Number { .. }, .None => false }
+        assert match val.get_view("nested") { .Some(v) => v.to_owned() is .Object { .. }, .None => false }
+        assert match val.get_view("tags") { .Some(v) => v.to_owned() is .List { .. }, .None => false }
+        assert match val.get_view("theme") { .Some(v) => v.to_owned() is .Str { value: "dark" }, .None => false }
+        assert val.get_view("obsolete").is_none()
+    }
+}

@@ -24,49 +24,35 @@ pub fn resolve_profile_dir(override_dir: Option<str>) -> str needs { std.sys.Env
         }
     }
     if std.os.target() is .Windows {
-        if std.sys.Env.var("APPDATA") is .Some(appdata) {
-            if !appdata.trim().is_empty() {
-                return ns.infra.join_path(appdata.trim(), ".nativescript-cli")
-            }
+        if ns.infra.env_var_any(["APPDATA", "AppData"]) is .Some(appdata) {
+            return ns.fs.join_path(appdata.trim(), ".nativescript-cli")
         }
-        if std.sys.Env.var("AppData") is .Some(appdata) {
-            if !appdata.trim().is_empty() {
-                return ns.infra.join_path(appdata.trim(), ".nativescript-cli")
-            }
-        }
-        if std.sys.Env.var("USERPROFILE") is .Some(home) {
-            if !home.trim().is_empty() {
-                let roaming = ns.infra.join_path(ns.infra.join_path(home.trim(), "AppData"), "Roaming")
-                return ns.infra.join_path(roaming, ".nativescript-cli")
-            }
+        if ns.infra.env_var_any(["USERPROFILE", "UserProfile"]) is .Some(home) {
+            let roaming = ns.fs.join_path(ns.fs.join_path(home.trim(), "AppData"), "Roaming")
+            return ns.fs.join_path(roaming, ".nativescript-cli")
         }
         fail ns.core.error.io_err("profile_dir", "APPDATA / USERPROFILE environment variable is not set")
     }
-    if std.sys.Env.var("HOME") is .Some(home) {
-        if !home.trim().is_empty() {
-            let local_share = ns.infra.join_path(ns.infra.join_path(home.trim(), ".local"), "share")
-            return ns.infra.join_path(local_share, ".nativescript-cli")
-        }
+    if ns.infra.env_var_any(["HOME"]) is .Some(home) {
+        let local_share = ns.fs.join_path(ns.fs.join_path(home.trim(), ".local"), "share")
+        return ns.fs.join_path(local_share, ".nativescript-cli")
     }
     fail ns.core.error.io_err("profile_dir", "HOME environment variable is not set")
 }
 
-priv fn load_user_settings_map(dir: str) -> Map<str, str> needs { std.sys.Fs } fails { ns.core.error.CliError } {
-    let path = ns.infra.join_path(dir, USER_SETTINGS_FILE)
-    let out: Map<str, str> = Map.new()
-    if !ns.infra.path_exists(path) {
+priv fn load_user_settings_values(dir: str) -> Map<str, std.json.Value> needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let path = ns.fs.join_path(dir, USER_SETTINGS_FILE)
+    let out: Map<str, std.json.Value> = Map.new()
+    if !ns.fs.path_exists(path) {
         return out
     }
-    let val = ns.infra.read_json_value(path)?
+    let val = ns.fs.read_json_value(path)?
     match val {
         .Object { keys, values } => {
             for i in 0..keys.len() {
                 let k = std.buf.get(keys, i)
                 let v = std.buf.get(values, i)
-                match v.as_str() {
-                    .Some(s) => out.insert(k.clone(), move s)
-                    .None => out.insert(k.clone(), v.encode())
-                }
+                out.insert(k.clone(), v.clone())
             }
             out
         }
@@ -74,7 +60,7 @@ priv fn load_user_settings_map(dir: str) -> Map<str, str> needs { std.sys.Fs } f
     }
 }
 
-priv fn save_user_settings_map(dir: str, map: Map<str, str>) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+priv fn save_user_settings_values(dir: str, map: Map<str, std.json.Value>) needs { std.sys.Fs } fails { ns.core.error.CliError } {
     let keys: Vec<str> = []
     map.for_each { k, _v => keys.push(k.clone()) }
     keys.sort()
@@ -84,19 +70,26 @@ priv fn save_user_settings_map(dir: str, map: Map<str, str>) needs { std.sys.Fs 
     for i in 0..keys.len() {
         if i > 0 { b.push_byte(',') }
         let k = keys[i]
-        let v = match map.get_view(k) {
-            .Some(sv) => sv.to_owned()
-            .None => ""
+        let v_encoded = match map.get_view(k) {
+            .Some(val) => val.to_owned().encode()
+            .None => "null"
         }
         b.push_str(std.json.encode(k))
         b.push_byte(':')
-        b.push_str(std.json.encode(v))
+        b.push_str(v_encoded)
     }
     b.push_byte('}')
     let raw = b.to_str() ?? "{}"
     let pretty = std.json.format_pretty(raw) ?? raw
-    let path = ns.infra.join_path(dir, USER_SETTINGS_FILE)
-    ns.infra.write_text_atomic(path, pretty)?
+    let path = ns.fs.join_path(dir, USER_SETTINGS_FILE)
+    ns.fs.write_text_atomic(path, pretty)?
+}
+
+priv fn json_value_to_setting_str(v: std.json.Value) -> str {
+    match v.as_str() {
+        .Some(s) => s
+        .None => v.encode()
+    }
 }
 
 pub layer SettingsStoreLive(override_dir: Option<str>): ns.core.ports.SettingsStore needs {
@@ -109,32 +102,32 @@ pub layer SettingsStoreLive(override_dir: Option<str>): ns.core.ports.SettingsSt
 
     fn get_setting(key: str) -> Option<str> fails { ns.core.error.CliError } {
         let dir = resolve_profile_dir(override_dir)?
-        let map = load_user_settings_map(dir)?
+        let map = load_user_settings_values(dir)?
         match map.get_view(key) {
-            .Some(v) => .Some(v.to_owned())
+            .Some(v) => .Some(json_value_to_setting_str(v.to_owned()))
             .None => .None
         }
     }
 
     fn set_setting(key: str, value: str) fails { ns.core.error.CliError } {
         let dir = resolve_profile_dir(override_dir)?
-        let map = load_user_settings_map(dir)?
-        map.insert(key.clone(), value.clone())
-        save_user_settings_map(dir, map)?
+        let map = load_user_settings_values(dir)?
+        map.insert(key.clone(), std.json.Value.Str { value: value.clone() })
+        save_user_settings_values(dir, map)?
     }
 
     fn delete_setting(key: str) fails { ns.core.error.CliError } {
         let dir = resolve_profile_dir(override_dir)?
-        let map = load_user_settings_map(dir)?
+        let map = load_user_settings_values(dir)?
         let _ = map.remove(key)
-        save_user_settings_map(dir, map)?
+        save_user_settings_values(dir, map)?
     }
 
     fn get_package_manager() -> Option<ns.core.model.PackageManagerKind> fails { ns.core.error.CliError } {
         let dir = resolve_profile_dir(override_dir)?
-        let pm_path = ns.infra.join_path(dir, PACKAGE_MANAGER_FILE)
-        if ns.infra.path_exists(pm_path) {
-            let text = ns.infra.read_text_cli(pm_path)?
+        let pm_path = ns.fs.join_path(dir, PACKAGE_MANAGER_FILE)
+        if ns.fs.path_exists(pm_path) {
+            let text = ns.fs.read_text_cli(pm_path)?
             let decoded = try {
                 std.json.decode<PackageManagerFile>(text)?
             } catch {
@@ -143,30 +136,30 @@ pub layer SettingsStoreLive(override_dir: Option<str>): ns.core.ports.SettingsSt
             return ns.core.model.PackageManagerKind.parse(decoded.package_manager)
         }
         // Legacy fallback: check user-settings.json["packageManager"]
-        let map = load_user_settings_map(dir)?
+        let map = load_user_settings_values(dir)?
         match map.get_view("packageManager") {
-            .Some(v) => ns.core.model.PackageManagerKind.parse(v.to_owned())
+            .Some(v) => ns.core.model.PackageManagerKind.parse(json_value_to_setting_str(v.to_owned()))
             .None => .None
         }
     }
 
     fn set_package_manager(pm: ns.core.model.PackageManagerKind) fails { ns.core.error.CliError } {
         let dir = resolve_profile_dir(override_dir)?
-        let pm_path = ns.infra.join_path(dir, PACKAGE_MANAGER_FILE)
+        let pm_path = ns.fs.join_path(dir, PACKAGE_MANAGER_FILE)
         let raw = std.json.encode(PackageManagerFile {
             package_manager: ns.core.model.PackageManagerKind.canonical_name(pm),
         })
         let pretty = std.json.format_pretty(raw) ?? raw
-        ns.infra.write_text_atomic(pm_path, pretty)?
+        ns.fs.write_text_atomic(pm_path, pretty)?
     }
 
     fn get_proxy() -> Option<ns.core.ports.ProxySettings> fails { ns.core.error.CliError } {
         let dir = resolve_profile_dir(override_dir)?
-        let proxy_path = ns.infra.join_path(dir, PROXY_SETTINGS_FILE)
-        if !ns.infra.path_exists(proxy_path) {
+        let proxy_path = ns.fs.join_path(dir, PROXY_SETTINGS_FILE)
+        if !ns.fs.path_exists(proxy_path) {
             return .None
         }
-        let text = ns.infra.read_text_cli(proxy_path)?
+        let text = ns.fs.read_text_cli(proxy_path)?
         let proxy = try {
             std.json.decode<ns.core.ports.ProxySettings>(text)?
         } catch {
@@ -177,26 +170,15 @@ pub layer SettingsStoreLive(override_dir: Option<str>): ns.core.ports.SettingsSt
 
     fn set_proxy(proxy: ns.core.ports.ProxySettings) fails { ns.core.error.CliError } {
         let dir = resolve_profile_dir(override_dir)?
-        let proxy_path = ns.infra.join_path(dir, PROXY_SETTINGS_FILE)
+        let proxy_path = ns.fs.join_path(dir, PROXY_SETTINGS_FILE)
         let raw = std.json.encode(proxy)
         let pretty = std.json.format_pretty(raw) ?? raw
-        ns.infra.write_text_atomic(proxy_path, pretty)?
+        ns.fs.write_text_atomic(proxy_path, pretty)?
     }
 
     fn clear_proxy() fails { ns.core.error.CliError } {
         let dir = resolve_profile_dir(override_dir)?
-        let proxy_path = ns.infra.join_path(dir, PROXY_SETTINGS_FILE)
-        if !ns.infra.path_exists(proxy_path) {
-            return
-        }
-        try {
-            std.sys.Fs.remove(proxy_path)?
-        } catch {
-            e => {
-                if !(e.kind is .NotFound) {
-                    fail ns.infra.io_to_cli(proxy_path, e)
-                }
-            }
-        }
+        let proxy_path = ns.fs.join_path(dir, PROXY_SETTINGS_FILE)
+        ns.fs.remove_file_if_exists(proxy_path)?
     }
 }

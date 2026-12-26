@@ -52,8 +52,10 @@ test "HookRunnerLive lists, runs, skips on no_hooks, and installs plugin hooks" 
     let ran_ok = std.sync.Shared.with_mutex(shared_proc, |mut st| {
         if st.calls.len() != 2 { return false }
         let c0 = st.calls[0].program == "node"
+            && st.calls[0].args.len() == 4
             && st.calls[0].env.contains("TNS-HOOK_FULL_PATH")
             && st.calls[0].env.contains("TNS-VERSION")
+            && st.calls[0].env.contains("NS_HOOK_ARGS")
         let c1 = st.calls[1].program == "sh"
         c0 && c1
     })
@@ -125,4 +127,74 @@ test "HookRunnerLive lock_hooks and verify_hooks detect matched, mismatched, mis
         assert dirty.missing.len() == 1
         assert dirty.unlocked.len() == 1
     }
+}
+
+test "HookRunnerLive enforces lockfile during run_hook, rejects missing inline hooks, and updates changed plugin hooks" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(false),
+    } {
+        std.sys.Fs.make_dir_all("/enforced/hooks/after-prepare")?
+        std.sys.write_text("/enforced/hooks/after-prepare/01.js", "module.exports = () => {};\n")?
+
+        let _ = ns.core.ports.HookRunner.lock_hooks("/enforced")?
+
+        // Locked & unmodified -> executes cleanly
+        ns.core.ports.HookRunner.run_hook("/enforced", "after-prepare", "{}")?
+
+        // Tampered hook -> rejected with HookVerifyFailed before execution
+        std.sys.write_text("/enforced/hooks/after-prepare/01.js", "module.exports = () => { /* evil */ };\n")?
+        let r_tamp = try ns.core.ports.HookRunner.run_hook("/enforced", "after-prepare", "{}")
+        assert r_tamp.is_err()
+        if r_tamp.err() is .Some(err) {
+            assert err.kind is .HookVerifyFailed
+        }
+
+        // Restore 01.js, add new unlocked hook -> rejected with HookVerifyFailed
+        std.sys.write_text("/enforced/hooks/after-prepare/01.js", "module.exports = () => {};\n")?
+        std.sys.write_text("/enforced/hooks/after-prepare/02-new.js", "module.exports = () => {};\n")?
+        let r_unlk = try ns.core.ports.HookRunner.run_hook("/enforced", "after-prepare", "{}")
+        assert r_unlk.is_err()
+        if r_unlk.err() is .Some(err) {
+            assert err.kind is .HookVerifyFailed
+        }
+
+        // Missing inline hook script -> fails with HookFailed (never hashed as "")
+        std.sys.Fs.make_dir_all("/missing-inline")?
+        std.sys.write_text(
+            "/missing-inline/nativescript.config.ts",
+            "export default { id: 'org.miss', hooks: [{ type: 'before-prepare', script: 'scripts/does-not-exist.js' }] };\n",
+        )?
+        let r_miss = try ns.core.ports.HookRunner.run_hook("/missing-inline", "before-prepare", "{}")
+        assert r_miss.is_err()
+        if r_miss.err() is .Some(err) {
+            assert err.kind is .HookFailed
+        }
+
+        // Plugin hook upgrade overwrites stale hook when source SHA-256 changes
+        std.sys.Fs.make_dir_all("/upg/node_modules/@acme/plug/hooks/after-prepare")?
+        std.sys.write_text(
+            "/upg/node_modules/@acme/plug/package.json",
+            "{\"name\":\"@acme/plug\",\"version\":\"1.0.0\",\"nativescript\":{}}",
+        )?
+        std.sys.write_text("/upg/node_modules/@acme/plug/hooks/after-prepare/run.js", "// v1\n")?
+        ns.core.ports.HookRunner.install_plugin_hooks("/upg")?
+        assert ns.fs.read_text_cli("/upg/hooks/after-prepare/acme-plug-run.js")? == "// v1\n"
+
+        std.sys.write_text("/upg/node_modules/@acme/plug/hooks/after-prepare/run.js", "// v2 upgraded\n")?
+        ns.core.ports.HookRunner.install_plugin_hooks("/upg")?
+        assert ns.fs.read_text_cli("/upg/hooks/after-prepare/acme-plug-run.js")? == "// v2 upgraded\n"
+    }
+
+    // Only the initial verified run_hook should have invoked node
+    let calls = std.sync.Shared.with_mutex(shared_proc, |mut st| st.calls.len())
+    assert calls == 1
 }
