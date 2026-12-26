@@ -1,5 +1,54 @@
 namespace ns.cli.cmd_plugins_hooks
 
+priv fn strip_pkg_version_spec(spec: str) -> str {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() { return "" }
+    let start: u64 = if trimmed.byte(0) == '@' { 1 } else { 0 }
+    let i = start
+    while i < trimmed.len() {
+        if trimmed.byte(i) == '@' {
+            let v: view str = trimmed[0..i]
+            return v.to_owned()
+        }
+        i += 1
+    }
+    trimmed
+}
+
+priv fn persist_plugin_vars(
+    project_dir: str,
+    plugins: Vec<str>,
+    plugin_vars: Map<str, str>,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if plugin_vars.is_empty() || plugins.is_empty() {
+        return
+    }
+    let pkg_path = ns.fs.join_path(project_dir, "package.json")
+    if !ns.fs.is_file(pkg_path) {
+        return
+    }
+    let base_text = ns.fs.read_text_cli(pkg_path)?
+    let vars_json = ns.core.encode_sorted_str_map(plugin_vars)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"nativescript\":{")
+    let first = true
+    for spec in plugins {
+        let pkg_name = strip_pkg_version_spec(spec)
+        if pkg_name.is_empty() { continue }
+        if !first { b.push_byte(',') }
+        first = false
+        b.push_str(std.json.encode("$pkg_name-variables"))
+        b.push_byte(':')
+        b.push_str(vars_json)
+    }
+    b.push_str("}}")
+    if first {
+        return
+    }
+    let merged = ns.core.config.merge_config_json(base_text, b.to_str() ?? "{}")?
+    ns.fs.write_text_atomic(pkg_path, merged)?
+}
+
 priv fn handle_plugin_list(
     global: ns.core.model.GlobalOptions,
 ) -> ns.core.ports.CommandOutcome needs {
@@ -19,13 +68,8 @@ priv fn handle_plugin_list(
     } else {
         b.push_str("NativeScript plugins (${report.included.len()}):")
         for p in report.included {
-            let flags: Vec<str> = []
-            if p.has_android_native { flags.push("android") }
-            if p.has_ios_native { flags.push("ios") }
-            if p.has_visionos_native { flags.push("visionos") }
-            if p.has_tvos_native { flags.push("tvos") }
-            if p.has_hooks { flags.push("hooks") }
-            let tag = if flags.is_empty() { "js" } else { std.text.join(flags, ",") }
+            let base_tag = p.native_tags()
+            let tag = if p.has_hooks { "$base_tag,hooks" } else { base_tag }
             b.push_str("\n  - ${p.name}@${p.version} [$tag]")
         }
     }
@@ -72,21 +116,26 @@ priv fn handle_plugin_mutate(
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
 ) -> ns.core.ports.CommandOutcome needs {
+    std.sys.Fs,
     ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
     ns.core.ports.PackageManager,
+    ns.core.ports.HookRunner,
 } fails { ns.core.error.CliError } {
     let project_dir = ns.cli.output.resolve_project_dir(global)?
     let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), .None)?
-    if parsed.positionals.is_empty() {
-        fail ns.core.error.usage("Usage: ns plugin <add|remove|update> <plugin...>")
-    }
     let opts = ns.core.ports.InstallOptions {
         ignore_scripts: parsed.flag_bool("ignore-scripts", false),
         link: parsed.flag_bool("link", false),
     }
     match command_id {
         "plugin|add" | "plugin|install" => {
+            if parsed.positionals.is_empty() {
+                fail ns.core.error.usage("Usage: ns plugin add <plugin...> [--var.<k>=<v>]")
+            }
             ns.core.ports.PackageManager.add_packages(project_dir, pm, parsed.positionals, opts)?
+            persist_plugin_vars(project_dir, parsed.positionals, parsed.plugin_vars)?
+            ns.core.ports.HookRunner.install_plugin_hooks(project_dir)?
             let joined = std.text.join(parsed.positionals, ", ")
             ns.core.ports.CommandOutcome {
                 exit_code: 0,
@@ -95,6 +144,9 @@ priv fn handle_plugin_mutate(
             }
         }
         "plugin|remove" => {
+            if parsed.positionals.is_empty() {
+                fail ns.core.error.usage("Usage: ns plugin remove <plugin...>")
+            }
             ns.core.ports.PackageManager.remove_packages(project_dir, pm, parsed.positionals)?
             let joined = std.text.join(parsed.positionals, ", ")
             ns.core.ports.CommandOutcome {
@@ -104,13 +156,36 @@ priv fn handle_plugin_mutate(
             }
         }
         "plugin|update" => {
-            ns.core.ports.PackageManager.remove_packages(project_dir, pm, parsed.positionals)?
-            ns.core.ports.PackageManager.add_packages(project_dir, pm, parsed.positionals, opts)?
-            let joined = std.text.join(parsed.positionals, ", ")
+            let targets: Vec<str> = if !parsed.positionals.is_empty() {
+                parsed.positionals.clone()
+            } else {
+                let cfg = ns.core.ports.ConfigLoader.load_project_config(
+                    project_dir,
+                    ns.core.config.ConfigEnv { command: .Some("plugin update"), project_dir: project_dir.clone() },
+                    global.config_name,
+                )?
+                let report = ns.core.ports.ProjectScanner.scan_plugins(project_dir, cfg)?
+                let found: Vec<str> = []
+                for p in report.included {
+                    found.push(p.name.clone())
+                }
+                found
+            }
+            if targets.is_empty() {
+                return ns.core.ports.CommandOutcome {
+                    exit_code: 0,
+                    summary: "No installed NativeScript plugins found to update.",
+                    data_json: .Some("[]"),
+                }
+            }
+            // Upgrade directly via PM without removing first so a failed network install never strips existing plugins.
+            ns.core.ports.PackageManager.add_packages(project_dir, pm, targets, opts)?
+            ns.core.ports.HookRunner.install_plugin_hooks(project_dir)?
+            let joined = std.text.join(targets, ", ")
             ns.core.ports.CommandOutcome {
                 exit_code: 0,
                 summary: "Updated plugin(s): $joined",
-                data_json: .Some(std.json.encode(parsed.positionals)),
+                data_json: .Some(std.json.encode(targets)),
             }
         }
         _ => fail ns.core.error.unknown_command(command_id, .None)
@@ -140,8 +215,7 @@ priv fn handle_plugin_create(
 ) -> ns.core.ports.CommandOutcome needs { ns.core.ports.ScaffoldService } fails { ns.core.error.CliError } {
     let name = parsed.positional(0) ?? parsed.flag_str("plugin-name") ?? "nativescript-plugin"
     let base = global.project_path.clone() ?? "."
-    let target = ns.infra.join_path(base, name)
-    let created = ns.core.ports.ScaffoldService.create_plugin(name, target, parsed.flag_str("template"))?
+    let created = ns.core.ports.ScaffoldService.create_plugin(name, base, parsed.flag_str("template"))?
     ns.core.ports.CommandOutcome {
         exit_code: 0,
         summary: "Created plugin '$name' at $created.",
@@ -195,12 +269,17 @@ priv fn handle_hooks(
         "hooks|verify" => {
             let res = ns.core.ports.HookRunner.verify_hooks(project_dir)?
             if !res.ok {
-                let detail = "mismatched=${res.mismatched.len()}, missing=${res.missing.len()}, unlocked=${res.unlocked.len()}"
-                fail ns.core.error.CliError.new(
-                    .HookVerifyFailed,
-                    "NS_HOOK_VERIFY_FAILED",
-                    "Hook verification failed ($detail).",
-                ).with_hint("Run `ns hooks lock` after auditing modified hook scripts.")
+                let b = std.bytes.Bytes.new()
+                b.push_str("Hook verification failed (matched=${res.matched}, mismatched=${res.mismatched.len()}, missing=${res.missing.len()}, unlocked=${res.unlocked.len()}):")
+                for p in res.mismatched { b.push_str("\n  [mismatched] $p") }
+                for p in res.missing { b.push_str("\n  [missing]    $p") }
+                for p in res.unlocked { b.push_str("\n  [unlocked]   $p") }
+                b.push_str("\nhint: Run `ns hooks lock` after auditing modified hook scripts.")
+                return ns.core.ports.CommandOutcome {
+                    exit_code: 1u8,
+                    summary: b.to_str() ?? "",
+                    data_json: .Some(std.json.encode(res)),
+                }
             }
             ns.core.ports.CommandOutcome {
                 exit_code: 0,
@@ -268,6 +347,7 @@ pub fn dispatch(
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
 ) -> ns.core.ports.CommandOutcome needs {
+    std.sys.Fs,
     ns.core.ports.ProjectScanner,
     ns.core.ports.ConfigLoader,
     ns.core.ports.PackageManager,

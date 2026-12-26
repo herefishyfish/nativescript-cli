@@ -28,11 +28,10 @@ priv fn handle_create(
         _ => fail ns.core.error.usage("Usage: ns create <projectName> [--template <name>] [--appid <id>]")
     }
     let base_dir = global.project_path.clone() ?? "."
-    let target_dir = ns.infra.join_path(base_dir, name)
     let template = resolve_template_flag(parsed)
     let created = ns.core.ports.ScaffoldService.create_project(ns.core.ports.CreateProjectRequest {
         name: name.clone(),
-        target_dir,
+        target_dir: base_dir,
         template: template.clone(),
         app_id: parsed.flag_str("appid"),
         force: parsed.flag_bool("force", false),
@@ -66,19 +65,15 @@ priv fn handle_clean(
     let existing: Vec<str> = []
     let removed: Vec<str> = []
     for t in targets {
-        if ns.infra.path_exists(t) {
+        if ns.fs.path_exists(t) {
             existing.push(t.clone())
             if !dry_run {
-                try {
-                    if ns.infra.is_dir(t) {
-                        std.sys.Fs.remove_tree(t)?
-                    } else {
-                        std.sys.Fs.remove(t)?
-                    }
-                    removed.push(t.clone())
-                } catch {
-                    std.sys.IoError { kind, .. } => fail ns.core.error.io_err(t, "failed to clean ($kind)")
+                if ns.fs.is_dir(t) {
+                    ns.fs.remove_tree_if_exists(t)?
+                } else {
+                    ns.fs.remove_file_if_exists(t)?
                 }
+                removed.push(t.clone())
             }
         }
     }
@@ -246,14 +241,21 @@ priv fn handle_migrate_or_update(
     let target_ver = parsed.positional(0) ?? "latest"
     let packages: Vec<str> = ["@nativescript/core@$target_ver"]
     let dev_packages: Vec<str> = []
-    if snap.dev_dependencies.contains("@nativescript/android") {
-        dev_packages.push("@nativescript/android@$target_ver")
-    }
-    if snap.dev_dependencies.contains("@nativescript/ios") {
-        dev_packages.push("@nativescript/ios@$target_ver")
-    }
-    if snap.dev_dependencies.contains("@nativescript/webpack") {
-        dev_packages.push("@nativescript/webpack@$target_ver")
+    let candidates: Vec<str> = [
+        "@nativescript/android",
+        "@nativescript/ios",
+        "@nativescript/visionos",
+        "@nativescript/tvos",
+        "@nativescript/webpack",
+        "@nativescript/rspack",
+        "@nativescript/vite",
+    ]
+    for pkg in candidates {
+        if snap.dev_dependencies.contains(pkg) {
+            dev_packages.push("$pkg@$target_ver")
+        } else if snap.dependencies.contains(pkg) {
+            packages.push("$pkg@$target_ver")
+        }
     }
     let dry_run = parsed.flag_bool("dry-run", false)
     if !dry_run {
@@ -272,8 +274,13 @@ priv fn handle_migrate_or_update(
             )?
         }
     }
-    let verb = if command_id == "migrate" { "Migrated" } else { "Updated" }
-    let data = "{\"action\":${std.json.encode(command_id)},\"targetVersion\":${std.json.encode(target_ver)},\"packages\":${std.json.encode(packages)},\"devPackages\":${std.json.encode(dev_packages)}}"
+    let verb = if dry_run {
+        if command_id == "migrate" { "Would migrate" } else { "Would update" }
+    } else {
+        if command_id == "migrate" { "Migrated" } else { "Updated" }
+    }
+    let dry_s = if dry_run { "true" } else { "false" }
+    let data = "{\"action\":${std.json.encode(command_id)},\"dryRun\":$dry_s,\"targetVersion\":${std.json.encode(target_ver)},\"packages\":${std.json.encode(packages)},\"devPackages\":${std.json.encode(dev_packages)}}"
     ns.core.ports.CommandOutcome {
         exit_code: 0,
         summary: "$verb project '${snap.name}' towards $target_ver via ${pm.canonical_name()}.",
@@ -352,7 +359,7 @@ priv fn handle_generate(
         args.push(a.clone())
     }
     let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
-        program: "npx",
+        program: ns.cli.output.npx_program(),
         args,
         cwd: .Some(project_dir),
         stream_tag: .Some("generate"),

@@ -1,32 +1,42 @@
 namespace ns.cli
 
-priv struct PreparsedCli {
+pub struct PreparsedCli {
     pub global: ns.core.model.GlobalOptions
     pub remaining: Vec<str>
     pub complete_shell: Option<str> = .None
 }
 
-priv fn split_eq(tok: str) -> (str, Option<str>) {
-    match (try tok.find("=")).ok() {
-        .Some(pos) => {
-            let left = {
-                let v: view str = tok[0..pos]
-                v.to_owned()
-            }
-            let right = {
-                let v: view str = tok[pos + 1..]
-                v.to_owned()
-            }
-            (left, .Some(right))
+priv fn is_passthrough_delegated_cmd(raw_args: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < raw_args.len() {
+        let tok = raw_args[i]
+        if tok == "--" {
+            return false
         }
-        .None => (tok.clone(), .None)
+        if tok.starts_with("-") {
+            let (flag, inline_val) = ns.core.split_eq(tok)
+            let takes_val = match flag {
+                "--log" | "--profile-dir" | "--path" | "-p" | "--config" | "-c" | "--analytics-client" | "--complete" => true
+                _ => false
+            }
+            if takes_val && inline_val.is_none() && i + 1 < raw_args.len() {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        let low = std.text.ascii_lower_str(tok.trim())
+        return low == "preview" || low == "live" || low == "generate"
     }
+    false
 }
 
-priv fn extract_global_options(raw_args: Vec<str>) -> PreparsedCli {
+pub fn extract_global_options(raw_args: Vec<str>) -> PreparsedCli {
     let global = ns.core.model.GlobalOptions {}
     let rem: Vec<str> = []
     let complete_shell: Option<str> = .None
+    let preserve_delegated_flags = is_passthrough_delegated_cmd(raw_args)
     let i: u64 = 0
     let passthrough = false
 
@@ -44,7 +54,7 @@ priv fn extract_global_options(raw_args: Vec<str>) -> PreparsedCli {
             continue
         }
 
-        let (flag, inline_val) = split_eq(tok)
+        let (flag, inline_val) = ns.core.split_eq(tok)
         match flag {
             "--json" => {
                 global.output_mode = .Json
@@ -88,7 +98,7 @@ priv fn extract_global_options(raw_args: Vec<str>) -> PreparsedCli {
                 global.profile_dir = val
                 i += 1
             }
-            "--path" | "-p" => {
+            "--path" | "-p" if !preserve_delegated_flags => {
                 let val: Option<str> = match inline_val {
                     .Some(v) => .Some(v)
                     .None => if i + 1 < raw_args.len() { i += 1; .Some(raw_args[i].clone()) } else { .None }
@@ -96,7 +106,7 @@ priv fn extract_global_options(raw_args: Vec<str>) -> PreparsedCli {
                 global.project_path = val
                 i += 1
             }
-            "--config" | "-c" => {
+            "--config" | "-c" if !preserve_delegated_flags => {
                 let val: Option<str> = match inline_val {
                     .Some(v) => .Some(v)
                     .None => if i + 1 < raw_args.len() { i += 1; .Some(raw_args[i].clone()) } else { .None }
@@ -130,6 +140,41 @@ priv fn extract_global_options(raw_args: Vec<str>) -> PreparsedCli {
     PreparsedCli { global, remaining: rem, complete_shell }
 }
 
+/// Parses `--complete <shell>` strictly, returning a usage error (exit 2) for unknown shell names.
+pub fn parse_complete_shell_strict(shell_name: str) -> ns.core.command.CompletionShell fails { ns.core.error.CliError } {
+    match std.text.ascii_lower_str(shell_name.trim()) {
+        "bash" => .Bash
+        "zsh" => .Zsh
+        "fish" => .Fish
+        "powershell" | "pwsh" | "ps" => .PowerShell
+        _ => fail ns.core.error.usage(
+            "Unsupported completion shell '$shell_name'. Expected: bash, zsh, fish, or powershell.",
+        )
+    }
+}
+
+/// Strips the leading matched/attempted command words from `remaining` so CLI extensions
+/// receive only their own arguments (not a duplicate copy of the command words).
+pub fn strip_leading_command_words(remaining: Vec<str>, attempted: str) -> Vec<str> {
+    let words: Vec<str> = []
+    for w in attempted.split(" ") {
+        let tw = w.trim()
+        if !tw.is_empty() {
+            words.push(tw)
+        }
+    }
+    let out: Vec<str> = []
+    let wi: u64 = 0
+    for tok in remaining {
+        if wi < words.len() && tok == words[wi] {
+            wi += 1
+            continue
+        }
+        out.push(tok.clone())
+    }
+    out
+}
+
 priv fn env_flag_set(name: str) -> bool needs { std.sys.Env } {
     match std.sys.Env.var(name) {
         .Some(v) => {
@@ -143,10 +188,17 @@ priv fn env_flag_set(name: str) -> bool needs { std.sys.Env } {
 /// Local-CLI delegation guard: if the target project installs a project-local `nativescript`
 /// package in `node_modules/nativescript`, delegates unless opted out via `--no-local-cli`,
 /// `NS_CLI_NO_LOCAL=1`, `NS_CLI_LOCAL_DELEGATED=1`, or `NS_CLI_PREFER_BLOOD=1`.
+/// Runs AFTER `--complete`, `--version`, and `--help` so global metadata commands stay fast.
 priv fn maybe_delegate_local_cli(
     raw_args: Vec<str>,
     global: ns.core.model.GlobalOptions,
-) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+) -> Option<u8> needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Stdio,
+    ns.core.ports.ProjectScanner,
+} {
     if global.no_local_cli
         || env_flag_set("NS_CLI_NO_LOCAL")
         || env_flag_set("NS_CLI_LOCAL_DELEGATED")
@@ -154,13 +206,15 @@ priv fn maybe_delegate_local_cli(
     {
         return .None
     }
-    let base_dir = global.project_path.clone() ?? "."
-    let local_pkg = ns.infra.join_path(base_dir, "node_modules/nativescript/package.json")
-    if !ns.infra.is_file(local_pkg) {
+    let .Some(project_root) = ns.cli.output.optional_project_dir(global) else {
         return .None
     }
-    let local_bin = ns.infra.join_path(base_dir, "node_modules/nativescript/bin/tns")
-    if !ns.infra.is_file(local_bin) {
+    let local_pkg = ns.fs.join_path(project_root, "node_modules/nativescript/package.json")
+    if !ns.fs.is_file(local_pkg) {
+        return .None
+    }
+    let local_bin = ns.fs.join_path(project_root, "node_modules/nativescript/bin/tns")
+    if !ns.fs.is_file(local_bin) {
         return .None
     }
     ns.cli.output.write_stderr_line("Detected project-local NativeScript CLI at $local_bin; delegating (pass --no-local-cli to use native Blood ns).")
@@ -169,8 +223,12 @@ priv fn maybe_delegate_local_cli(
     for a in raw_args {
         std.sys.arg(mut cmd, a)
     }
+    // Replace (do not duplicate) NS_CLI_LOCAL_DELEGATED in child environment.
     let env_vars: Vec<str> = []
     for pair in std.sys.Env.vars() {
+        if std.text.ascii_lower_str(pair.0) == "ns_cli_local_delegated" {
+            continue
+        }
         env_vars.push("${pair.0}=${pair.1}")
     }
     env_vars.push("NS_CLI_LOCAL_DELEGATED=1")
@@ -192,7 +250,28 @@ priv fn maybe_delegate_local_cli(
     }
 }
 
+priv fn execute_and_report(
+    req: ns.core.ports.CommandRequest,
+    mode: ns.core.model.OutputMode,
+) -> u8 needs {
+    std.sys.Stdio,
+    ns.core.ports.CommandExecutor,
+} {
+    let cid = req.command_id.clone()
+    match try ns.core.ports.CommandExecutor.execute(req) {
+        .Ok(outcome) => {
+            ns.cli.output.print_outcome(cid, outcome.clone(), mode)
+            outcome.exit_code
+        }
+        .Err(err) => {
+            ns.cli.output.print_error(err.clone(), mode)
+            err.exit_code
+        }
+    }
+}
+
 priv fn dispatch_wired(
+    raw_args: Vec<str>,
     pre: PreparsedCli,
     is_tty: bool,
 ) -> u8 needs {
@@ -208,22 +287,23 @@ priv fn dispatch_wired(
     ns.core.ports.DeviceBridge,
     ns.core.ports.HookRunner,
     ns.core.ports.DoctorService,
-    ns.core.ports.ExtensionHost,
     ns.core.ports.CommandExecutor,
 } {
     let reg = ns.core.command.default_registry()
     let mode = pre.global.output_mode
 
     if pre.complete_shell is .Some(shell_name) {
-        let sh = match std.text.ascii_lower_str(shell_name.trim()) {
-            "bash" => ns.core.command.CompletionShell.Bash
-            "zsh" => ns.core.command.CompletionShell.Zsh
-            "fish" => ns.core.command.CompletionShell.Fish
-            _ => ns.core.command.CompletionShell.PowerShell
+        match try parse_complete_shell_strict(shell_name) {
+            .Ok(sh) => {
+                let script = ns.core.command.generate_completion_script(reg, sh)
+                ns.cli.output.write_stdout_line(script)
+                return 0u8
+            }
+            .Err(err) => {
+                ns.cli.output.print_error(err.clone(), mode)
+                return err.exit_code
+            }
         }
-        let script = ns.core.command.generate_completion_script(reg, sh)
-        ns.cli.output.write_stdout_line(script)
-        return 0u8
     }
 
     let route = ns.core.command.route_args(
@@ -253,45 +333,40 @@ priv fn dispatch_wired(
             0u8
         }
         .LaunchTui => {
+            if maybe_delegate_local_cli(raw_args, pre.global) is .Some(code) {
+                return code
+            }
             ns.tui.app.run_tui(pre.global.project_path, .Overview)
         }
         .Matched { command_id, remaining_args } => {
+            if maybe_delegate_local_cli(raw_args, pre.global) is .Some(code) {
+                return code
+            }
             let req = ns.core.ports.CommandRequest {
-                command_id: command_id.clone(),
+                command_id,
                 args: remaining_args,
                 global: pre.global.clone(),
             }
-            match try ns.core.ports.CommandExecutor.execute(req) {
-                .Ok(outcome) => {
-                    ns.cli.output.print_outcome(command_id, outcome.clone(), mode)
-                    outcome.exit_code
-                }
-                .Err(err) => {
-                    ns.cli.output.print_error(err.clone(), mode)
-                    err.exit_code
-                }
-            }
+            execute_and_report(req, mode)
         }
-        .Unknown { attempted, suggestions } => {
-            let project_dir = ns.cli.output.optional_project_dir(pre.global)
-            let ext_key = attempted.replace(" ", "|")
-            match try ns.core.ports.ExtensionHost.dispatch_extension(ext_key, pre.remaining, project_dir) {
-                .Ok(.Some(code)) => return code
-                .Ok(.None) => {}
-                .Err(err) => {
-                    ns.cli.output.print_error(err, mode)
-                    return err.exit_code
-                }
+        .Unknown { attempted, .. } => {
+            if maybe_delegate_local_cli(raw_args, pre.global) is .Some(code) {
+                return code
             }
-            let top: Option<str> = if !suggestions.is_empty() { .Some(suggestions[0].clone()) } else { .None }
-            let err = ns.core.error.unknown_command(attempted, top)
-            ns.cli.output.print_error(err, mode)
-            err.exit_code
+            let ext_key = attempted.replace(" ", "|")
+            let ext_args = strip_leading_command_words(pre.remaining, attempted)
+            let req = ns.core.ports.CommandRequest {
+                command_id: ext_key,
+                args: ext_args,
+                global: pre.global.clone(),
+            }
+            execute_and_report(req, mode)
         }
     }
 }
 
 priv fn run_with_live_layers(
+    raw_args: Vec<str>,
     pre: PreparsedCli,
     is_tty: bool,
 ) -> u8 needs {
@@ -310,50 +385,27 @@ priv fn run_with_live_layers(
     let profile_override = pre.global.profile_dir.clone()
     let no_hooks = pre.global.no_hooks
     let verbose = pre.global.verbose
-    let json_mode = pre.global.output_mode is .Json
+    let output_mode = pre.global.output_mode
 
-    if json_mode {
-        provide {
-            ns.cli.output.ProgressSink.Jsonl,
-            ns.infra.process.ProcessRunnerLive,
-            ns.infra.settings.SettingsStoreLive(profile_override),
-            ns.infra.config_loader.ConfigLoaderLive,
-            ns.infra.package_manager.PackageManagerLive,
-            ns.infra.hooks.HookRunnerLive(no_hooks),
-            ns.infra.extensions.ExtensionHostLive,
-            ns.infra.scanner.ProjectScannerLive,
-            ns.platforms.bundler.Bundler.Live,
-            ns.platforms.driver.PlatformDriver.Live,
-            ns.platforms.driver.PlatformDriver.WithHooks,
-            ns.platforms.devices.DeviceBridge.Live,
-            ns.platforms.doctor.DoctorService.Live,
-            ns.platforms.scaffold.ScaffoldService.Live,
-            ns.platforms.appstore.AppStoreService.Live,
-            ns.cli.dispatch.CommandExecutor.Live,
-        } {
-            dispatch_wired(pre, is_tty)
-        }
-    } else {
-        provide {
-            ns.cli.output.ProgressSink.Console(verbose),
-            ns.infra.process.ProcessRunnerLive,
-            ns.infra.settings.SettingsStoreLive(profile_override),
-            ns.infra.config_loader.ConfigLoaderLive,
-            ns.infra.package_manager.PackageManagerLive,
-            ns.infra.hooks.HookRunnerLive(no_hooks),
-            ns.infra.extensions.ExtensionHostLive,
-            ns.infra.scanner.ProjectScannerLive,
-            ns.platforms.bundler.Bundler.Live,
-            ns.platforms.driver.PlatformDriver.Live,
-            ns.platforms.driver.PlatformDriver.WithHooks,
-            ns.platforms.devices.DeviceBridge.Live,
-            ns.platforms.doctor.DoctorService.Live,
-            ns.platforms.scaffold.ScaffoldService.Live,
-            ns.platforms.appstore.AppStoreService.Live,
-            ns.cli.dispatch.CommandExecutor.Live,
-        } {
-            dispatch_wired(pre, is_tty)
-        }
+    provide {
+        ns.cli.output.ProgressSink.Cli(output_mode, verbose),
+        ns.infra.process.ProcessRunnerLive,
+        ns.infra.settings.SettingsStoreLive(profile_override),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+        ns.infra.hooks.HookRunnerLive(no_hooks),
+        ns.infra.extensions.ExtensionHostLive,
+        ns.infra.scanner.ProjectScannerLive,
+        ns.platforms.bundler.Bundler.Live,
+        ns.platforms.driver.PlatformDriver.Live,
+        ns.platforms.driver.PlatformDriver.WithHooks,
+        ns.platforms.devices.DeviceBridge.Live,
+        ns.platforms.doctor.DoctorService.Live,
+        ns.platforms.scaffold.ScaffoldService.Live,
+        ns.platforms.appstore.AppStoreService.Live,
+        ns.cli.dispatch.CommandExecutor.Live,
+    } {
+        dispatch_wired(raw_args, pre, is_tty)
     }
 }
 
@@ -368,11 +420,6 @@ pub fn main() -> u8 needs {
 } {
     let raw_args = std.os.args()
     let pre = extract_global_options(raw_args)
-
-    if maybe_delegate_local_cli(raw_args, pre.global) is .Some(code) {
-        return code
-    }
-
     let is_tty = std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(1i32) && !env_flag_set("CI")
 
     provide {
@@ -381,6 +428,6 @@ pub fn main() -> u8 needs {
         std.os.Libc,
         std.os.ExitCleanup,
     } {
-        run_with_live_layers(pre, is_tty)
+        run_with_live_layers(raw_args, pre, is_tty)
     }
 }

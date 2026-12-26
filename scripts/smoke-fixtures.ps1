@@ -21,6 +21,16 @@ if (-not (Test-Path -LiteralPath $Binary)) {
 $script:Passed = 0
 $script:Failed = 0
 
+function Quote-WinArg {
+    param([string]$Arg)
+    if ($Arg.Length -eq 0) { return '""' }
+    if ($Arg -notmatch '[\s"]') { return $Arg }
+    # Escape backslashes preceding a quote, plus any trailing backslashes before the closing quote.
+    $escaped = [regex]::Replace($Arg, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+
 function Invoke-Ns {
     param(
         [string[]]$NsArgs,
@@ -28,9 +38,7 @@ function Invoke-Ns {
     )
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $Binary
-    $escaped = $NsArgs | ForEach-Object {
-        if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
-    }
+    $escaped = $NsArgs | ForEach-Object { Quote-WinArg $_ }
     $psi.Arguments = ($escaped -join ' ')
     if ($WorkDir) { $psi.WorkingDirectory = $WorkDir }
     $psi.RedirectStandardOutput = $true
@@ -278,6 +286,48 @@ export default defineConfig((env) => mergeConfig(
     }
 } finally {
     if (Test-Path $dynDir) { Remove-Item -Recurse -Force $dynDir -ErrorAction SilentlyContinue }
+}
+
+Write-Host "`n[7] Security & Bug Regression Assertions (isolated temp dirs)" -ForegroundColor Yellow
+$secRoot = Join-Path $env:TEMP ("ns-sec-smoke-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+try {
+    $secProfile = Join-Path $secRoot "profile"
+    $createRoot = Join-Path $secRoot "create-root"
+    $cleanProj  = Join-Path $secRoot "clean-proj"
+    New-Item -ItemType Directory -Force -Path $secProfile, $createRoot, $cleanProj | Out-Null
+
+    # 7a. `ns extension uninstall ../escape` must fail with non-zero exit
+    $r = Invoke-Ns @("extension", "uninstall", "../escape", "--profile-dir", $secProfile, "--no-local-cli")
+    Assert-Check "extension uninstall ../escape rejected (non-zero exit)" ($r.ExitCode -ne 0) "exit=$($r.ExitCode) out=$($r.Stdout.Trim()) err=$($r.Stderr.Trim())"
+
+    # 7b. `ns proxy set ... --json` exits 0 and NEVER echoes plaintext password
+    $r = Invoke-Ns @("proxy", "set", "http://proxy:8080", "user", "supersecret", "--json", "--profile-dir", $secProfile, "--no-local-cli")
+    $j = Assert-JsonOk "proxy set --json exits 0" $r
+    Assert-Check "proxy set --json redacts plaintext password" ($r.Stdout -notmatch "supersecret") "stdout leaked password!"
+    if ($j) {
+        Assert-Check "proxy set --json sets password_set == true" ($j.data.password_set -eq $true) "password_set=$($j.data.password_set)"
+    }
+    $rGet = Invoke-Ns @("proxy", "get", "--json", "--profile-dir", $secProfile, "--no-local-cli")
+    $null = Assert-JsonOk "proxy get --json exits 0" $rGet
+    Assert-Check "proxy get --json redacts plaintext password" ($rGet.Stdout -notmatch "supersecret") "stdout leaked password!"
+
+    # 7c. `ns create` writes <tmp>\myapp\package.json and NEVER double-nests <tmp>\myapp\myapp
+    $r = Invoke-Ns @("create", "myapp", "--ignore-scripts", "--no-git", "--path", $createRoot, "--profile-dir", $secProfile, "--no-local-cli")
+    Assert-Check "ns create myapp exits 0" ($r.ExitCode -eq 0) "exit=$($r.ExitCode) err=$($r.Stderr.Trim())"
+    Assert-Check "ns create writes <tmp>\myapp\package.json" (Test-Path (Join-Path $createRoot "myapp\package.json")) "missing myapp\package.json"
+    Assert-Check "ns create does NOT double-nest <tmp>\myapp\myapp" (-not (Test-Path (Join-Path $createRoot "myapp\myapp"))) "unexpected nested myapp\myapp!"
+
+    # 7d. `ns clean --dry-run` rejects additionalPathsToClean escaping project root
+    Set-Content -Path (Join-Path $cleanProj "package.json") -Value '{"name":"cleanprobe","version":"1.0.0"}' -Encoding Ascii
+    Set-Content -Path (Join-Path $cleanProj "nativescript.config.ts") -Value "export default { id: 'org.ns.cleanprobe', cli: { additionalPathsToClean: ['../escape'] } };" -Encoding Ascii
+    $r = Invoke-Ns @("clean", "--dry-run", "--no-local-cli", "--path", $cleanProj, "--profile-dir", $secProfile)
+    Assert-Check "ns clean --dry-run rejects ../escape traversal" ($r.ExitCode -ne 0) "exit=$($r.ExitCode) out=$($r.Stdout.Trim()) err=$($r.Stderr.Trim())"
+
+    # 7e. `ns --complete invalid` returns usage exit code 2
+    $r = Invoke-Ns @("--complete", "bogus-shell")
+    Assert-Check "ns --complete bogus-shell exits 2" ($r.ExitCode -eq 2) "exit=$($r.ExitCode)"
+} finally {
+    if (Test-Path $secRoot) { Remove-Item -Recurse -Force $secRoot -ErrorAction SilentlyContinue }
 }
 
 Write-Host "`n==> Smoke Suite Summary: passed=$script:Passed failed=$script:Failed" -ForegroundColor Cyan

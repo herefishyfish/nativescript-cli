@@ -5,14 +5,28 @@ priv fn resolve_target_device(
     platform_hint: Option<ns.core.model.PlatformKind>,
 ) -> ns.core.ports.DeviceInfo needs { ns.core.ports.DeviceBridge } fails { ns.core.error.CliError } {
     if parsed.flag_str("device") is .Some(id) {
-        let p = match platform_hint {
-            .Some(ph) => ph.clone()
-            .None => ns.core.model.PlatformKind.Android
+        if platform_hint is .Some(ph) {
+            return ns.core.ports.DeviceInfo {
+                id: id.clone(),
+                name: id,
+                platform: ph.clone(),
+                os_version: "",
+                is_emulator: false,
+                state: .Connected,
+            }
+        }
+        // Resolve the real device platform (Android vs iOS/visionOS/tvOS simulator/device) via DeviceBridge.
+        if (try ns.core.ports.DeviceBridge.list_devices(.None, true)).ok() is .Some(all_devs) {
+            for d in all_devs {
+                if d.id == id {
+                    return d.clone()
+                }
+            }
         }
         return ns.core.ports.DeviceInfo {
             id: id.clone(),
             name: id,
-            platform: p,
+            platform: .Android,
             os_version: "",
             is_emulator: false,
             state: .Connected,
@@ -27,16 +41,6 @@ priv fn resolve_target_device(
         ).with_hint("Pass --device <id> or connect a device / boot an emulator.")
     }
     devs[0].clone()
-}
-
-priv fn state_label(s: ns.core.ports.DeviceState) -> str {
-    match s {
-        .Connected => "connected"
-        .EmulatorRunning => "emulator-running"
-        .EmulatorAvailable => "emulator-available"
-        .Offline => "offline"
-        .Unauthorized => "unauthorized"
-    }
 }
 
 priv fn handle_list_devices(
@@ -59,7 +63,7 @@ priv fn handle_list_devices(
         b.push_str("Devices (${devs.len()}):")
         for d in devs {
             let kind = if d.is_emulator { "emulator" } else { "device" }
-            b.push_str("\n  - ${d.id}  |  ${d.name}  |  ${d.platform.canonical_name()} ${d.os_version}  |  $kind (${state_label(d.state)})")
+            b.push_str("\n  - ${d.id}  |  ${d.name}  |  ${d.platform.canonical_name()} ${d.os_version}  |  $kind (${d.state.label()})")
         }
     }
     ns.core.ports.CommandOutcome {
@@ -86,7 +90,7 @@ priv fn resolve_app_id(
         ns.core.config.ConfigEnv { platform: .Some(platform.canonical_name()), project_dir: project_dir.clone() },
         global.config_name,
     )?
-    let id = ns.core.config.effective_app_id(cfg, platform)
+    let id = cfg.effective_app_id(platform)
     if id.is_empty() {
         fail ns.core.error.usage("Could not determine app ID; pass <appId> explicitly.")
     }
@@ -126,7 +130,11 @@ pub fn dispatch(
             }
         }
         "device|stop" => {
-            let dev = resolve_target_device(parsed, .None)?
+            let plat_hint: Option<ns.core.model.PlatformKind> = match parsed.positional(1) {
+                .Some(raw) if !raw.trim().is_empty() => .Some(ns.core.model.PlatformKind.parse(raw))
+                _ => .None
+            }
+            let dev = resolve_target_device(parsed, plat_hint)?
             let app_id = resolve_app_id(parsed.positional(0), dev.platform, global)?
             ns.core.ports.DeviceBridge.stop_app(dev.id, dev.platform, app_id)?
             ns.core.ports.CommandOutcome {
@@ -180,7 +188,16 @@ pub fn dispatch(
             }
             let dev = resolve_target_device(parsed, .None)?
             let app_id = resolve_app_id(parsed.positional(1), dev.platform, global)?
-            let dest = parsed.flag_str("file") ?? ns.infra.file_basename(remote_path)
+            let dest = match parsed.flag_str("file") {
+                .Some(f) if !f.trim().is_empty() => f.trim()
+                _ => {
+                    let base = ns.fs.file_basename(remote_path)
+                    if base.is_empty() {
+                        fail ns.core.error.usage("Could not infer destination filename from '$remote_path'; pass --file <dest>.")
+                    }
+                    base
+                }
+            }
             ns.core.ports.DeviceBridge.get_file(dev.id, dev.platform, app_id, remote_path, dest)?
             ns.core.ports.CommandOutcome {
                 exit_code: 0,

@@ -1,5 +1,9 @@
 namespace ns.cli.output
 
+pub fn npx_program() -> str {
+    if std.os.target() is .Windows { "npx.cmd" } else { "npx" }
+}
+
 pub fn write_stdout_line(text: str) needs { std.sys.Stdio } {
     let line = "$text\n"
     let bytes = std.bytes.of_str(line)
@@ -18,61 +22,68 @@ pub fn write_stderr_line(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(text)
 }
 
-pub layer ProgressSink.Console(verbose: bool): ns.core.progress.ProgressSink needs { std.sys.Stdio } {
+pub layer ProgressSink.Cli(
+    output_mode: ns.core.model.OutputMode,
+    verbose: bool,
+): ns.core.progress.ProgressSink needs { std.sys.Stdio } {
     fn emit(ev: ns.core.progress.ProgressEvent) {
-        match ev {
-            .StageStart { stage, detail } => {
-                if detail.is_empty() {
-                    write_stderr_line("==> $stage")
-                } else {
-                    write_stderr_line("==> $stage: $detail")
+        match output_mode {
+            .Json => write_stderr_line(std.json.encode(ev))
+            .Quiet => {}
+            .Human => match ev {
+                .StageStart { stage, detail } => {
+                    if detail.is_empty() {
+                        write_stderr_line("==> $stage")
+                    } else {
+                        write_stderr_line("==> $stage: $detail")
+                    }
                 }
-            }
-            .StageDone { stage, elapsed_ms, ok } => {
-                let mark = if ok { "ok" } else { "fail" }
-                if elapsed_ms > 0 {
-                    write_stderr_line("[$mark] $stage (${elapsed_ms}ms)")
-                } else {
-                    write_stderr_line("[$mark] $stage")
+                .StageDone { stage, elapsed_ms, ok } => {
+                    let mark = if ok { "ok" } else { "fail" }
+                    if elapsed_ms > 0 {
+                        write_stderr_line("[$mark] $stage (${elapsed_ms}ms)")
+                    } else {
+                        write_stderr_line("[$mark] $stage")
+                    }
                 }
-            }
-            .LogLine { source, level, text } => {
-                if level is .Debug && !verbose {
-                    return
+                .LogLine { source, level, text } => {
+                    if level is .Debug && !verbose {
+                        return
+                    }
+                    let tag = match level {
+                        .Debug => "dbg"
+                        .Info => "info"
+                        .Warn => "warn"
+                        .Error => "err"
+                        .Success => "ok"
+                    }
+                    if source.is_empty() {
+                        write_stderr_line("[$tag] $text")
+                    } else {
+                        write_stderr_line("[$tag/$source] $text")
+                    }
                 }
-                let tag = match level {
-                    .Debug => "dbg"
-                    .Info => "info"
-                    .Warn => "warn"
-                    .Error => "err"
-                    .Success => "ok"
+                .Percent { stage, current, total } => {
+                    if verbose {
+                        write_stderr_line("[$stage] $current/$total")
+                    }
                 }
-                if source.is_empty() {
-                    write_stderr_line("[$tag] $text")
-                } else {
-                    write_stderr_line("[$tag/$source] $text")
+                .Artifact { platform, path } => {
+                    write_stderr_line("[artifact/$platform] $path")
                 }
-            }
-            .Percent { stage, current, total } => {
-                if verbose {
-                    write_stderr_line("[$stage] $current/$total")
-                }
-            }
-            .Artifact { platform, path } => {
-                write_stderr_line("[artifact/$platform] $path")
             }
         }
     }
 }
 
-pub layer ProgressSink.Jsonl: ns.core.progress.ProgressSink needs { std.sys.Stdio } {
-    fn emit(ev: ns.core.progress.ProgressEvent) {
-        write_stderr_line(std.json.encode(ev))
-    }
-}
-
 pub fn format_json_ok(command: str, data_json: str) -> str {
     let raw = "{\"ok\":true,\"command\":${std.json.encode(command)},\"data\":$data_json}"
+    (try std.json.format_pretty(raw)).ok() ?? raw
+}
+
+pub fn format_json_outcome(ok: bool, command: str, data_json: str) -> str {
+    let ok_s = if ok { "true" } else { "false" }
+    let raw = "{\"ok\":$ok_s,\"command\":${std.json.encode(command)},\"data\":$data_json}"
     (try std.json.format_pretty(raw)).ok() ?? raw
 }
 
@@ -93,7 +104,7 @@ pub fn print_outcome(
                 .Some(j) if !j.trim().is_empty() => j
                 _ => "{\"summary\":${std.json.encode(outcome.summary)}}"
             }
-            write_stdout_line(format_json_ok(command_id, data))
+            write_stdout_line(format_json_outcome(outcome.exit_code == 0, command_id, data))
         }
         .Quiet => {}
         .Human => {

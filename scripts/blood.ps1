@@ -3,8 +3,19 @@
 
 $ErrorActionPreference = "Stop"
 
+function Get-SortableVersion {
+    param([string]$Name)
+    $clean = ($Name -split '[-+]')[0]
+    try {
+        return [version]$clean
+    } catch {
+        return [version]"0.0"
+    }
+}
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $bloodDefaultDir = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin"
+$hostArch = if ($env:PROCESSOR_ARCHITECTURE -match 'ARM64') { "arm64" } else { "x64" }
 
 $pathAdditions = New-Object System.Collections.Generic.List[string]
 
@@ -19,7 +30,7 @@ if ($bloodCmd) {
     throw "Could not find blood.exe on PATH or in '$bloodDefaultDir'."
 }
 
-# 2. Locate clang.exe (BLOOD_CC) and NDK LLVM bin if needed
+# 2. Locate clang.exe (BLOOD_CC) and NDK LLVM bin if needed (sorted by [version], not lexical string)
 $ndkLlvmBin = $null
 $sdkRoots = @(
     $env:ANDROID_HOME,
@@ -31,7 +42,7 @@ foreach ($sdkRoot in $sdkRoots) {
     $ndkRoot = Join-Path $sdkRoot "ndk"
     if (Test-Path $ndkRoot) {
         $latestNdk = Get-ChildItem -Path $ndkRoot -Directory -ErrorAction SilentlyContinue |
-            Sort-Object Name -Descending |
+            Sort-Object { Get-SortableVersion $_.Name } -Descending |
             ForEach-Object {
                 $candidate = Join-Path $_.FullName "toolchains\llvm\prebuilt\windows-x86_64\bin"
                 if (Test-Path (Join-Path $candidate "clang.exe")) { $candidate }
@@ -56,14 +67,22 @@ if ($ndkLlvmBin) {
     $pathAdditions.Add($ndkLlvmBin)
 }
 
-# 3. Ensure lld-link.exe is available on PATH (create shim from NDK ld.lld.exe if missing)
+# 3. Ensure lld-link.exe is available on PATH (create or refresh shim from NDK ld.lld.exe when size/timestamp differs)
 $lldLinkCmd = Get-Command "lld-link.exe" -ErrorAction SilentlyContinue
 if (-not $lldLinkCmd -and $ndkLlvmBin) {
     $ldLld = Join-Path $ndkLlvmBin "ld.lld.exe"
     if (Test-Path $ldLld) {
         $shimDir = Join-Path $repoRoot "blood-shim"
         $shimExe = Join-Path $shimDir "lld-link.exe"
-        if (-not (Test-Path $shimExe)) {
+        $needsCopy = $true
+        if (Test-Path $shimExe) {
+            $srcInfo = Get-Item -LiteralPath $ldLld
+            $dstInfo = Get-Item -LiteralPath $shimExe
+            if ($srcInfo.Length -eq $dstInfo.Length -and $srcInfo.LastWriteTimeUtc -eq $dstInfo.LastWriteTimeUtc) {
+                $needsCopy = $false
+            }
+        }
+        if ($needsCopy) {
             New-Item -ItemType Directory -Force -Path $shimDir | Out-Null
             Copy-Item -Path $ldLld -Destination $shimExe -Force
         }
@@ -83,25 +102,46 @@ if ($env:LIB) {
     }
 }
 
-$hasMsvcLib = ($libParts | Where-Object { $_ -match 'VC\\Tools\\MSVC\\.+\\lib\\x64' }).Count -gt 0
+$archPattern = [regex]::Escape($hostArch)
+$hasMsvcLib = ($libParts | Where-Object { $_ -match "VC\\Tools\\MSVC\\.+\\lib\\$archPattern" }).Count -gt 0
 if (-not $hasMsvcLib) {
-    $vsBasePaths = @(
-        "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools",
-        "C:\Program Files\Microsoft Visual Studio\2022\Enterprise",
-        "C:\Program Files\Microsoft Visual Studio\2022\Professional",
-        "C:\Program Files\Microsoft Visual Studio\2022\Community",
-        "C:\Program Files\Microsoft Visual Studio\18\Enterprise",
-        "C:\Program Files\Microsoft Visual Studio\18\Professional",
-        "C:\Program Files\Microsoft Visual Studio\18\Community",
-        "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools"
-    )
-    foreach ($vsBase in $vsBasePaths) {
+    $vsBasePaths = New-Object System.Collections.Generic.List[string]
+
+    # Prefer vswhere.exe if installed
+    $pf86 = ${env:ProgramFiles(x86)}
+    if ($pf86) {
+        $vswhere = Join-Path $pf86 "Microsoft Visual Studio\Installer\vswhere.exe"
+        if (Test-Path $vswhere) {
+            $discovered = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+            if (-not $discovered) {
+                $discovered = & $vswhere -latest -products * -property installationPath 2>$null
+            }
+            foreach ($d in @($discovered)) {
+                if ($d -and (Test-Path $d)) { $vsBasePaths.Add($d) }
+            }
+        }
+    }
+
+    $pf = $env:ProgramFiles
+    $fallbackBases = @(
+        $(if ($pf86) { Join-Path $pf86 "Microsoft Visual Studio\2022\BuildTools" }),
+        $(if ($pf)   { Join-Path $pf   "Microsoft Visual Studio\2022\Enterprise" }),
+        $(if ($pf)   { Join-Path $pf   "Microsoft Visual Studio\2022\Professional" }),
+        $(if ($pf)   { Join-Path $pf   "Microsoft Visual Studio\2022\Community" }),
+        $(if ($pf)   { Join-Path $pf   "Microsoft Visual Studio\18\Enterprise" }),
+        $(if ($pf)   { Join-Path $pf   "Microsoft Visual Studio\18\Professional" }),
+        $(if ($pf)   { Join-Path $pf   "Microsoft Visual Studio\18\Community" }),
+        $(if ($pf86) { Join-Path $pf86 "Microsoft Visual Studio\18\BuildTools" })
+    ) | Where-Object { $_ }
+    foreach ($fb in $fallbackBases) { $vsBasePaths.Add($fb) }
+
+    foreach ($vsBase in ($vsBasePaths | Select-Object -Unique)) {
         $msvcRoot = Join-Path $vsBase "VC\Tools\MSVC"
         if (Test-Path $msvcRoot) {
             $msvcLib = Get-ChildItem -Path $msvcRoot -Directory -ErrorAction SilentlyContinue |
-                Sort-Object Name -Descending |
+                Sort-Object { Get-SortableVersion $_.Name } -Descending |
                 ForEach-Object {
-                    $candidate = Join-Path $_.FullName "lib\x64"
+                    $candidate = Join-Path $_.FullName "lib\$hostArch"
                     if (Test-Path $candidate) { $candidate }
                 } | Select-Object -First 1
             if ($msvcLib) {
@@ -112,20 +152,29 @@ if (-not $hasMsvcLib) {
     }
 }
 
-$hasWinKitsUm = ($libParts | Where-Object { $_ -match 'Windows Kits\\10\\Lib\\.+\\um\\x64' }).Count -gt 0
-$hasWinKitsUcrt = ($libParts | Where-Object { $_ -match 'Windows Kits\\10\\Lib\\.+\\ucrt\\x64' }).Count -gt 0
+$hasWinKitsUm = ($libParts | Where-Object { $_ -match "Windows Kits\\10\\Lib\\.+\\um\\$archPattern" }).Count -gt 0
+$hasWinKitsUcrt = ($libParts | Where-Object { $_ -match "Windows Kits\\10\\Lib\\.+\\ucrt\\$archPattern" }).Count -gt 0
 if (-not ($hasWinKitsUm -and $hasWinKitsUcrt)) {
-    $kitsLibRoot = "C:\Program Files (x86)\Windows Kits\10\Lib"
-    if (Test-Path $kitsLibRoot) {
-        $latestKit = Get-ChildItem -Path $kitsLibRoot -Directory -ErrorAction SilentlyContinue |
-            Sort-Object Name -Descending |
-            Where-Object {
-                (Test-Path (Join-Path $_.FullName "um\x64")) -and
-                (Test-Path (Join-Path $_.FullName "ucrt\x64"))
-            } | Select-Object -First 1
-        if ($latestKit) {
-            if (-not $hasWinKitsUm) { $libParts.Add((Join-Path $latestKit.FullName "um\x64")) }
-            if (-not $hasWinKitsUcrt) { $libParts.Add((Join-Path $latestKit.FullName "ucrt\x64")) }
+    $kitLibRoots = New-Object System.Collections.Generic.List[string]
+    if ($env:WindowsSdkDir) {
+        $kitLibRoots.Add((Join-Path $env:WindowsSdkDir "Lib"))
+    }
+    if (${env:ProgramFiles(x86)}) {
+        $kitLibRoots.Add((Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\Lib"))
+    }
+    foreach ($kitsLibRoot in ($kitLibRoots | Select-Object -Unique)) {
+        if (Test-Path $kitsLibRoot) {
+            $latestKit = Get-ChildItem -Path $kitsLibRoot -Directory -ErrorAction SilentlyContinue |
+                Sort-Object { Get-SortableVersion $_.Name } -Descending |
+                Where-Object {
+                    (Test-Path (Join-Path $_.FullName "um\$hostArch")) -and
+                    (Test-Path (Join-Path $_.FullName "ucrt\$hostArch"))
+                } | Select-Object -First 1
+            if ($latestKit) {
+                if (-not $hasWinKitsUm) { $libParts.Add((Join-Path $latestKit.FullName "um\$hostArch")) }
+                if (-not $hasWinKitsUcrt) { $libParts.Add((Join-Path $latestKit.FullName "ucrt\$hostArch")) }
+                break
+            }
         }
     }
 }

@@ -406,3 +406,141 @@ test "cli_regressions_bom_json_and_non_platform_dirs" {
         assert !plat_out.summary.contains("compiled")
     }
 }
+
+test "cli_regressions_proxy_redaction_create_nesting_complete_hooks_verify_and_ext_args" {
+    let fake = std.sync.Shared.new(std.sync.Mutex.new(make_test_fake()))
+    defer release_fake(move fake)
+
+    // 1. Strict --complete validation returns exit code 2
+    match try ns.cli.parse_complete_shell_strict("invalid-shell") {
+        .Ok(_) => assert false
+        .Err(err) => assert err.exit_code == 2u8
+    }
+    assert ns.cli.parse_complete_shell_strict("bash")? == .Bash
+
+    // 2. Delegated commands (preview/live/generate) preserve -p and -c flags
+    let pre_live = ns.cli.extract_global_options(["live", "-p", "3000", "-c", "custom.json"])
+    assert pre_live.global.project_path == .None
+    assert pre_live.global.config_name == .None
+    assert pre_live.remaining.len() == 5
+
+    let pre_info = ns.cli.extract_global_options(["info", "-p", "/work/demo", "-c", "alt.ts"])
+    assert pre_info.global.project_path == .Some("/work/demo")
+    assert pre_info.global.config_name == .Some("alt.ts")
+    assert pre_info.remaining.len() == 1
+
+    // 3. Extension arg stripping does NOT leak command words into extension args
+    let stripped = ns.cli.strip_leading_command_words(["deploy", "cloud", "--prod", "--fast"], "deploy cloud")
+    assert stripped.len() == 2
+    assert stripped[0] == "--prod"
+    assert stripped[1] == "--fast"
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Empty,
+        std.sys.Clock.Fixed,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Random.Live,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(fake),
+        ns.infra.settings.SettingsStoreLive(.Some("/profile-sec")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+        ns.infra.hooks.HookRunnerLive(false),
+        ns.infra.extensions.ExtensionHostLive,
+        ns.infra.scanner.ProjectScannerLive,
+        ns.platforms.bundler.Bundler.Live,
+        ns.platforms.driver.PlatformDriver.Live,
+        ns.platforms.driver.PlatformDriver.WithHooks,
+        ns.platforms.devices.DeviceBridge.Live,
+        ns.platforms.doctor.DoctorService.Live,
+        ns.platforms.scaffold.ScaffoldService.Live,
+        ns.platforms.appstore.AppStoreService.Live,
+        ns.cli.dispatch.CommandExecutor.Live,
+    } {
+        seed_sample_project("/work/sec-demo")?
+        let g = ns.core.model.GlobalOptions {
+            project_path: .Some("/work/sec-demo"),
+            profile_dir: .Some("/profile-sec"),
+            output_mode: .Json,
+        }
+
+        // 4. Proxy set/get redacts plaintext password from JSON stdout
+        let pset = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "proxy|set",
+            args: ["http://proxy.corp:8080", "alice", "SUPER_SECRET_PW"],
+            global: g.clone(),
+        })?
+        assert pset.exit_code == 0
+        let pset_json = pset.data_json ?? ""
+        assert !pset_json.contains("SUPER_SECRET_PW")
+        assert pset_json.contains("\"password_set\":true")
+
+        let pget = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "proxy|*get",
+            global: g.clone(),
+        })?
+        let pget_json = pget.data_json ?? ""
+        assert !pget_json.contains("SUPER_SECRET_PW")
+        assert pget_json.contains("\"password_set\":true")
+
+        // 5. `ns create` does NOT double-nest /ws/myapp/myapp
+        std.sys.Fs.make_dir_all("/ws")?
+        let create_g = ns.core.model.GlobalOptions {
+            project_path: .Some("/ws"),
+            profile_dir: .Some("/profile-sec"),
+        }
+        let created_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "create",
+            args: ["myapp", "--ignore-scripts", "--no-git"],
+            global: create_g.clone(),
+        })?
+        assert created_out.exit_code == 0
+        assert std.sys.Fs.exists("/ws/myapp/package.json")?
+        assert !std.sys.Fs.exists("/ws/myapp/myapp")?
+
+        // 6. `ns plugin create` does NOT double-nest /ws/myplug/myplug
+        let plug_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "plugin|create",
+            args: ["myplug"],
+            global: create_g,
+        })?
+        assert plug_out.exit_code == 0
+        assert std.sys.Fs.exists("/ws/myplug/package.json")?
+        assert !std.sys.Fs.exists("/ws/myplug/myplug")?
+
+        // 7. `hooks|verify` failure includes failing file paths in BOTH summary and data_json
+        let _ = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "hooks|lock",
+            global: g.clone(),
+        })?
+        std.sys.write_text("/work/sec-demo/hooks/before-prepare/10-check.js", "module.exports = function() { /* tampered */ };\n")?
+        let hver = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "hooks|verify",
+            global: g.clone(),
+        })?
+        assert hver.exit_code == 1u8
+        assert hver.summary.contains("10-check.js")
+        let hver_json = hver.data_json ?? ""
+        assert hver_json.contains("10-check.js")
+        assert hver_json.contains("\"mismatched\"")
+
+        // 8. `update --dry-run` says "Would update" (never "Updated")
+        let upd = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "update",
+            args: ["--dry-run"],
+            global: g.clone(),
+        })?
+        assert upd.summary.contains("Would update")
+
+        // 9. Bounds check rejects invalid --debug-port
+        let bad_port = try ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "debug|android",
+            args: ["--debug-port", "99999"],
+            global: g,
+        })
+        assert bad_port.is_err()
+    }
+}

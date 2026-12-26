@@ -1,7 +1,7 @@
 namespace ns.cli.dispatch
 
-/// Production `CommandExecutor` dispatching all 109 legacy + 1 additive (`tui`) commands
-/// to thin category handler modules, with extension fallback for unknown commands.
+/// Production `CommandExecutor` routing all 110 registered commands by `CommandSpec.category`
+/// from `ns.core.command.default_registry()`, with centralized CLI extension fallback.
 pub layer CommandExecutor.Live: ns.core.ports.CommandExecutor
     needs {
         std.sys.Fs,
@@ -25,62 +25,20 @@ pub layer CommandExecutor.Live: ns.core.ports.CommandExecutor
     fn execute(req: ns.core.ports.CommandRequest) -> ns.core.ports.CommandOutcome fails { ns.core.error.CliError } {
         let parsed = ns.core.command.parse_command_args(req.args)
         let cid = req.command_id
+        let reg = ns.core.command.default_registry()
 
-        match cid {
-            // Project lifecycle, config, native add & widget (20)
-            "create" | "clean" | "config|*list" | "config|get" | "config|set"
-            | "install" | "migrate" | "update" | "info" | "fonts" | "generate"
-            | "start" | "tui" | "embed" | "native|add" | "native|add|java"
-            | "native|add|kotlin" | "native|add|swift" | "native|add|objective-c" | "widget|ios" => {
-                ns.cli.cmd_project.dispatch(cid, parsed, req.global)?
+        match ns.core.command.find_spec_by_id(reg, cid) {
+            .Some(spec) => match spec.category {
+                .Project => ns.cli.cmd_project.dispatch(cid, parsed, req.global)?
+                .Platform => ns.cli.cmd_platform.dispatch(cid, parsed, req.global)?
+                .BuildRun | .DebugTest => ns.cli.cmd_build_run.dispatch(cid, parsed, req.global)?
+                .PluginHooks => ns.cli.cmd_plugins_hooks.dispatch(cid, parsed, req.global)?
+                .Device => ns.cli.cmd_devices.dispatch(cid, parsed, req.global)?
+                .Resources | .AppStore | .Environment | .HelpDev => {
+                    ns.cli.cmd_env_misc.dispatch(cid, parsed, req.global)?
+                }
             }
-
-            // Platforms (5)
-            "platform|*list" | "platform|add" | "platform|remove" | "platform|update" | "platform|clean" => {
-                ns.cli.cmd_platform.dispatch(cid, parsed, req.global)?
-            }
-
-            // Prepare, Build, Deploy, Run, Debug, Open, Preview, Live, Test, Typings (30)
-            "prepare" | "build|android" | "build|ios" | "build|vision" | "build|visionos" | "build|tvos"
-            | "deploy" | "run|*all" | "run|android" | "run|ios" | "run|vision" | "run|visionos" | "run|tvos"
-            | "debug|android" | "debug|ios" | "debug|vision" | "debug|visionos"
-            | "open|android" | "open|ios" | "open|vision" | "open|visionos"
-            | "preview" | "live"
-            | "test|init" | "test|android" | "test|ios" | "test|vision" | "test|visionos" | "test|tvos"
-            | "typings" => {
-                ns.cli.cmd_build_run.dispatch(cid, parsed, req.global)?
-            }
-
-            // Plugins, Hooks & Extensions (15)
-            "plugin|*list" | "plugin|scan" | "plugin|add" | "plugin|install"
-            | "plugin|remove" | "plugin|update" | "plugin|build" | "plugin|create"
-            | "hooks|*list" | "hooks|install" | "hooks|lock" | "hooks|verify"
-            | "extension|*list" | "extension|install" | "extension|uninstall" => {
-                ns.cli.cmd_plugins_hooks.dispatch(cid, parsed, req.global)?
-            }
-
-            // Devices (14)
-            "device|*list" | "devices|*list" | "device|android" | "devices|android"
-            | "device|ios" | "devices|ios" | "device|log" | "device|run" | "device|stop"
-            | "device|list-applications" | "device|uninstall" | "device|list-files"
-            | "device|get-file" | "device|put-file" => {
-                ns.cli.cmd_devices.dispatch(cid, parsed, req.global)?
-            }
-
-            // Doctor, Setup, PM, Proxy, Autocomplete, Analytics, Resources, AppStore, Help, Dev (26)
-            "doctor|*all" | "doctor|android" | "doctor|ios" | "setup|*"
-            | "package-manager|*get" | "package-manager|set"
-            | "proxy|*get" | "proxy|set" | "proxy|clear"
-            | "autocomplete|*default" | "autocomplete|enable" | "autocomplete|disable" | "autocomplete|status"
-            | "usage-reporting" | "error-reporting"
-            | "resources|generate|icons" | "resources|generate|splashes" | "resources|update"
-            | "apple-login" | "appstore|*list" | "appstore|upload" | "publish|ios"
-            | "help" | "/?" | "dev-generate-help" | "dev-generate-messages" => {
-                ns.cli.cmd_env_misc.dispatch(cid, parsed, req.global)?
-            }
-
-            // Unknown command -> try installed CLI extensions before fuzzy suggestion error
-            _ => {
+            .None => {
                 let project_dir = ns.cli.output.optional_project_dir(req.global)
                 match ns.core.ports.ExtensionHost.dispatch_extension(cid, req.args, project_dir)? {
                     .Some(code) => ns.core.ports.CommandOutcome {
@@ -89,10 +47,10 @@ pub layer CommandExecutor.Live: ns.core.ports.CommandExecutor
                         data_json: .Some("{\"extensionCommand\":${std.json.encode(cid)},\"exitCode\":$code}"),
                     }
                     .None => {
-                        let reg = ns.core.command.default_registry()
-                        let sugg = ns.core.command.suggest_commands(reg, cid.replace("|", " "), 1)
+                        let attempted = cid.replace("|", " ")
+                        let sugg = ns.core.command.suggest_commands(reg, attempted, 1)
                         let top: Option<str> = if !sugg.is_empty() { .Some(sugg[0].clone()) } else { .None }
-                        fail ns.core.error.unknown_command(cid, top)
+                        fail ns.core.error.unknown_command(attempted, top)
                     }
                 }
             }

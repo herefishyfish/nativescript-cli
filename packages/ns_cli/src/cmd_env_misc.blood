@@ -1,11 +1,24 @@
 namespace ns.cli.cmd_env_misc
 
-priv fn check_badge(s: ns.core.ports.CheckStatus) -> str {
-    match s {
-        .Pass => "PASS"
-        .Warn => "WARN"
-        .Fail => "FAIL"
-        .Skipped => "SKIP"
+@derive(Eq, Show, std.Json)
+priv struct SanitizedProxyView {
+    pub url: str
+    @std.Json(omit_empty)
+    pub username: Option<str> = .None
+    pub password_set: bool = false
+    pub insecure: bool = false
+}
+
+priv fn sanitize_proxy(p: ns.core.ports.ProxySettings) -> SanitizedProxyView {
+    let has_pw = match p.password {
+        .Some(pw) if !pw.is_empty() => true
+        _ => false
+    }
+    SanitizedProxyView {
+        url: p.url.clone(),
+        username: p.username.clone(),
+        password_set: has_pw,
+        insecure: p.insecure,
     }
 }
 
@@ -30,7 +43,7 @@ priv fn handle_doctor(
     let fail_count: u64 = 0
     for c in rep.checks {
         if c.status is .Fail { fail_count += 1 }
-        b.push_str("\n  [${check_badge(c.status)}] ${c.title}: ${c.detail}")
+        b.push_str("\n  [${c.status.label()}] ${c.title}: ${c.detail}")
         if c.remediation is .Some(rem) {
             b.push_str("\n         fix: $rem")
         }
@@ -113,10 +126,13 @@ priv fn handle_proxy(
     match command_id {
         "proxy|*get" => {
             match ns.core.ports.SettingsStore.get_proxy()? {
-                .Some(p) => ns.core.ports.CommandOutcome {
-                    exit_code: 0,
-                    summary: "Proxy URL: ${p.url} (insecure: ${p.insecure})",
-                    data_json: .Some(std.json.encode(p)),
+                .Some(p) => {
+                    let safe = sanitize_proxy(p)
+                    ns.core.ports.CommandOutcome {
+                        exit_code: 0,
+                        summary: "Proxy URL: ${safe.url} (insecure: ${safe.insecure}, auth: ${safe.password_set})",
+                        data_json: .Some(std.json.encode(safe)),
+                    }
                 }
                 .None => ns.core.ports.CommandOutcome {
                     exit_code: 0,
@@ -137,10 +153,11 @@ priv fn handle_proxy(
                 insecure: parsed.flag_bool("insecure", false),
             }
             ns.core.ports.SettingsStore.set_proxy(proxy)?
+            let safe = sanitize_proxy(proxy)
             ns.core.ports.CommandOutcome {
                 exit_code: 0,
                 summary: "Configured CLI proxy: $url",
-                data_json: .Some(std.json.encode(proxy)),
+                data_json: .Some(std.json.encode(safe)),
             }
         }
         "proxy|clear" => {
@@ -353,6 +370,27 @@ priv fn handle_appstore(
     }
 }
 
+/// Recursively searches all subdirectories under `docs/man_pages/` for `<slug>.md`.
+priv fn find_man_page_text(slug: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(man_root) = (try ns.fs.resolve_asset_path(ns.fs.ASSET_MAN_PAGES_DIR)).ok() else {
+        return .None
+    }
+    let target_name = std.text.ascii_lower_str("$slug.md")
+    let stack: Vec<str> = [man_root]
+    while (try stack.pop()).ok() is .Some(cur_dir) {
+        let .Some(entries) = (try ns.fs.list_dir_cli(cur_dir)).ok() else { continue }
+        for entry in entries {
+            let full = ns.fs.join_path(cur_dir, entry.name)
+            if entry.kind is .Dir {
+                stack.push(full)
+            } else if entry.kind is .File && std.text.ascii_lower_str(entry.name) == target_name {
+                return ns.fs.read_text_opt(full)
+            }
+        }
+    }
+    .None
+}
+
 pub fn render_help(command_id: Option<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let reg = ns.core.command.default_registry()
     if command_id is .Some(cid) {
@@ -363,13 +401,9 @@ pub fn render_help(command_id: Option<str>) -> str needs { std.sys.Fs, std.sys.E
                 let alias_list = std.text.join(sp.aliases, ", ")
                 b.push_str("\nAliases: $alias_list\n")
             }
-            // Append preserved man-page excerpt if available on disk
             let man_slug = sp.display.replace(" ", "-")
-            let candidate = "docs/man_pages/project/configuration/$man_slug.md"
-            if (try ns.fs.resolve_asset_path(candidate)).ok() is .Some(man_path) {
-                if (try std.sys.Fs.read_text(man_path)).ok() is .Some(doc) {
-                    b.push_str("\n---\n$doc")
-                }
+            if find_man_page_text(man_slug) is .Some(doc) {
+                b.push_str("\n---\n$doc")
             }
             return (b.to_str() ?? "").trim()
         }
