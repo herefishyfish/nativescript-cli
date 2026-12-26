@@ -288,34 +288,79 @@ priv fn handle_migrate_or_update(
     }
 }
 
+priv fn push_info_kv(mut b: std.bytes.Bytes, key: str, val: str, use_color: bool) {
+    let k = ns.cli.output.pad_right(key, 11)
+    b.push_str("\n  ${ns.cli.output.zinc(k, use_color)}  $val")
+}
+
 priv fn handle_info(
     global: ns.core.model.GlobalOptions,
+    use_color: bool,
 ) -> ns.core.ports.CommandOutcome needs { ns.core.ports.ProjectScanner } fails { ns.core.error.CliError } {
     let project_dir = ns.cli.output.resolve_project_dir(global)?
     let snap = ns.core.ports.ProjectScanner.inspect_project(project_dir, global.config_name)?
     let b = std.bytes.Bytes.new()
-    b.push_str("NativeScript CLI: ${ns.core.model.CLI_VERSION} (compat ${ns.core.model.COMPAT_CLI_VERSION})\n")
-    b.push_str("Project:          ${snap.name} (${snap.version})\n")
-    b.push_str("App ID:           ${snap.config.id}\n")
-    b.push_str("Framework:        ${snap.framework.label()}\n")
-    b.push_str("App Path:         ${snap.config.app_path}\n")
-    b.push_str("Bundler:          ${snap.config.effective_bundler()}")
-    if snap.bundler_version is .Some(bv) {
-        b.push_str(" ($bv)")
+    b.push_str(ns.cli.output.bold_white(snap.name, use_color))
+    b.push_str(" ")
+    b.push_str(ns.cli.output.zinc("@ ${snap.version}", use_color))
+    if !snap.config.id.is_empty() {
+        b.push_str("   ")
+        b.push_str(ns.cli.output.zinc(snap.config.id, use_color))
     }
-    let core_ver = snap.core_version.clone() ?? "not installed"
-    b.push_str("\n@nativescript/core: $core_ver")
+    b.push_str("\n")
+    b.push_str(ns.cli.output.divider(use_color))
+
+    let cli_val = "${ns.cli.output.white(ns.core.model.CLI_VERSION, use_color)} ${ns.cli.output.zinc("(compat ${ns.core.model.COMPAT_CLI_VERSION})", use_color)}"
+    push_info_kv(mut b, "CLI", cli_val, use_color)
+    push_info_kv(mut b, "Framework", ns.cli.output.bold_white(snap.framework.label(), use_color), use_color)
+    push_info_kv(mut b, "App Path", ns.cli.output.white(snap.config.app_path, use_color), use_color)
+
+    let bundler_name = snap.config.effective_bundler()
+    let bundler_val = match snap.bundler_version {
+        .Some(bv) => ns.cli.output.white("$bundler_name $bv", use_color)
+        .None => ns.cli.output.white(bundler_name, use_color)
+    }
+    push_info_kv(mut b, "Bundler", bundler_val, use_color)
+
+    let core_val = match snap.core_version {
+        .Some(cv) => ns.cli.output.white(cv, use_color)
+        .None => ns.cli.output.zinc("not installed", use_color)
+    }
+    push_info_kv(mut b, "Core", core_val, use_color)
+
     if snap.local_cli_version is .Some(lv) {
-        b.push_str("\nLocal CLI:        $lv")
+        push_info_kv(mut b, "Local CLI", ns.cli.output.white(lv, use_color), use_color)
     }
+
     if !snap.platforms.is_empty() {
-        b.push_str("\nPlatforms:")
+        let plat_w: u64 = 8
+        let rt_w: u64 = 16
+        for p in snap.platforms {
+            let pn_len = ns.cli.output.char_count(p.platform.canonical_name())
+            if pn_len > plat_w { plat_w = pn_len }
+            let rv = p.runtime_version.clone() ?? "uninstalled"
+            let rt_len = ns.cli.output.char_count("${p.runtime_package} $rv")
+            if rt_len > rt_w { rt_w = rt_len }
+        }
+        b.push_str("\n  ${ns.cli.output.zinc("Platforms", use_color)}")
         for p in snap.platforms {
             let rv = p.runtime_version.clone() ?? "uninstalled"
-            let prep = if p.prepared { "prepared" } else { "not prepared" }
-            b.push_str("\n  - ${p.platform.canonical_name()} (${p.runtime_package} $rv, $prep)")
+            let dot = if p.prepared {
+                ns.cli.output.green("●", use_color)
+            } else {
+                ns.cli.output.zinc("○", use_color)
+            }
+            let pname = ns.cli.output.bold_white(ns.cli.output.pad_right(p.platform.canonical_name(), plat_w), use_color)
+            let rt = ns.cli.output.zinc(ns.cli.output.pad_right("${p.runtime_package} $rv", rt_w), use_color)
+            let prep = if p.prepared {
+                ns.cli.output.green("prepared", use_color)
+            } else {
+                ns.cli.output.zinc("not prepared", use_color)
+            }
+            b.push_str("\n    $dot $pname  $rt  $prep")
         }
     }
+
     let data = std.json.encode(snap)
     ns.core.ports.CommandOutcome {
         exit_code: 0,
@@ -326,17 +371,30 @@ priv fn handle_info(
 
 priv fn handle_fonts(
     global: ns.core.model.GlobalOptions,
+    use_color: bool,
 ) -> ns.core.ports.CommandOutcome needs { ns.core.ports.ProjectScanner } fails { ns.core.error.CliError } {
     let project_dir = ns.cli.output.resolve_project_dir(global)?
     let snap = ns.core.ports.ProjectScanner.inspect_project(project_dir, global.config_name)?
     let fonts = ns.core.ports.ProjectScanner.scan_fonts(project_dir, snap.config.app_path)?
     let b = std.bytes.Bytes.new()
     if fonts.is_empty() {
-        b.push_str("No custom .ttf/.otf fonts found in ${snap.config.app_path}/fonts.")
+        b.push_str(ns.cli.output.zinc("No custom .ttf/.otf fonts found in ${snap.config.app_path}/fonts.", use_color))
     } else {
-        b.push_str("Fonts in ${snap.config.app_path}/fonts (${fonts.len()}):")
+        let file_w: u64 = 16
+        let fam_w: u64 = 20
         for f in fonts {
-            b.push_str("\n  ${f.file_name}  |  font-family: '${f.font_family}'; font-weight: ${f.css_weight}; (${f.font_subfamily})")
+            let fl = ns.cli.output.char_count(f.file_name)
+            if fl > file_w { file_w = fl }
+            let cl = ns.cli.output.char_count("font-family: '${f.font_family}';")
+            if cl > fam_w { fam_w = cl }
+        }
+        b.push_str("${ns.cli.output.bold_white("Fonts", use_color)}  ${ns.cli.output.zinc("${snap.config.app_path}/fonts (${fonts.len()})", use_color)}")
+        for f in fonts {
+            let dot = ns.cli.output.green("●", use_color)
+            let fname = ns.cli.output.bold_white(ns.cli.output.pad_right(f.file_name, file_w), use_color)
+            let fam = ns.cli.output.white(ns.cli.output.pad_right("font-family: '${f.font_family}';", fam_w), use_color)
+            let meta = ns.cli.output.zinc("weight ${f.css_weight} · ${f.font_subfamily}", use_color)
+            b.push_str("\n  $dot $fname  $fam  $meta")
         }
     }
     ns.core.ports.CommandOutcome {
@@ -467,6 +525,7 @@ pub fn dispatch(
     command_id: str,
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
+    use_color: bool,
 ) -> ns.core.ports.CommandOutcome needs {
     std.sys.Fs,
     ns.core.ports.ProjectScanner,
@@ -484,8 +543,8 @@ pub fn dispatch(
         "config|set" => handle_config_set(parsed, global)?
         "install" => handle_install(parsed, global)?
         "migrate" | "update" => handle_migrate_or_update(command_id, parsed, global)?
-        "info" => handle_info(global)?
-        "fonts" => handle_fonts(global)?
+        "info" => handle_info(global, use_color)?
+        "fonts" => handle_fonts(global, use_color)?
         "generate" => handle_generate(parsed, global)?
         "embed" => handle_embed(parsed, global)?
         "native|add" | "native|add|java" | "native|add|kotlin" | "native|add|swift" | "native|add|objective-c" => {

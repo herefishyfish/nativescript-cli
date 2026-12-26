@@ -26,6 +26,7 @@ priv fn handle_doctor(
     command_id: str,
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
+    use_color: bool,
 ) -> ns.core.ports.CommandOutcome needs {
     ns.core.ports.ProjectScanner,
     ns.core.ports.DoctorService,
@@ -38,16 +39,59 @@ priv fn handle_doctor(
     let project_dir = ns.cli.output.optional_project_dir(global)
     let bypass = parsed.flag_bool("force", false)
     let rep = ns.core.ports.DoctorService.run_checks(project_dir, filter, bypass)?
-    let b = std.bytes.Bytes.new()
-    b.push_str("NativeScript Doctor (${rep.cli_version}, host: ${rep.host_os.label()})")
-    let fail_count: u64 = 0
+
+    let title_w: u64 = 18
     for c in rep.checks {
-        if c.status is .Fail { fail_count += 1 }
-        b.push_str("\n  [${c.status.label()}] ${c.title}: ${c.detail}")
+        let len = ns.cli.output.char_count(c.title)
+        if len > title_w { title_w = len }
+    }
+    if title_w > 32 { title_w = 32 }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str(ns.cli.output.bold_white("NativeScript Doctor", use_color))
+    b.push_str("  ")
+    b.push_str(ns.cli.output.zinc("${rep.cli_version} · ${rep.host_os.label()}", use_color))
+
+    let pass_count: u64 = 0
+    let warn_count: u64 = 0
+    let fail_count: u64 = 0
+
+    for c in rep.checks {
+        let padded_title = ns.cli.output.pad_right(c.title, title_w)
+        match c.status {
+            .Pass => {
+                pass_count += 1
+                b.push_str("\n  ${ns.cli.output.green("●", use_color)} ${ns.cli.output.bold_white(padded_title, use_color)}  ${ns.cli.output.zinc(c.detail, use_color)}")
+            }
+            .Warn => {
+                warn_count += 1
+                b.push_str("\n  ${ns.cli.output.amber("▲", use_color)} ${ns.cli.output.bold_white(padded_title, use_color)}  ${ns.cli.output.amber(c.detail, use_color)}")
+            }
+            .Fail => {
+                fail_count += 1
+                b.push_str("\n  ${ns.cli.output.red("✕", use_color)} ${ns.cli.output.bold_white(padded_title, use_color)}  ${ns.cli.output.red(c.detail, use_color)}")
+            }
+            .Skipped => {
+                b.push_str("\n  ${ns.cli.output.zinc("○", use_color)} ${ns.cli.output.zinc(padded_title, use_color)}  ${ns.cli.output.zinc(c.detail, use_color)}")
+            }
+        }
         if c.remediation is .Some(rem) {
-            b.push_str("\n         fix: $rem")
+            b.push_str("\n    ${ns.cli.output.zinc("fix: $rem", use_color)}")
         }
     }
+
+    let fail_dot = if fail_count > 0 {
+        ns.cli.output.red("✕", use_color)
+    } else {
+        ns.cli.output.zinc("○", use_color)
+    }
+    let fail_lbl = if fail_count > 0 {
+        ns.cli.output.red("Fail:$fail_count", use_color)
+    } else {
+        ns.cli.output.zinc("Fail:$fail_count", use_color)
+    }
+    b.push_str("\n\n${ns.cli.output.zinc("Summary", use_color)}  ${ns.cli.output.green("●", use_color)} ${ns.cli.output.bold_white("Pass:$pass_count", use_color)}  ${ns.cli.output.amber("▲", use_color)} ${ns.cli.output.bold_white("Warn:$warn_count", use_color)}  $fail_dot $fail_lbl")
+
     ns.core.ports.CommandOutcome {
         exit_code: if fail_count > 0 { 1u8 } else { 0u8 },
         summary: b.to_str() ?? "",
@@ -391,44 +435,157 @@ priv fn find_man_page_text(slug: str) -> Option<str> needs { std.sys.Fs, std.sys
     .None
 }
 
-pub fn render_help(command_id: Option<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn find_help_spec(reg: ns.core.command.CommandRegistry, query: str) -> Option<ns.core.command.CommandSpec> {
+    if ns.core.command.find_spec_by_id(reg, query) is .Some(sp) {
+        return .Some(sp)
+    }
+    let low = std.text.ascii_lower_str(query.trim())
+    for c in reg.commands {
+        if std.text.ascii_lower_str(c.display) == low {
+            return .Some(c.clone())
+        }
+        for al in c.aliases {
+            if std.text.ascii_lower_str(al) == low {
+                return .Some(c.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn push_help_header(mut b: std.bytes.Bytes, subtitle: str, use_color: bool) {
+    let n1 = ns.cli.output.bold_white("██▄  ██", use_color)
+    let n2 = ns.cli.output.bold_white("██▀█▄██", use_color)
+    let n3 = ns.cli.output.bold_white("██ ▀███", use_color)
+    let n4 = ns.cli.output.bold_white("██   ██", use_color)
+    b.push_str("$n1   ${ns.cli.output.bold_white("NativeScript CLI", use_color)}  ${ns.cli.output.zinc(ns.core.model.CLI_VERSION, use_color)}\n")
+    b.push_str("$n2   ${ns.cli.output.zinc(subtitle, use_color)}\n")
+    b.push_str("$n3\n")
+    b.push_str("$n4   ${ns.cli.output.zinc("Usage:", use_color)} ${ns.cli.output.bold_white("ns <command> [options]", use_color)}\n")
+    b.push_str("${ns.cli.output.divider(use_color)}\n")
+}
+
+priv fn push_help_row(mut b: std.bytes.Bytes, left: str, right: str, width: u64, use_color: bool) {
+    let padded = ns.cli.output.pad_right(left, width)
+    b.push_str("  ${ns.cli.output.bold_white(padded, use_color)}  ${ns.cli.output.zinc(right, use_color)}\n")
+}
+
+priv fn push_category_group(
+    mut b: std.bytes.Bytes,
+    reg: ns.core.command.CommandRegistry,
+    cat: ns.core.command.CommandCategory,
+    title: str,
+    use_color: bool,
+) {
+    let matched: Vec<ns.core.command.CommandSpec> = []
+    for c in reg.commands {
+        if c.category == cat {
+            matched.push(c.clone())
+        }
+    }
+    if matched.is_empty() {
+        return
+    }
+    b.push_str("\n${ns.cli.output.bold_white(title, use_color)}\n")
+    for c in matched {
+        let label = ns.cli.output.pad_right(c.display, 26)
+        b.push_str("  ${ns.cli.output.bold_white(label, use_color)}  ${ns.cli.output.zinc(c.summary, use_color)}\n")
+    }
+}
+
+pub enum HelpScope {
+    Curated
+    All
+    Command(str)
+}
+
+pub fn render_help(
+    scope: HelpScope,
+    use_color: bool,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let reg = ns.core.command.default_registry()
-    if command_id is .Some(cid) {
-        if ns.core.command.find_spec_by_id(reg, cid) is .Some(sp) {
+    if scope is .Command(cid) {
+        if find_help_spec(reg, cid) is .Some(sp) {
             let b = std.bytes.Bytes.new()
-            b.push_str("ns ${sp.display}\n\n${sp.summary}\n\nUsage:\n  ${sp.usage}\n")
+            b.push_str("${ns.cli.output.bold_white("ns ${sp.display}", use_color)}\n\n")
+            b.push_str("${ns.cli.output.white(sp.summary, use_color)}\n\n")
+            b.push_str("${ns.cli.output.bold_white("USAGE", use_color)}\n")
+            b.push_str("  ${ns.cli.output.white(sp.usage, use_color)}\n")
             if !sp.aliases.is_empty() {
                 let alias_list = std.text.join(sp.aliases, ", ")
-                b.push_str("\nAliases: $alias_list\n")
+                b.push_str("\n${ns.cli.output.bold_white("ALIASES", use_color)}\n")
+                b.push_str("  ${ns.cli.output.zinc(alias_list, use_color)}\n")
             }
             let man_slug = sp.display.replace(" ", "-")
             if find_man_page_text(man_slug) is .Some(doc) {
-                b.push_str("\n---\n$doc")
+                b.push_str("\n${ns.cli.output.divider(use_color)}\n$doc")
             }
             return (b.to_str() ?? "").trim()
         }
     }
 
+    let total = reg.commands.len()
     let b = std.bytes.Bytes.new()
-    b.push_str("NativeScript CLI ${ns.core.model.CLI_VERSION} (compatible with v${ns.core.model.COMPAT_CLI_VERSION})\n\n")
-    b.push_str("Usage:\n  ns [command] [options]\n  ns tui | ns start        Launch interactive TUI workspace\n\n")
-    b.push_str("Global Options:\n")
-    b.push_str("  -p, --path <dir>         Project directory path\n")
-    b.push_str("  -c, --config <name>      Custom nativescript.config filename\n")
-    b.push_str("      --profile-dir <dir>  Override CLI settings/profile directory\n")
-    b.push_str("      --json               Emit structured JSON output\n")
-    b.push_str("      --log <level>        Log level (trace|debug|info|warn|error|fatal|off)\n")
-    b.push_str("      --verbose            Equivalent to --log trace\n")
-    b.push_str("      --no-hooks           Disable lifecycle hooks\n")
-    b.push_str("      --no-local-cli       Bypass project-local node_modules/nativescript CLI\n")
-    b.push_str("      --no-tui             Disable interactive TUI auto-launch\n")
-    b.push_str("  -v, --version            Print CLI version\n")
-    b.push_str("  -h, --help               Print help\n\n")
-    b.push_str("Commands (${reg.commands.len()} registered):\n")
-    for c in reg.commands {
-        if c.hidden { continue }
-        b.push_str("  ${c.display} — ${c.summary}\n")
+
+    if scope is .All {
+        push_help_header(mut b, "All $total registered commands (compat v${ns.core.model.COMPAT_CLI_VERSION}).", use_color)
+        push_category_group(mut b, reg, .BuildRun, "BUILD & RUN", use_color)
+        push_category_group(mut b, reg, .DebugTest, "DEBUG & TEST", use_color)
+        push_category_group(mut b, reg, .Project, "PROJECT", use_color)
+        push_category_group(mut b, reg, .Platform, "PLATFORM", use_color)
+        push_category_group(mut b, reg, .Device, "DEVICE", use_color)
+        push_category_group(mut b, reg, .PluginHooks, "PLUGINS & HOOKS", use_color)
+        push_category_group(mut b, reg, .Resources, "RESOURCES", use_color)
+        push_category_group(mut b, reg, .AppStore, "APP STORE", use_color)
+        push_category_group(mut b, reg, .Environment, "ENVIRONMENT", use_color)
+        push_category_group(mut b, reg, .HelpDev, "HELP & DEV", use_color)
+
+        b.push_str("\n${ns.cli.output.bold_white("GLOBAL OPTIONS", use_color)}\n")
+        push_help_row(mut b, "-p, --path <dir>", "Project directory path", 26, use_color)
+        push_help_row(mut b, "-c, --config <name>", "Custom nativescript.config filename", 26, use_color)
+        push_help_row(mut b, "--profile-dir <dir>", "Override CLI settings/profile directory", 26, use_color)
+        push_help_row(mut b, "--json", "Emit structured JSON output", 26, use_color)
+        push_help_row(mut b, "--no-color", "Disable ANSI monochrome styling", 26, use_color)
+        push_help_row(mut b, "--log <level>", "Log level (trace|debug|info|warn|error|fatal|off)", 26, use_color)
+        push_help_row(mut b, "--verbose", "Equivalent to --log trace", 26, use_color)
+        push_help_row(mut b, "--no-hooks", "Disable lifecycle hooks", 26, use_color)
+        push_help_row(mut b, "--no-local-cli", "Bypass project-local node_modules/nativescript CLI", 26, use_color)
+        push_help_row(mut b, "--no-tui", "Disable interactive TUI auto-launch", 26, use_color)
+        push_help_row(mut b, "-v, --version", "Print CLI version", 26, use_color)
+        push_help_row(mut b, "-h, --help", "Print help (--all for all $total commands)", 26, use_color)
+        return (b.to_str() ?? "").trim()
     }
+
+    push_help_header(mut b, "Native iOS & Android apps with JS/TS.", use_color)
+
+    b.push_str("\n${ns.cli.output.bold_white("DEVELOP", use_color)}\n")
+    push_help_row(mut b, "run <platform>", "Build, run & live-sync on device", 20, use_color)
+    push_help_row(mut b, "debug <platform>", "Attach DevTools & inspect app", 20, use_color)
+    push_help_row(mut b, "build <platform>", "Compile native APK/AAB or IPA", 20, use_color)
+    push_help_row(mut b, "prepare <platform>", "Bundle & sync native project", 20, use_color)
+    push_help_row(mut b, "clean", "Remove platforms, hooks & cache", 20, use_color)
+
+    b.push_str("\n${ns.cli.output.bold_white("INSPECT", use_color)}\n")
+    push_help_row(mut b, "info", "Project, runtime & platform info", 20, use_color)
+    push_help_row(mut b, "doctor", "Validate SDK, JDK, Gradle & Xcode", 20, use_color)
+    push_help_row(mut b, "device", "List connected ADB & AVD targets", 20, use_color)
+    push_help_row(mut b, "tui", "Launch interactive workspace", 20, use_color)
+
+    b.push_str("\n${ns.cli.output.bold_white("MANAGE", use_color)}\n")
+    push_help_row(mut b, "plugin <action>", "Add, remove or inspect plugins", 20, use_color)
+    push_help_row(mut b, "platform <action>", "Manage android / ios runtimes", 20, use_color)
+    push_help_row(mut b, "create <name>", "Scaffold a new NativeScript app", 20, use_color)
+    push_help_row(mut b, "config", "View or update nsconfig values", 20, use_color)
+
+    b.push_str("\n${ns.cli.output.bold_white("OPTIONS", use_color)}\n")
+    push_help_row(mut b, "--json", "Machine-readable JSON output", 20, use_color)
+    push_help_row(mut b, "--no-color", "Plain output without ANSI codes", 20, use_color)
+    push_help_row(mut b, "--no-tui", "Disable interactive TUI auto-launch", 20, use_color)
+    push_help_row(mut b, "--path <dir>", "Project directory path", 20, use_color)
+
+    b.push_str("\n${ns.cli.output.divider(use_color)}\n")
+    b.push_str("${ns.cli.output.zinc("Run", use_color)} ${ns.cli.output.bold_white("ns help --all", use_color)} ${ns.cli.output.zinc("for all $total commands", use_color)}\n")
+    b.push_str("${ns.cli.output.zinc("Run", use_color)} ${ns.cli.output.bold_white("ns tui", use_color)} ${ns.cli.output.zinc("for the interactive monochrome workspace", use_color)}")
     (b.to_str() ?? "").trim()
 }
 
@@ -436,6 +593,7 @@ pub fn dispatch(
     command_id: str,
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
+    use_color: bool,
 ) -> ns.core.ports.CommandOutcome needs {
     std.sys.Fs,
     std.sys.Env,
@@ -450,7 +608,7 @@ pub fn dispatch(
     ns.core.ports.ProcessRunner,
 } fails { ns.core.error.CliError } {
     match command_id {
-        "doctor|*all" | "doctor|android" | "doctor|ios" => handle_doctor(command_id, parsed, global)?
+        "doctor|*all" | "doctor|android" | "doctor|ios" => handle_doctor(command_id, parsed, global, use_color)?
         "setup|*" => handle_setup()?
         "package-manager|*get" | "package-manager|set" => handle_package_manager(command_id, parsed, global)?
         "proxy|*get" | "proxy|set" | "proxy|clear" => handle_proxy(command_id, parsed)?
@@ -465,7 +623,14 @@ pub fn dispatch(
             handle_appstore(command_id, parsed, global)?
         }
         "help" | "/?" => {
-            let text = render_help(parsed.positional(0))
+            let scope: HelpScope = if !parsed.positionals.is_empty() {
+                .Command(std.text.join(parsed.positionals, " "))
+            } else if parsed.flag_bool("all", false) {
+                .All
+            } else {
+                .Curated
+            }
+            let text = render_help(scope, use_color)
             ns.core.ports.CommandOutcome {
                 exit_code: 0,
                 summary: text.clone(),

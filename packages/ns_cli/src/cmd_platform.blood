@@ -22,6 +22,7 @@ pub fn dispatch(
     command_id: str,
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
+    use_color: bool,
 ) -> ns.core.ports.CommandOutcome needs {
     ns.core.ports.ProjectScanner,
     ns.core.ports.PlatformDriver,
@@ -32,13 +33,33 @@ pub fn dispatch(
             let plats = ns.core.ports.PlatformDriver.list_platforms(project_dir)?
             let b = std.bytes.Bytes.new()
             if plats.is_empty() {
-                b.push_str("No platforms installed. Run `ns platform add android` or `ns platform add ios`.")
+                b.push_str(ns.cli.output.zinc("No platforms installed. Run `ns platform add android` or `ns platform add ios`.", use_color))
             } else {
-                b.push_str("Installed platforms (${plats.len()}):")
+                let plat_w: u64 = 8
+                let rt_w: u64 = 16
+                for p in plats {
+                    let pn_len = ns.cli.output.char_count(p.platform.canonical_name())
+                    if pn_len > plat_w { plat_w = pn_len }
+                    let ver = p.runtime_version.clone() ?? "unknown"
+                    let rt_len = ns.cli.output.char_count("${p.runtime_package}@$ver")
+                    if rt_len > rt_w { rt_w = rt_len }
+                }
+                b.push_str("${ns.cli.output.bold_white("Installed Platforms", use_color)}  ${ns.cli.output.zinc("(${plats.len()})", use_color)}")
                 for p in plats {
                     let ver = p.runtime_version.clone() ?? "unknown"
-                    let prep = if p.prepared { "prepared" } else { "not prepared" }
-                    b.push_str("\n  - ${p.platform.canonical_name()} (${p.runtime_package}@$ver, $prep)")
+                    let dot = if p.prepared {
+                        ns.cli.output.green("●", use_color)
+                    } else {
+                        ns.cli.output.zinc("○", use_color)
+                    }
+                    let pname = ns.cli.output.bold_white(ns.cli.output.pad_right(p.platform.canonical_name(), plat_w), use_color)
+                    let rt = ns.cli.output.zinc(ns.cli.output.pad_right("${p.runtime_package}@$ver", rt_w), use_color)
+                    let prep = if p.prepared {
+                        ns.cli.output.green("prepared", use_color)
+                    } else {
+                        ns.cli.output.zinc("not prepared", use_color)
+                    }
+                    b.push_str("\n  $dot $pname  $rt  $prep")
                 }
             }
             ns.core.ports.CommandOutcome {

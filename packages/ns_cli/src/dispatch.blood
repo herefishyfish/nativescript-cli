@@ -1,7 +1,88 @@
 namespace ns.cli.dispatch
 
-/// Production `CommandExecutor` routing all 110 registered commands by `CommandSpec.category`
-/// from `ns.core.command.default_registry()`, with centralized CLI extension fallback.
+priv fn execute_command(
+    req: ns.core.ports.CommandRequest,
+    use_color: bool,
+) -> ns.core.ports.CommandOutcome needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.SettingsStore,
+    ns.core.ports.PackageManager,
+    ns.core.ports.HookRunner,
+    ns.core.ports.ExtensionHost,
+    ns.core.ports.Bundler,
+    ns.core.ports.PlatformDriver,
+    ns.core.ports.DeviceBridge,
+    ns.core.ports.DoctorService,
+    ns.core.ports.ScaffoldService,
+    ns.core.ports.AppStoreService,
+    ns.core.ports.ProcessRunner,
+} fails { ns.core.error.CliError } {
+    let parsed = ns.core.command.parse_command_args(req.args)
+    let cid = req.command_id
+    let reg = ns.core.command.default_registry()
+    let styled = use_color && (req.global.output_mode is .Human)
+
+    match ns.core.command.find_spec_by_id(reg, cid) {
+        .Some(spec) => match spec.category {
+            .Project => ns.cli.cmd_project.dispatch(cid, parsed, req.global, styled)?
+            .Platform => ns.cli.cmd_platform.dispatch(cid, parsed, req.global, styled)?
+            .BuildRun | .DebugTest => ns.cli.cmd_build_run.dispatch(cid, parsed, req.global)?
+            .PluginHooks => ns.cli.cmd_plugins_hooks.dispatch(cid, parsed, req.global, styled)?
+            .Device => ns.cli.cmd_devices.dispatch(cid, parsed, req.global, styled)?
+            .Resources | .AppStore | .Environment | .HelpDev => {
+                ns.cli.cmd_env_misc.dispatch(cid, parsed, req.global, styled)?
+            }
+        }
+        .None => {
+            let project_dir = ns.cli.output.optional_project_dir(req.global)
+            match ns.core.ports.ExtensionHost.dispatch_extension(cid, req.args, project_dir)? {
+                .Some(code) => ns.core.ports.CommandOutcome {
+                    exit_code: code,
+                    summary: "",
+                    data_json: .Some("{\"extensionCommand\":${std.json.encode(cid)},\"exitCode\":$code}"),
+                }
+                .None => {
+                    let attempted = cid.replace("|", " ")
+                    let sugg = ns.core.command.suggest_commands(reg, attempted, 1)
+                    let top: Option<str> = if !sugg.is_empty() { .Some(sugg[0].clone()) } else { .None }
+                    fail ns.core.error.unknown_command(attempted, top)
+                }
+            }
+        }
+    }
+}
+
+/// Production `CommandExecutor` with explicit TTY-aware Noir styling control.
+pub layer CommandExecutor.Styled(use_color: bool): ns.core.ports.CommandExecutor
+    needs {
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        ns.core.ports.ProjectScanner,
+        ns.core.ports.ConfigLoader,
+        ns.core.ports.SettingsStore,
+        ns.core.ports.PackageManager,
+        ns.core.ports.HookRunner,
+        ns.core.ports.ExtensionHost,
+        ns.core.ports.Bundler,
+        ns.core.ports.PlatformDriver,
+        ns.core.ports.DeviceBridge,
+        ns.core.ports.DoctorService,
+        ns.core.ports.ScaffoldService,
+        ns.core.ports.AppStoreService,
+        ns.core.ports.ProcessRunner,
+    }
+{
+    fn execute(req: ns.core.ports.CommandRequest) -> ns.core.ports.CommandOutcome fails { ns.core.error.CliError } {
+        execute_command(req, use_color)?
+    }
+}
+
+/// Plain (non-ANSI) `CommandExecutor` routing all 110 registered commands.
 pub layer CommandExecutor.Live: ns.core.ports.CommandExecutor
     needs {
         std.sys.Fs,
@@ -23,37 +104,6 @@ pub layer CommandExecutor.Live: ns.core.ports.CommandExecutor
     }
 {
     fn execute(req: ns.core.ports.CommandRequest) -> ns.core.ports.CommandOutcome fails { ns.core.error.CliError } {
-        let parsed = ns.core.command.parse_command_args(req.args)
-        let cid = req.command_id
-        let reg = ns.core.command.default_registry()
-
-        match ns.core.command.find_spec_by_id(reg, cid) {
-            .Some(spec) => match spec.category {
-                .Project => ns.cli.cmd_project.dispatch(cid, parsed, req.global)?
-                .Platform => ns.cli.cmd_platform.dispatch(cid, parsed, req.global)?
-                .BuildRun | .DebugTest => ns.cli.cmd_build_run.dispatch(cid, parsed, req.global)?
-                .PluginHooks => ns.cli.cmd_plugins_hooks.dispatch(cid, parsed, req.global)?
-                .Device => ns.cli.cmd_devices.dispatch(cid, parsed, req.global)?
-                .Resources | .AppStore | .Environment | .HelpDev => {
-                    ns.cli.cmd_env_misc.dispatch(cid, parsed, req.global)?
-                }
-            }
-            .None => {
-                let project_dir = ns.cli.output.optional_project_dir(req.global)
-                match ns.core.ports.ExtensionHost.dispatch_extension(cid, req.args, project_dir)? {
-                    .Some(code) => ns.core.ports.CommandOutcome {
-                        exit_code: code,
-                        summary: "",
-                        data_json: .Some("{\"extensionCommand\":${std.json.encode(cid)},\"exitCode\":$code}"),
-                    }
-                    .None => {
-                        let attempted = cid.replace("|", " ")
-                        let sugg = ns.core.command.suggest_commands(reg, attempted, 1)
-                        let top: Option<str> = if !sugg.is_empty() { .Some(sugg[0].clone()) } else { .None }
-                        fail ns.core.error.unknown_command(attempted, top)
-                    }
-                }
-            }
-        }
+        execute_command(req, false)?
     }
 }

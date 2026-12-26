@@ -51,6 +51,7 @@ priv fn persist_plugin_vars(
 
 priv fn handle_plugin_list(
     global: ns.core.model.GlobalOptions,
+    use_color: bool,
 ) -> ns.core.ports.CommandOutcome needs {
     ns.core.ports.ProjectScanner,
     ns.core.ports.ConfigLoader,
@@ -64,13 +65,25 @@ priv fn handle_plugin_list(
     let report = ns.core.ports.ProjectScanner.scan_plugins(project_dir, cfg)?
     let b = std.bytes.Bytes.new()
     if report.included.is_empty() {
-        b.push_str("No NativeScript plugins found in node_modules.")
+        b.push_str(ns.cli.output.zinc("No NativeScript plugins found in node_modules.", use_color))
     } else {
-        b.push_str("NativeScript plugins (${report.included.len()}):")
+        let name_w: u64 = 20
+        let ver_w: u64 = 8
+        for p in report.included {
+            let nl = ns.cli.output.char_count(p.name)
+            if nl > name_w { name_w = nl }
+            let vl = ns.cli.output.char_count(p.version)
+            if vl > ver_w { ver_w = vl }
+        }
+        b.push_str("${ns.cli.output.bold_white("NativeScript Plugins", use_color)}  ${ns.cli.output.zinc("(${report.included.len()})", use_color)}")
         for p in report.included {
             let base_tag = p.native_tags()
-            let tag = if p.has_hooks { "$base_tag,hooks" } else { base_tag }
-            b.push_str("\n  - ${p.name}@${p.version} [$tag]")
+            let tag = if p.has_hooks { "$base_tag · hooks" } else { base_tag }
+            let dot = ns.cli.output.green("●", use_color)
+            let name_col = ns.cli.output.bold_white(ns.cli.output.pad_right(p.name, name_w), use_color)
+            let ver_col = ns.cli.output.white(ns.cli.output.pad_right(p.version, ver_w), use_color)
+            let tag_col = ns.cli.output.zinc(tag, use_color)
+            b.push_str("\n  $dot $name_col  $ver_col  $tag_col")
         }
     }
     ns.core.ports.CommandOutcome {
@@ -82,6 +95,7 @@ priv fn handle_plugin_list(
 
 priv fn handle_plugin_scan(
     global: ns.core.model.GlobalOptions,
+    use_color: bool,
 ) -> ns.core.ports.CommandOutcome needs {
     ns.core.ports.ProjectScanner,
     ns.core.ports.ConfigLoader,
@@ -93,16 +107,37 @@ priv fn handle_plugin_scan(
         global.config_name,
     )?
     let report = ns.core.ports.ProjectScanner.scan_plugins(project_dir, cfg)?
-    let b = std.bytes.Bytes.new()
-    b.push_str("Plugin Scan: ${report.included.len()} included, ${report.excluded_by_config.len()} excluded, ${report.native_capable_not_included.len()} unincluded native-capable")
+    let name_w: u64 = 20
+    let ver_w: u64 = 8
     for p in report.included {
-        b.push_str("\n  [included] ${p.name}@${p.version}")
+        let nl = ns.cli.output.char_count(p.name)
+        if nl > name_w { name_w = nl }
+        let vl = ns.cli.output.char_count(p.version)
+        if vl > ver_w { ver_w = vl }
     }
     for p in report.excluded_by_config {
-        b.push_str("\n  [excluded] ${p.name}@${p.version}")
+        let nl = ns.cli.output.char_count(p.name)
+        if nl > name_w { name_w = nl }
+        let vl = ns.cli.output.char_count(p.version)
+        if vl > ver_w { ver_w = vl }
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("${ns.cli.output.bold_white("Plugin Scan", use_color)}  ${ns.cli.output.green("●", use_color)} ${ns.cli.output.white("${report.included.len()} included", use_color)}  ${ns.cli.output.zinc("○ ${report.excluded_by_config.len()} excluded · ${report.native_capable_not_included.len()} unincluded native-capable", use_color)}")
+    for p in report.included {
+        let dot = ns.cli.output.green("●", use_color)
+        let name_col = ns.cli.output.bold_white(ns.cli.output.pad_right(p.name, name_w), use_color)
+        let ver_col = ns.cli.output.white(ns.cli.output.pad_right(p.version, ver_w), use_color)
+        b.push_str("\n  $dot $name_col  $ver_col  ${ns.cli.output.zinc("included", use_color)}")
+    }
+    for p in report.excluded_by_config {
+        let dot = ns.cli.output.zinc("○", use_color)
+        let name_col = ns.cli.output.zinc(ns.cli.output.pad_right(p.name, name_w), use_color)
+        let ver_col = ns.cli.output.zinc(ns.cli.output.pad_right(p.version, ver_w), use_color)
+        b.push_str("\n  $dot $name_col  $ver_col  ${ns.cli.output.zinc("excluded", use_color)}")
     }
     for w in report.warnings {
-        b.push_str("\n  [warn] $w")
+        b.push_str("\n  ${ns.cli.output.amber("▲", use_color)} ${ns.cli.output.amber(w, use_color)}")
     }
     ns.core.ports.CommandOutcome {
         exit_code: 0,
@@ -226,6 +261,7 @@ priv fn handle_plugin_create(
 priv fn handle_hooks(
     command_id: str,
     global: ns.core.model.GlobalOptions,
+    use_color: bool,
 ) -> ns.core.ports.CommandOutcome needs {
     ns.core.ports.ProjectScanner,
     ns.core.ports.HookRunner,
@@ -236,12 +272,24 @@ priv fn handle_hooks(
             let hooks = ns.core.ports.HookRunner.list_hooks(project_dir)?
             let b = std.bytes.Bytes.new()
             if hooks.is_empty() {
-                b.push_str("No hooks found in project.")
+                b.push_str(ns.cli.output.zinc("No hooks found in project.", use_color))
             } else {
-                b.push_str("Project hooks (${hooks.len()}):")
+                let type_w: u64 = 14
+                let name_w: u64 = 16
+                for h in hooks {
+                    let tl = ns.cli.output.char_count(h.hook_type)
+                    if tl > type_w { type_w = tl }
+                    let nl = ns.cli.output.char_count(h.name)
+                    if nl > name_w { name_w = nl }
+                }
+                b.push_str("${ns.cli.output.bold_white("Project Hooks", use_color)}  ${ns.cli.output.zinc("(${hooks.len()})", use_color)}")
                 for h in hooks {
                     let short_hash = ns.core.short_hash(h.sha256)
-                    b.push_str("\n  - [${h.hook_type}] ${h.name} (${h.source.label()}, sha256:$short_hash)")
+                    let dot = ns.cli.output.green("●", use_color)
+                    let type_col = ns.cli.output.bold_white(ns.cli.output.pad_right(h.hook_type, type_w), use_color)
+                    let name_col = ns.cli.output.white(ns.cli.output.pad_right(h.name, name_w), use_color)
+                    let meta_col = ns.cli.output.zinc("${h.source.label()} · sha256:$short_hash", use_color)
+                    b.push_str("\n  $dot $type_col  $name_col  $meta_col")
                 }
             }
             ns.core.ports.CommandOutcome {
@@ -346,6 +394,7 @@ pub fn dispatch(
     command_id: str,
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
+    use_color: bool,
 ) -> ns.core.ports.CommandOutcome needs {
     std.sys.Fs,
     ns.core.ports.ProjectScanner,
@@ -357,14 +406,14 @@ pub fn dispatch(
     ns.core.ports.ExtensionHost,
 } fails { ns.core.error.CliError } {
     match command_id {
-        "plugin|*list" => handle_plugin_list(global)?
-        "plugin|scan" => handle_plugin_scan(global)?
+        "plugin|*list" => handle_plugin_list(global, use_color)?
+        "plugin|scan" => handle_plugin_scan(global, use_color)?
         "plugin|add" | "plugin|install" | "plugin|remove" | "plugin|update" => {
             handle_plugin_mutate(command_id, parsed, global)?
         }
         "plugin|build" => handle_plugin_build(parsed, global)?
         "plugin|create" => handle_plugin_create(parsed, global)?
-        "hooks|*list" | "hooks|install" | "hooks|lock" | "hooks|verify" => handle_hooks(command_id, global)?
+        "hooks|*list" | "hooks|install" | "hooks|lock" | "hooks|verify" => handle_hooks(command_id, global, use_color)?
         "extension|*list" | "extension|install" | "extension|uninstall" => handle_extensions(command_id, parsed)?
         _ => fail ns.core.error.unknown_command(command_id, .None)
     }

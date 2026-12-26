@@ -544,3 +544,279 @@ test "cli_regressions_proxy_redaction_create_nesting_complete_hooks_verify_and_e
         assert bad_port.is_err()
     }
 }
+
+test "cli_noir_color_detection_and_no_color_flag" {
+    // Color detection matrix: Human + TTY/FORCE_COLOR, gated by NO_COLOR / --no-color / --json
+    assert ns.cli.output.should_use_color(ns.cli.output.ColorProbe { output_mode: .Human, stdout_is_tty: true })
+    assert !ns.cli.output.should_use_color(ns.cli.output.ColorProbe { output_mode: .Human, stdout_is_tty: false })
+    assert ns.cli.output.should_use_color(ns.cli.output.ColorProbe { output_mode: .Human, force_color_env: .Some("1") })
+    assert ns.cli.output.should_use_color(ns.cli.output.ColorProbe { output_mode: .Human, force_color_env: .Some("true") })
+    assert !ns.cli.output.should_use_color(ns.cli.output.ColorProbe { output_mode: .Human, force_color_env: .Some("0") })
+    assert !ns.cli.output.should_use_color(ns.cli.output.ColorProbe { output_mode: .Human, no_color_flag: true, force_color_env: .Some("1"), stdout_is_tty: true })
+    assert !ns.cli.output.should_use_color(ns.cli.output.ColorProbe { output_mode: .Human, no_color_env: .Some("1"), force_color_env: .Some("1"), stdout_is_tty: true })
+    assert ns.cli.output.should_use_color(ns.cli.output.ColorProbe { output_mode: .Human, no_color_env: .Some(""), stdout_is_tty: true })
+    assert !ns.cli.output.should_use_color(ns.cli.output.ColorProbe { output_mode: .Json, force_color_env: .Some("1"), stdout_is_tty: true })
+    assert !ns.cli.output.should_use_color(ns.cli.output.ColorProbe { output_mode: .Quiet, force_color_env: .Some("1"), stdout_is_tty: true })
+
+    // --no-color global prescan without breaking delegated passthrough flags
+    let pre_nc = ns.cli.extract_global_options(["--no-color", "info", "-p", "/work/demo"])
+    assert pre_nc.no_color
+    assert pre_nc.global.project_path == .Some("/work/demo")
+    assert pre_nc.remaining.len() == 1
+    assert pre_nc.remaining[0] == "info"
+
+    let pre_del = ns.cli.extract_global_options(["--no-color", "live", "-p", "3000", "-c", "custom.json"])
+    assert pre_del.no_color
+    assert pre_del.global.project_path == .None
+    assert pre_del.global.config_name == .None
+    assert pre_del.remaining.len() == 5
+}
+
+test "cli_noir_progress_and_error_formatting_plain_vs_colored" {
+    let plain_opts = ns.cli.output.ProgressFormatOptions { verbose: false, use_color: false }
+    let color_opts = ns.cli.output.ProgressFormatOptions { verbose: false, use_color: true }
+
+    // 1. Plain mode (use_color = false): zero ANSI escapes
+    let s_plain = ns.cli.output.format_progress_human(.StageStart { stage: "bundle", detail: "webpack 5.0.38" }, plain_opts) ?? ""
+    assert s_plain.contains("▸")
+    assert s_plain.contains("bundle")
+    assert s_plain.contains("webpack 5.0.38")
+    assert !s_plain.contains("\x1b[")
+
+    let d_ok_plain = ns.cli.output.format_progress_human(.StageDone { stage: "prepare", elapsed_ms: 41, ok: true }, plain_opts) ?? ""
+    assert d_ok_plain.contains("✓")
+    assert d_ok_plain.contains("prepare")
+    assert d_ok_plain.contains("41ms")
+    assert !d_ok_plain.contains("\x1b[")
+
+    let d_fail_plain = ns.cli.output.format_progress_human(.StageDone { stage: "build", elapsed_ms: 90, ok: false }, plain_opts) ?? ""
+    assert d_fail_plain.contains("✕")
+    assert d_fail_plain.contains("90ms")
+    assert !d_fail_plain.contains("\x1b[")
+
+    let log_info = ns.cli.output.format_progress_human(.LogLine { source: "gradle", level: .Info, text: "42 modules emitted" }, plain_opts) ?? ""
+    assert log_info.contains("·")
+    assert log_info.contains("42 modules emitted")
+    assert !log_info.contains("[info/gradle]")
+    assert !log_info.contains("\x1b[")
+
+    let art_plain = ns.cli.output.format_progress_human(.Artifact { platform: "android", path: "app-debug.apk" }, plain_opts) ?? ""
+    assert art_plain.contains("◆")
+    assert art_plain.contains("android")
+    assert art_plain.contains("app-debug.apk")
+    assert !art_plain.contains("\x1b[")
+
+    // 2. Colored mode (use_color = true): emits crisp Noir ANSI escapes
+    let s_col = ns.cli.output.format_progress_human(.StageStart { stage: "bundle", detail: "webpack" }, color_opts) ?? ""
+    assert s_col.contains("\x1b[1;97m")
+    assert s_col.contains("\x1b[90m")
+
+    let d_ok_col = ns.cli.output.format_progress_human(.StageDone { stage: "prepare", elapsed_ms: 41, ok: true }, color_opts) ?? ""
+    assert d_ok_col.contains("\x1b[32m✓\x1b[0m")
+    assert d_ok_col.contains("\x1b[90m41ms\x1b[0m")
+
+    let d_fail_col = ns.cli.output.format_progress_human(.StageDone { stage: "build", elapsed_ms: 90, ok: false }, color_opts) ?? ""
+    assert d_fail_col.contains("\x1b[31m✕\x1b[0m")
+
+    // 3. Unknown command error formatting (plain & colored)
+    let unk = ns.core.error.unknown_command("bld", .Some("build android"))
+    let err_plain = ns.cli.output.format_error_human(unk, false)
+    assert err_plain.len() == 2
+    assert err_plain[0] == "✕ error[NS_UNKNOWN_COMMAND] Unknown command: bld"
+    assert err_plain[1] == "  Did you mean: ns build android ?"
+    assert !err_plain[0].contains("\x1b[")
+    assert !err_plain[1].contains("\x1b[")
+
+    let err_col = ns.cli.output.format_error_human(unk, true)
+    assert err_col.len() == 2
+    assert err_col[0].contains("\x1b[31m✕ error[NS_UNKNOWN_COMMAND]\x1b[0m")
+    assert err_col[0].contains("\x1b[1;97mUnknown command: bld\x1b[0m")
+    assert err_col[1].contains("\x1b[1;30;107m ns build android \x1b[0m")
+
+    // 4. Non-unknown error hint stays cleanly indented in zinc
+    let nip = ns.core.error.not_in_project("/tmp")
+    let nip_plain = ns.cli.output.format_error_human(nip, false)
+    assert nip_plain[0].contains("✕ error[NS_NOT_IN_PROJECT]")
+    assert nip_plain[1].contains("  hint:")
+    assert !nip_plain[0].contains("\x1b[")
+    assert !nip_plain[1].contains("\x1b[")
+
+    // 5. Exercise ProgressSink.Cli and print_error directly under Capture
+    provide {
+        std.sys.Stdio.Capture,
+        ns.cli.output.ProgressSink.Cli(.Human, false, false),
+    } {
+        ns.core.progress.ProgressSink.emit(.StageStart { stage: "bundle", detail: "webpack" })
+        ns.core.progress.ProgressSink.emit(.StageDone { stage: "bundle", elapsed_ms: 12, ok: true })
+        ns.cli.output.print_error(nip, .Human, false)
+    }
+}
+
+test "cli_noir_curated_help_all_help_info_and_doctor_plain_vs_colored" {
+    let fake = std.sync.Shared.new(std.sync.Mutex.new(make_test_fake()))
+    defer release_fake(move fake)
+
+    // Plain mode: zero ANSI escapes across help, info, doctor, plugins, hooks, devices
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Empty,
+        std.sys.Clock.Fixed,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Random.Live,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(fake),
+        ns.infra.settings.SettingsStoreLive(.Some("/profile-noir")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+        ns.infra.hooks.HookRunnerLive(false),
+        ns.infra.extensions.ExtensionHostLive,
+        ns.infra.scanner.ProjectScannerLive,
+        ns.platforms.bundler.Bundler.Live,
+        ns.platforms.driver.PlatformDriver.Live,
+        ns.platforms.driver.PlatformDriver.WithHooks,
+        ns.platforms.devices.DeviceBridge.Live,
+        ns.platforms.doctor.DoctorService.Live,
+        ns.platforms.scaffold.ScaffoldService.Live,
+        ns.platforms.appstore.AppStoreService.Live,
+        ns.cli.dispatch.CommandExecutor.Styled(false),
+    } {
+        seed_sample_project("/work/noir")?
+        let g = ns.core.model.GlobalOptions {
+            project_path: .Some("/work/noir"),
+            profile_dir: .Some("/profile-noir"),
+            output_mode: .Human,
+        }
+
+        // Curated help (plain)
+        let help_curated = ns.cli.cmd_env_misc.render_help(.Curated, false)
+        assert help_curated.contains("██▄  ██")
+        assert help_curated.contains("NativeScript CLI")
+        assert help_curated.contains("DEVELOP")
+        assert help_curated.contains("INSPECT")
+        assert help_curated.contains("MANAGE")
+        assert help_curated.contains("OPTIONS")
+        assert help_curated.contains("ns help --all for all 110 commands")
+        assert help_curated.contains("ns tui")
+        assert !help_curated.contains("\x1b[")
+
+        // Curated help (colored)
+        let help_colored = ns.cli.cmd_env_misc.render_help(.Curated, true)
+        assert help_colored.contains("\x1b[1;97m")
+        assert help_colored.contains("\x1b[90m")
+        assert help_colored.contains("DEVELOP")
+
+        // Full help --all lists every one of the 110 registered commands
+        let help_all = ns.cli.cmd_env_misc.render_help(.All, false)
+        assert help_all.contains("110 registered")
+        assert !help_all.contains("\x1b[")
+        let reg = ns.core.command.default_registry()
+        assert reg.commands.len() == 110
+        for c in reg.commands {
+            assert help_all.contains(c.display)
+        }
+
+        // info (plain)
+        let info_plain = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "info",
+            global: g.clone(),
+        })?
+        assert info_plain.summary.contains("demo-app")
+        assert info_plain.summary.contains("●")
+        assert !info_plain.summary.contains("\x1b[")
+
+        // doctor (plain)
+        let doc_plain = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "doctor|android",
+            global: g.clone(),
+        })?
+        assert doc_plain.summary.contains("NativeScript Doctor")
+        assert doc_plain.summary.contains("Summary")
+        assert doc_plain.summary.contains("Pass:")
+        assert doc_plain.summary.contains("Warn:")
+        assert doc_plain.summary.contains("Fail:")
+        assert !doc_plain.summary.contains("\x1b[")
+    }
+
+    // Colored mode: emits Noir ANSI escapes in info, doctor, devices, plugins, hooks, but NEVER in --json
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Empty,
+        std.sys.Clock.Fixed,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Random.Live,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(fake),
+        ns.infra.settings.SettingsStoreLive(.Some("/profile-noir-c")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+        ns.infra.hooks.HookRunnerLive(false),
+        ns.infra.extensions.ExtensionHostLive,
+        ns.infra.scanner.ProjectScannerLive,
+        ns.platforms.bundler.Bundler.Live,
+        ns.platforms.driver.PlatformDriver.Live,
+        ns.platforms.driver.PlatformDriver.WithHooks,
+        ns.platforms.devices.DeviceBridge.Live,
+        ns.platforms.doctor.DoctorService.Live,
+        ns.platforms.scaffold.ScaffoldService.Live,
+        ns.platforms.appstore.AppStoreService.Live,
+        ns.cli.dispatch.CommandExecutor.Styled(true),
+    } {
+        seed_sample_project("/work/noir-c")?
+        let g_human = ns.core.model.GlobalOptions {
+            project_path: .Some("/work/noir-c"),
+            profile_dir: .Some("/profile-noir-c"),
+            output_mode: .Human,
+        }
+        let g_json = ns.core.model.GlobalOptions {
+            project_path: .Some("/work/noir-c"),
+            profile_dir: .Some("/profile-noir-c"),
+            output_mode: .Json,
+        }
+
+        let info_col = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "info",
+            global: g_human.clone(),
+        })?
+        assert info_col.summary.contains("\x1b[1;97m")
+        assert info_col.summary.contains("\x1b[32m●\x1b[0m")
+
+        let info_json = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "info",
+            global: g_json,
+        })?
+        assert !info_json.summary.contains("\x1b[")
+        assert !(info_json.data_json ?? "").contains("\x1b[")
+
+        let doc_col = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "doctor|android",
+            global: g_human.clone(),
+        })?
+        assert doc_col.summary.contains("\x1b[1;97mNativeScript Doctor\x1b[0m")
+        assert doc_col.summary.contains("\x1b[32m●\x1b[0m")
+
+        let dev_col = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "device|android",
+            global: g_human.clone(),
+        })?
+        assert dev_col.summary.contains("\x1b[1;97m")
+        assert dev_col.summary.contains("emulator-5554")
+
+        let plug_col = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "plugin|*list",
+            global: g_human.clone(),
+        })?
+        assert plug_col.summary.contains("\x1b[32m●\x1b[0m")
+        assert plug_col.summary.contains("@nativescript/core")
+
+        let hooks_col = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "hooks|*list",
+            global: g_human,
+        })?
+        assert hooks_col.summary.contains("\x1b[32m●\x1b[0m")
+        assert hooks_col.summary.contains("10-check.js")
+    }
+}

@@ -46,6 +46,7 @@ priv fn resolve_target_device(
 priv fn handle_list_devices(
     platform_filter: Option<ns.core.model.PlatformKind>,
     parsed: ns.core.model.ParsedArgs,
+    use_color: bool,
 ) -> ns.core.ports.CommandOutcome needs { ns.core.ports.DeviceBridge } fails { ns.core.error.CliError } {
     let filter: Option<ns.core.model.PlatformKind> = match platform_filter {
         .Some(p) => .Some(p.clone())
@@ -58,12 +59,42 @@ priv fn handle_list_devices(
     let devs = ns.core.ports.DeviceBridge.list_devices(filter, include_avail)?
     let b = std.bytes.Bytes.new()
     if devs.is_empty() {
-        b.push_str("No devices found.")
+        b.push_str(ns.cli.output.zinc("No devices found.", use_color))
     } else {
-        b.push_str("Devices (${devs.len()}):")
+        let id_w: u64 = 14
+        let name_w: u64 = 14
+        let plat_w: u64 = 10
         for d in devs {
+            let il = ns.cli.output.char_count(d.id)
+            if il > id_w { id_w = il }
+            let nl = ns.cli.output.char_count(d.name)
+            if nl > name_w { name_w = nl }
+            let pos = if d.os_version.is_empty() {
+                d.platform.canonical_name()
+            } else {
+                "${d.platform.canonical_name()} ${d.os_version}"
+            }
+            let pl = ns.cli.output.char_count(pos)
+            if pl > plat_w { plat_w = pl }
+        }
+        b.push_str("${ns.cli.output.bold_white("Devices", use_color)}  ${ns.cli.output.zinc("(${devs.len()})", use_color)}")
+        for d in devs {
+            let dot = match d.state {
+                .Connected | .EmulatorRunning => ns.cli.output.green("●", use_color)
+                .EmulatorAvailable => ns.cli.output.zinc("○", use_color)
+                .Offline | .Unauthorized => ns.cli.output.amber("▲", use_color)
+            }
             let kind = if d.is_emulator { "emulator" } else { "device" }
-            b.push_str("\n  - ${d.id}  |  ${d.name}  |  ${d.platform.canonical_name()} ${d.os_version}  |  $kind (${d.state.label()})")
+            let pos = if d.os_version.is_empty() {
+                d.platform.canonical_name()
+            } else {
+                "${d.platform.canonical_name()} ${d.os_version}"
+            }
+            let id_col = ns.cli.output.bold_white(ns.cli.output.pad_right(d.id, id_w), use_color)
+            let name_col = ns.cli.output.white(ns.cli.output.pad_right(d.name, name_w), use_color)
+            let plat_col = ns.cli.output.zinc(ns.cli.output.pad_right(pos, plat_w), use_color)
+            let state_col = ns.cli.output.zinc("$kind · ${d.state.label()}", use_color)
+            b.push_str("\n  $dot $id_col  $name_col  $plat_col  $state_col")
         }
     }
     ns.core.ports.CommandOutcome {
@@ -101,15 +132,16 @@ pub fn dispatch(
     command_id: str,
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
+    use_color: bool,
 ) -> ns.core.ports.CommandOutcome needs {
     ns.core.ports.ProjectScanner,
     ns.core.ports.ConfigLoader,
     ns.core.ports.DeviceBridge,
 } fails { ns.core.error.CliError } {
     match command_id {
-        "device|*list" | "devices|*list" => handle_list_devices(.None, parsed)?
-        "device|android" | "devices|android" => handle_list_devices(.Some(.Android), parsed)?
-        "device|ios" | "devices|ios" => handle_list_devices(.Some(.Ios), parsed)?
+        "device|*list" | "devices|*list" => handle_list_devices(.None, parsed, use_color)?
+        "device|android" | "devices|android" => handle_list_devices(.Some(.Android), parsed, use_color)?
+        "device|ios" | "devices|ios" => handle_list_devices(.Some(.Ios), parsed, use_color)?
         "device|log" => {
             let dev = resolve_target_device(parsed, .None)?
             ns.core.ports.DeviceBridge.stream_logs(dev.id, dev.platform, parsed.positional(0))?

@@ -22,59 +22,196 @@ pub fn write_stderr_line(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(text)
 }
 
+// =========================================================================
+// TTY-Aware Noir Monochrome ANSI Helpers
+// =========================================================================
+
+pub struct ColorProbe {
+    pub output_mode: ns.core.model.OutputMode
+    pub no_color_flag: bool = false
+    pub no_color_env: Option<str> = .None
+    pub force_color_env: Option<str> = .None
+    pub stdout_is_tty: bool = false
+}
+
+pub fn should_use_color(probe: ColorProbe) -> bool {
+    if !(probe.output_mode is .Human) || probe.no_color_flag {
+        return false
+    }
+    if probe.no_color_env is .Some(v) && !v.is_empty() {
+        return false
+    }
+    if probe.stdout_is_tty {
+        return true
+    }
+    match probe.force_color_env {
+        .Some(v) => {
+            let low = std.text.ascii_lower_str(v.trim())
+            low == "1" || low == "true"
+        }
+        .None => false
+    }
+}
+
+pub fn detect_use_color(
+    output_mode: ns.core.model.OutputMode,
+    no_color_flag: bool,
+) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    should_use_color(ColorProbe {
+        output_mode,
+        no_color_flag,
+        no_color_env: std.sys.Env.var("NO_COLOR"),
+        force_color_env: std.sys.Env.var("FORCE_COLOR"),
+        stdout_is_tty: std.sys.Stdio.is_tty(1i32),
+    })
+}
+
+pub fn bold_white(text: str, use_color: bool) -> str {
+    if use_color { "\x1b[1;97m$text\x1b[0m" } else { text.clone() }
+}
+
+pub fn white(text: str, use_color: bool) -> str {
+    if use_color { "\x1b[97m$text\x1b[0m" } else { text.clone() }
+}
+
+pub fn zinc(text: str, use_color: bool) -> str {
+    if use_color { "\x1b[90m$text\x1b[0m" } else { text.clone() }
+}
+
+pub fn inv_white(text: str, use_color: bool) -> str {
+    if use_color { "\x1b[1;30;107m$text\x1b[0m" } else { text.clone() }
+}
+
+pub fn green(text: str, use_color: bool) -> str {
+    if use_color { "\x1b[32m$text\x1b[0m" } else { text.clone() }
+}
+
+pub fn amber(text: str, use_color: bool) -> str {
+    if use_color { "\x1b[33m$text\x1b[0m" } else { text.clone() }
+}
+
+pub fn red(text: str, use_color: bool) -> str {
+    if use_color { "\x1b[31m$text\x1b[0m" } else { text.clone() }
+}
+
+pub fn reset(use_color: bool) -> str {
+    if use_color { "\x1b[0m" } else { "" }
+}
+
+pub fn char_count(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 128u8 || b >= 192u8 {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn pad_right(text: str, width: u64) -> str {
+    let len = char_count(text)
+    if len >= width {
+        return text.clone()
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    for _ in len..width {
+        b.push_byte(' ')
+    }
+    b.to_str() ?? text.clone()
+}
+
+pub fn divider(use_color: bool) -> str {
+    zinc("────────────────────────────────────────────────────────", use_color)
+}
+
+// =========================================================================
+// Progress Sink & Modern Stage Timeline
+// =========================================================================
+
+@derive(Copy)
+pub struct ProgressFormatOptions {
+    pub verbose: bool = false
+    pub use_color: bool = false
+}
+
+pub fn format_progress_human(
+    ev: ns.core.progress.ProgressEvent,
+    opts: ProgressFormatOptions,
+) -> Option<str> {
+    let verbose = opts.verbose
+    let use_color = opts.use_color
+    match ev {
+        .StageStart { stage, detail } => {
+            let arrow = zinc("▸", use_color)
+            let name = bold_white(stage, use_color)
+            if detail.is_empty() {
+                .Some("  $arrow $name")
+            } else {
+                let det = zinc(detail, use_color)
+                .Some("  $arrow $name  $det")
+            }
+        }
+        .StageDone { stage, elapsed_ms, ok } => {
+            let mark = if ok { green("✓", use_color) } else { red("✕", use_color) }
+            let name = white(stage, use_color)
+            if elapsed_ms > 0 {
+                let timing = zinc("${elapsed_ms}ms", use_color)
+                .Some("  $mark $name  $timing")
+            } else {
+                .Some("  $mark $name")
+            }
+        }
+        .LogLine { level, text, .. } => {
+            if level is .Debug && !verbose {
+                return .None
+            }
+            match level {
+                .Debug => .Some("  ${zinc("·", use_color)} ${zinc(text, use_color)}")
+                .Info => .Some("  ${zinc("·", use_color)} ${white(text, use_color)}")
+                .Warn => .Some("  ${amber("▲", use_color)} ${amber(text, use_color)}")
+                .Error => .Some("  ${red("✕", use_color)} ${red(text, use_color)}")
+                .Success => .Some("  ${green("✓", use_color)} ${white(text, use_color)}")
+            }
+        }
+        .Percent { stage, current, total } => {
+            if verbose {
+                .Some("  ${zinc("·", use_color)} ${zinc("$stage $current/$total", use_color)}")
+            } else {
+                .None
+            }
+        }
+        .Artifact { platform, path } => {
+            let mark = bold_white("◆", use_color)
+            let plat = bold_white(platform, use_color)
+            let p = white(path, use_color)
+            .Some("  $mark $plat  $p")
+        }
+    }
+}
+
 pub layer ProgressSink.Cli(
     output_mode: ns.core.model.OutputMode,
     verbose: bool,
+    use_color: bool,
 ): ns.core.progress.ProgressSink needs { std.sys.Stdio } {
     fn emit(ev: ns.core.progress.ProgressEvent) {
         match output_mode {
             .Json => write_stderr_line(std.json.encode(ev))
             .Quiet => {}
-            .Human => match ev {
-                .StageStart { stage, detail } => {
-                    if detail.is_empty() {
-                        write_stderr_line("==> $stage")
-                    } else {
-                        write_stderr_line("==> $stage: $detail")
-                    }
-                }
-                .StageDone { stage, elapsed_ms, ok } => {
-                    let mark = if ok { "ok" } else { "fail" }
-                    if elapsed_ms > 0 {
-                        write_stderr_line("[$mark] $stage (${elapsed_ms}ms)")
-                    } else {
-                        write_stderr_line("[$mark] $stage")
-                    }
-                }
-                .LogLine { source, level, text } => {
-                    if level is .Debug && !verbose {
-                        return
-                    }
-                    let tag = match level {
-                        .Debug => "dbg"
-                        .Info => "info"
-                        .Warn => "warn"
-                        .Error => "err"
-                        .Success => "ok"
-                    }
-                    if source.is_empty() {
-                        write_stderr_line("[$tag] $text")
-                    } else {
-                        write_stderr_line("[$tag/$source] $text")
-                    }
-                }
-                .Percent { stage, current, total } => {
-                    if verbose {
-                        write_stderr_line("[$stage] $current/$total")
-                    }
-                }
-                .Artifact { platform, path } => {
-                    write_stderr_line("[artifact/$platform] $path")
+            .Human => {
+                if format_progress_human(ev, ProgressFormatOptions { verbose, use_color }) is .Some(line) {
+                    write_stderr_line(line)
                 }
             }
         }
     }
 }
+
+// =========================================================================
+// JSON Envelopes & Error Formatting
+// =========================================================================
 
 pub fn format_json_ok(command: str, data_json: str) -> str {
     let raw = "{\"ok\":true,\"command\":${std.json.encode(command)},\"data\":$data_json}"
@@ -115,17 +252,63 @@ pub fn print_outcome(
     }
 }
 
+priv fn extract_unknown_cmd_suggestion(hint: str) -> Option<str> {
+    let needle = "Did you mean `"
+    let .Some(start) = (try hint.find(needle)).ok() else {
+        return .None
+    }
+    let after = start + needle.len()
+    if after >= hint.len() {
+        return .None
+    }
+    let rest_view: view str = hint[after..]
+    let rest = rest_view.to_owned()
+    let .Some(end_rel) = (try rest.find("`")).ok() else {
+        return .None
+    }
+    if end_rel == 0 {
+        return .None
+    }
+    let cmd_view: view str = rest[0..end_rel]
+    let cmd = cmd_view.to_owned().trim()
+    if cmd.is_empty() { .None } else { .Some(cmd) }
+}
+
+pub fn format_error_human(
+    err: ns.core.error.CliError,
+    use_color: bool,
+) -> Vec<str> {
+    let lines: Vec<str> = []
+    let prefix = red("✕ error[${err.code}]", use_color)
+    let msg = bold_white(err.message, use_color)
+    lines.push("$prefix $msg")
+    if err.hint is .Some(h) {
+        if err.kind is .UnknownCommand {
+            if extract_unknown_cmd_suggestion(h) is .Some(suggested) {
+                if use_color {
+                    lines.push("  ${zinc("Did you mean:", true)} ${inv_white(" $suggested ", true)} ${zinc("?", true)}")
+                } else {
+                    lines.push("  Did you mean: $suggested ?")
+                }
+                return lines
+            }
+        }
+        lines.push("  ${zinc("hint: $h", use_color)}")
+    }
+    lines
+}
+
 pub fn print_error(
     err: ns.core.error.CliError,
     mode: ns.core.model.OutputMode,
+    use_color: bool,
 ) needs { std.sys.Stdio } {
     match mode {
         .Json => write_stdout_line(format_json_err(err))
         .Quiet => {}
         .Human => {
-            write_stderr_line("error[${err.code}]: ${err.message}")
-            if err.hint is .Some(h) {
-                write_stderr_line("hint: $h")
+            for line in format_error_human(err, use_color) {
+                write_stderr_line(line)
             }
         }
     }
