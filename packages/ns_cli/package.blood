@@ -1,0 +1,17 @@
+Package {
+    name: "ns_cli"
+    entry: "ns.cli.main"
+    src: "src"
+    caps: [.Fs, .Env, .Stdio, .Process, .Tty, .Net, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Env, .Stdio, .Process, .Clock]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "ns_core" },
+        Dep { name: "ns_infra", caps: [.Fs, .Env, .Process, .Clock, .Stdio] },
+        Dep { name: "ns_platforms", caps: [.Fs, .Env, .Process, .Net, .Clock, .Stdio] },
+        Dep { name: "ns_tui", caps: [.Env, .Fs, .Process, .Tty, .Clock, .Stdio], allow_ffi: true },
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ansi", source: .Blood },
+    ]
+}

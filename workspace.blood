@@ -1,0 +1,9 @@
+Workspace {
+    members: [
+        "packages/ns_core",
+        "packages/ns_infra",
+        "packages/ns_platforms",
+        "packages/ns_tui",
+        "packages/ns_cli",
+    ]
+}

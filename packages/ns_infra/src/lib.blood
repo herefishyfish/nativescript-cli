@@ -1,0 +1,5 @@
+namespace ns.infra
+
+pub fn infra_ready() -> bool {
+    ns.core.cli_version().len() > 0
+}

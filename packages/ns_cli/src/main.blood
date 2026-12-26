@@ -1,0 +1,17 @@
+namespace ns.cli.main
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let ver = ns.core.cli_version()
+    let ready = ns.infra.infra_ready() && ns.platforms.platforms_ready() && ns.tui.tui_ready()
+    if ready {
+        try {
+            std.sys.Stdio.write_out("ns $ver\n")?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => 1u8
+        }
+    } else {
+        std.sys.Stdio.eprintln("ns workspace scaffold check failed")
+        1u8
+    }
+}

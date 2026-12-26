@@ -1,0 +1,5 @@
+namespace ns.tui
+
+pub fn tui_ready() -> bool {
+    ns.core.cli_version().len() > 0
+}

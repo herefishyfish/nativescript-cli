@@ -1,0 +1,5 @@
+namespace ns.platforms
+
+pub fn platforms_ready() -> bool {
+    ns.core.cli_version().len() > 0
+}

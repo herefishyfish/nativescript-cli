@@ -1,0 +1,7 @@
+Package {
+    name: "ns_core"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: []
+}

@@ -1,9 +1,0 @@
-{
-	"DEBUG": false,
-	"TYPESCRIPT_COMPILER_OPTIONS": {},
-	"ANDROID_DEBUG_UI_MAC": "Google Chrome",
-	"USE_POD_SANDBOX": false,
-	"DISABLE_HOOKS": false,
-	"GA_MEASUREMENT_ID": "",
-	"GA_API_SECRET": ""
-}

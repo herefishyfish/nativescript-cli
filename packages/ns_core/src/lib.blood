@@ -1,0 +1,12 @@
+namespace ns.core
+
+pub const CLI_VERSION: str = "9.2.2-blood"
+pub const COMPAT_CLI_VERSION: str = "9.2.2"
+
+pub fn cli_version() -> str {
+    CLI_VERSION
+}
+
+test "scaffold_core_version" {
+    assert cli_version() == "9.2.2-blood"
+}
