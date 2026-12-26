@@ -121,6 +121,132 @@ priv fn platform_matches_filter(
     }
 }
 
+/// Parses `xcrun devicectl device info apps --device <id> --json-output -` stdout into bundle identifiers.
+pub fn parse_devicectl_apps_json(json_str: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parsed = (try std.json.Value.parse(json_str)).ok()
+    let .Some(root) = parsed else { return out }
+    let .Some(res_v) = root.get_view("result") else { return out }
+    let res = res_v.to_owned()
+    let .Some(apps_v) = res.get_view("apps") else { return out }
+    match apps_v.to_owned() {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = std.buf.get(items, i)
+                if item.get_view("bundleIdentifier") is .Some(bv) {
+                    if bv.to_owned().as_str() is .Some(bid) && !bid.is_empty() {
+                        out.push(bid)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Returns `true` when `device_id` matches a physical Apple device reported by `xcrun devicectl`.
+pub fn is_physical_apple_device(device_id: str) -> bool needs { ns.core.ports.ProcessRunner } {
+    let devicectl_opt = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+        program: "xcrun",
+        args: ["devicectl", "list", "devices", "--json-output", "-"],
+    })).ok()
+    if devicectl_opt is .Some(out) && out.exit_code == 0 {
+        let physical = (try parse_devicectl_devices_json(out.stdout)).ok() ?? []
+        for d in physical {
+            if d.id == device_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Builds `xcrun` arguments for installing an Apple app on either a physical device (`devicectl`) or simulator (`simctl`).
+pub fn build_apple_install_args(device_id: str, artifact_path: str, is_physical: bool) -> Vec<str> {
+    if is_physical {
+        ["devicectl", "device", "install", "app", "--device", device_id.clone(), artifact_path.clone()]
+    } else {
+        ["simctl", "install", device_id.clone(), artifact_path.clone()]
+    }
+}
+
+/// Builds `xcrun` arguments for launching an Apple app on either a physical device (`devicectl`) or simulator (`simctl`).
+pub fn build_apple_launch_args(device_id: str, app_id: str, is_physical: bool) -> Vec<str> {
+    if is_physical {
+        ["devicectl", "device", "process", "launch", "--device", device_id.clone(), app_id.clone()]
+    } else {
+        ["simctl", "launch", device_id.clone(), app_id.clone()]
+    }
+}
+
+/// Builds `xcrun` arguments for uninstalling an Apple app on either a physical device (`devicectl`) or simulator (`simctl`).
+pub fn build_apple_uninstall_args(device_id: str, app_id: str, is_physical: bool) -> Vec<str> {
+    if is_physical {
+        ["devicectl", "device", "uninstall", "app", "--device", device_id.clone(), app_id.clone()]
+    } else {
+        ["simctl", "uninstall", device_id.clone(), app_id.clone()]
+    }
+}
+
+/// Builds `xcrun` arguments for listing installed Apple apps on a physical device or simulator.
+pub fn build_apple_list_apps_args(device_id: str, is_physical: bool) -> Vec<str> {
+    if is_physical {
+        ["devicectl", "device", "info", "apps", "--device", device_id.clone(), "--json-output", "-"]
+    } else {
+        ["simctl", "listapps", device_id.clone()]
+    }
+}
+
+/// Parameters for `xcrun devicectl device copy from/to` on a physical Apple device app data container.
+@derive(Eq, Show)
+pub struct AppleDeviceCopySpec {
+    pub device_id: str
+    pub app_id: str
+    pub remote_path: str
+    pub local_path: str
+}
+
+/// Builds `xcrun devicectl device copy from` arguments for pulling a file from a physical Apple device app container.
+pub fn build_apple_copy_from_args(spec: AppleDeviceCopySpec) -> Vec<str> {
+    [
+        "devicectl",
+        "device",
+        "copy",
+        "from",
+        "--device",
+        spec.device_id.clone(),
+        "--domain-type",
+        "appDataContainer",
+        "--domain-identifier",
+        spec.app_id.clone(),
+        "--source",
+        spec.remote_path.clone(),
+        "--destination",
+        spec.local_path.clone(),
+    ]
+}
+
+/// Builds `xcrun devicectl device copy to` arguments for pushing a file to a physical Apple device app container.
+pub fn build_apple_copy_to_args(spec: AppleDeviceCopySpec) -> Vec<str> {
+    [
+        "devicectl",
+        "device",
+        "copy",
+        "to",
+        "--device",
+        spec.device_id.clone(),
+        "--domain-type",
+        "appDataContainer",
+        "--domain-identifier",
+        spec.app_id.clone(),
+        "--source",
+        spec.local_path.clone(),
+        "--destination",
+        spec.remote_path.clone(),
+    ]
+}
+
 /// Collects Apple simulators (`simctl`) and physical devices (`devicectl`), applying platform and emulator filters.
 pub fn collect_apple_devices(
     platform_filter: Option<ns.core.model.PlatformKind>,
@@ -259,16 +385,21 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
         })
         match platform {
             .Android => {
-                let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
-                    program: adb_program(),
-                    args: ["-s", device_id.clone(), "install", "-r", artifact_path.clone()],
-                })?
+                if std.text.ascii_lower_str(artifact_path.trim()).ends_with(".aab") {
+                    ns.platforms.android.install_aab_via_bundletool(device_id, artifact_path)?
+                } else {
+                    let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                        program: adb_program(),
+                        args: ["-s", device_id.clone(), "install", "-r", artifact_path.clone()],
+                    })?
+                }
             }
             .Ios | .VisionOs | .Tvos => {
                 ns.platforms.apple.ensure_macos("Installing Apple app")?
+                let physical = is_physical_apple_device(device_id)
                 let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
                     program: "xcrun",
-                    args: ["simctl", "install", device_id.clone(), artifact_path.clone()],
+                    args: build_apple_install_args(device_id, artifact_path, physical),
                 })?
             }
             .Custom(name) => fail unsupported_device_op("Device install", name)
@@ -297,9 +428,10 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
             }
             .Ios | .VisionOs | .Tvos => {
                 ns.platforms.apple.ensure_macos("Launching Apple app")?
+                let physical = is_physical_apple_device(device_id)
                 let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
                     program: "xcrun",
-                    args: ["simctl", "launch", device_id.clone(), valid_app.clone()],
+                    args: build_apple_launch_args(device_id, valid_app, physical),
                 })?
             }
             .Custom(name) => fail unsupported_device_op("Device launch", name)
@@ -350,9 +482,10 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
             }
             .Ios | .VisionOs | .Tvos => {
                 ns.platforms.apple.ensure_macos("Uninstalling Apple app")?
+                let physical = is_physical_apple_device(device_id)
                 let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
                     program: "xcrun",
-                    args: ["simctl", "uninstall", device_id.clone(), valid_app],
+                    args: build_apple_uninstall_args(device_id, valid_app, physical),
                 })?
             }
             .Custom(name) => fail unsupported_device_op("Device uninstall", name)
@@ -379,15 +512,22 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
                 }
             }
             .Ios | .VisionOs | .Tvos => {
-                ns.platforms.apple.ensure_macos("Listing Apple simulator apps")?
+                ns.platforms.apple.ensure_macos("Listing Apple apps")?
+                let physical = is_physical_apple_device(device_id)
                 let out = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
                     program: "xcrun",
-                    args: ["simctl", "listapps", device_id.clone()],
+                    args: build_apple_list_apps_args(device_id, physical),
                 })?
-                for line in out.stdout.lines() {
-                    let trimmed = line.trim()
-                    if trimmed.contains("CFBundleIdentifier") {
-                        apps.push(trimmed)
+                if physical {
+                    for bid in parse_devicectl_apps_json(out.stdout) {
+                        apps.push(bid.clone())
+                    }
+                } else {
+                    for line in out.stdout.lines() {
+                        let trimmed = line.trim()
+                        if trimmed.contains("CFBundleIdentifier") {
+                            apps.push(trimmed)
+                        }
                     }
                 }
             }
@@ -474,9 +614,28 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
                 }
             }
             .Ios | .VisionOs | .Tvos => {
-                let container = apple_app_data_dir("Pulling file from Apple simulator", device_id, app_id)?
-                let src = resolve_simulator_container_path(container, remote_path, false)?
-                ns.fs.copy_file_ensured(src, local_dest)?
+                ns.platforms.apple.ensure_macos("Pulling file from Apple device")?
+                let rpath = remote_path.trim()
+                if rpath.is_empty() {
+                    fail ns.core.error.usage("Remote path must not be empty")
+                }
+                if is_physical_apple_device(device_id) {
+                    let valid_app = ns.core.validate_app_id(app_id)?
+                    ns.fs.ensure_parent_dir(local_dest)?
+                    let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                        program: "xcrun",
+                        args: build_apple_copy_from_args(AppleDeviceCopySpec {
+                            device_id: device_id.clone(),
+                            app_id: valid_app,
+                            remote_path: rpath,
+                            local_path: local_dest.clone(),
+                        }),
+                    })?
+                } else {
+                    let container = apple_app_data_dir("Pulling file from Apple simulator", device_id, app_id)?
+                    let src = resolve_simulator_container_path(container, remote_path, false)?
+                    ns.fs.copy_file_ensured(src, local_dest)?
+                }
             }
             .Custom(name) => fail unsupported_device_op("Getting files", name)
         }
@@ -520,9 +679,27 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
                 }
             }
             .Ios | .VisionOs | .Tvos => {
-                let container = apple_app_data_dir("Pushing file to Apple simulator", device_id, app_id)?
-                let dst = resolve_simulator_container_path(container, remote_path, false)?
-                ns.fs.copy_file_ensured(local_src, dst)?
+                ns.platforms.apple.ensure_macos("Pushing file to Apple device")?
+                let rpath = remote_path.trim()
+                if rpath.is_empty() {
+                    fail ns.core.error.usage("Remote path must not be empty")
+                }
+                if is_physical_apple_device(device_id) {
+                    let valid_app = ns.core.validate_app_id(app_id)?
+                    let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                        program: "xcrun",
+                        args: build_apple_copy_to_args(AppleDeviceCopySpec {
+                            device_id: device_id.clone(),
+                            app_id: valid_app,
+                            remote_path: rpath,
+                            local_path: local_src.clone(),
+                        }),
+                    })?
+                } else {
+                    let container = apple_app_data_dir("Pushing file to Apple simulator", device_id, app_id)?
+                    let dst = resolve_simulator_container_path(container, remote_path, false)?
+                    ns.fs.copy_file_ensured(local_src, dst)?
+                }
             }
             .Custom(name) => fail unsupported_device_op("Putting files", name)
         }

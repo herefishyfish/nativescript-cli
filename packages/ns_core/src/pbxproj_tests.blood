@@ -1,0 +1,258 @@
+namespace ns.core.pbxproj
+
+priv fn sample_pbxproj() -> str {
+    let lines: Vec<str> = [
+        "// !$*UTF8*$!",
+        "{",
+        "\tarchiveVersion = 1;",
+        "\tobjects = {",
+        "",
+        "/* Begin PBXBuildFile section */",
+        "\t\t111111111111111111111111 /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = 222222222222222222222222 /* main.m */; };",
+        "/* End PBXBuildFile section */",
+        "",
+        "/* Begin PBXFileReference section */",
+        "\t\t222222222222222222222222 /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = \"__PROJECT_NAME__/main.m\"; sourceTree = \"<group>\"; };",
+        "\t\t333333333333333333333333 /* __PROJECT_NAME__.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = \"__PROJECT_NAME__.app\"; sourceTree = BUILT_PRODUCTS_DIR; };",
+        "/* End PBXFileReference section */",
+        "",
+        "/* Begin PBXFrameworksBuildPhase section */",
+        "\t\t444444444444444444444444 /* Frameworks */ = {",
+        "\t\t\tisa = PBXFrameworksBuildPhase;",
+        "\t\t\tfiles = (",
+        "\t\t\t);",
+        "\t\t};",
+        "/* End PBXFrameworksBuildPhase section */",
+        "",
+        "/* Begin PBXGroup section */",
+        "\t\t555555555555555555555555 = {",
+        "\t\t\tisa = PBXGroup;",
+        "\t\t\tchildren = (",
+        "\t\t\t\t222222222222222222222222 /* main.m */,",
+        "\t\t\t\t666666666666666666666666 /* Products */,",
+        "\t\t\t);",
+        "\t\t\tsourceTree = \"<group>\";",
+        "\t\t};",
+        "\t\t666666666666666666666666 /* Products */ = {",
+        "\t\t\tisa = PBXGroup;",
+        "\t\t\tchildren = (",
+        "\t\t\t\t333333333333333333333333 /* __PROJECT_NAME__.app */,",
+        "\t\t\t);",
+        "\t\t\tname = Products;",
+        "\t\t\tsourceTree = \"<group>\";",
+        "\t\t};",
+        "/* End PBXGroup section */",
+        "",
+        "/* Begin PBXNativeTarget section */",
+        "\t\t777777777777777777777777 /* __PROJECT_NAME__ */ = {",
+        "\t\t\tisa = PBXNativeTarget;",
+        "\t\t\tbuildConfigurationList = 888888888888888888888888 /* Build configuration list */;",
+        "\t\t\tbuildPhases = (",
+        "\t\t\t\t999999999999999999999999 /* Sources */,",
+        "\t\t\t\t444444444444444444444444 /* Frameworks */,",
+        "\t\t\t);",
+        "\t\t\tname = \"__PROJECT_NAME__\";",
+        "\t\t\tproductName = \"__PROJECT_NAME__\";",
+        "\t\t\tproductReference = 333333333333333333333333;",
+        "\t\t};",
+        "/* End PBXNativeTarget section */",
+        "",
+        "/* Begin PBXProject section */",
+        "\t\tAAAAAAAAAAAAAAAAAAAAAAAA /* Project object */ = {",
+        "\t\t\tisa = PBXProject;",
+        "\t\t\tbuildConfigurationList = BBBBBBBBBBBBBBBBBBBBBBBB /* Project configs */;",
+        "\t\t\tmainGroup = 555555555555555555555555;",
+        "\t\t\ttargets = (",
+        "\t\t\t\t777777777777777777777777 /* __PROJECT_NAME__ */,",
+        "\t\t\t);",
+        "\t\t};",
+        "/* End PBXProject section */",
+        "",
+        "/* Begin PBXSourcesBuildPhase section */",
+        "\t\t999999999999999999999999 /* Sources */ = {",
+        "\t\t\tisa = PBXSourcesBuildPhase;",
+        "\t\t\tfiles = (",
+        "\t\t\t\t111111111111111111111111 /* main.m in Sources */,",
+        "\t\t\t);",
+        "\t\t};",
+        "/* End PBXSourcesBuildPhase section */",
+        "",
+        "/* Begin XCBuildConfiguration section */",
+        "\t\tCCCCCCCCCCCCCCCCCCCCCCCC /* Debug */ = {",
+        "\t\t\tisa = XCBuildConfiguration;",
+        "\t\t\tbuildSettings = {",
+        "\t\t\t\tIPHONEOS_DEPLOYMENT_TARGET = 13.0;",
+        "\t\t\t};",
+        "\t\t\tname = Debug;",
+        "\t\t};",
+        "\t\tDDDDDDDDDDDDDDDDDDDDDDDD /* Debug */ = {",
+        "\t\t\tisa = XCBuildConfiguration;",
+        "\t\t\tbuildSettings = {",
+        "\t\t\t\tINFOPLIST_FILE = \"__PROJECT_NAME__/Info.plist\";",
+        "\t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = org.old.app;",
+        "\t\t\t\tFRAMEWORK_SEARCH_PATHS = (",
+        "\t\t\t\t\t\"$(inherited)\",",
+        "\t\t\t\t);",
+        "\t\t\t};",
+        "\t\t\tname = Debug;",
+        "\t\t};",
+        "\t\tEEEEEEEEEEEEEEEEEEEEEEEE /* Release */ = {",
+        "\t\t\tisa = XCBuildConfiguration;",
+        "\t\t\tbuildSettings = {",
+        "\t\t\t\tINFOPLIST_FILE = \"__PROJECT_NAME__/Info.plist\";",
+        "\t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = org.old.app;",
+        "\t\t\t\tHEADER_SEARCH_PATHS = \"$(inherited)\";",
+        "\t\t\t};",
+        "\t\t\tname = Release;",
+        "\t\t};",
+        "/* End XCBuildConfiguration section */",
+        "",
+        "/* Begin XCConfigurationList section */",
+        "\t\tBBBBBBBBBBBBBBBBBBBBBBBB /* Project configs */ = {",
+        "\t\t\tisa = XCConfigurationList;",
+        "\t\t\tbuildConfigurations = (",
+        "\t\t\t\tCCCCCCCCCCCCCCCCCCCCCCCC /* Debug */,",
+        "\t\t\t);",
+        "\t\t};",
+        "\t\t888888888888888888888888 /* Build configuration list */ = {",
+        "\t\t\tisa = XCConfigurationList;",
+        "\t\t\tbuildConfigurations = (",
+        "\t\t\t\tDDDDDDDDDDDDDDDDDDDDDDDD /* Debug */,",
+        "\t\t\t\tEEEEEEEEEEEEEEEEEEEEEEEE /* Release */,",
+        "\t\t\t);",
+        "\t\t};",
+        "/* End XCConfigurationList section */",
+        "",
+        "\t};",
+        "\trootObject = AAAAAAAAAAAAAAAAAAAAAAAA /* Project object */;",
+        "}",
+        "",
+    ]
+    std.text.join(lines, "\n")
+}
+
+test "pbx_uuid_is_deterministic_24_upper_hex" {
+    let u1 = pbx_uuid("seed-alpha")
+    let u2 = pbx_uuid("seed-alpha")
+    let u3 = pbx_uuid("seed-beta")
+    assert u1 == u2
+    assert u1 != u3
+    assert u1.len() == 24
+    for i in 0..u1.len() {
+        let c = u1.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')
+        assert ok
+    }
+}
+
+test "pbx_rename_project_and_bundle_id_across_all_configs" {
+    let renamed = rename_project(sample_pbxproj(), RenameProjectSpec {
+        old_name: "__PROJECT_NAME__",
+        new_name: "DemoApp",
+        bundle_id: "org.acme.demo",
+    })
+    assert !renamed.contains("__PROJECT_NAME__")
+    assert renamed.contains("DemoApp.app")
+    assert renamed.contains("DemoApp/Info.plist")
+    assert renamed.contains("name = \"DemoApp\";")
+    assert renamed.contains("PRODUCT_BUNDLE_IDENTIFIER = org.acme.demo;")
+    assert !renamed.contains("org.old.app")
+    // Verify project-level XCBuildConfiguration also got PRODUCT_BUNDLE_IDENTIFIER.
+    let renamed2 = rename_project(renamed, RenameProjectSpec {
+        old_name: "DemoApp",
+        new_name: "RenamedApp",
+        bundle_id: "org.acme.renamed",
+    })
+    assert renamed2.contains("RenamedApp.app")
+    assert renamed2.contains("PRODUCT_BUNDLE_IDENTIFIER = org.acme.renamed;")
+}
+
+test "pbx_set_build_setting_and_append_search_paths_are_idempotent" {
+    let s1 = set_build_setting(sample_pbxproj(), "CODE_SIGN_ENTITLEMENTS", "Demo/Demo.entitlements")
+    let s2 = set_build_setting(s1, "DEVELOPMENT_TEAM", "TEAM999")
+    let s3 = set_build_setting(s2, "SWIFT_ENABLE_EXPLICIT_MODULES", "NO")
+    let s4 = set_build_setting(s3, "DEVELOPMENT_TEAM", "TEAM999")
+    assert s3 == s4
+    assert s4.contains("CODE_SIGN_ENTITLEMENTS = Demo/Demo.entitlements;")
+    assert s4.contains("DEVELOPMENT_TEAM = TEAM999;")
+    assert s4.contains("SWIFT_ENABLE_EXPLICIT_MODULES = NO;")
+
+    let p1 = append_search_path(s4, "FRAMEWORK_SEARCH_PATHS", "$(SRCROOT)/plugins/Foo")
+    let p2 = append_search_path(p1, "FRAMEWORK_SEARCH_PATHS", "$(SRCROOT)/plugins/Foo")
+    assert p1 == p2
+    assert p2.contains("\"$(SRCROOT)/plugins/Foo\"")
+
+    // Scalar HEADER_SEARCH_PATHS upgrades cleanly to a list.
+    let h1 = append_search_path(p2, "HEADER_SEARCH_PATHS", "$(SRCROOT)/include")
+    let h2 = append_search_path(h1, "HEADER_SEARCH_PATHS", "$(SRCROOT)/include")
+    assert h1 == h2
+    assert h2.contains("\"$(SRCROOT)/include\"")
+
+    // Absent LIBRARY_SEARCH_PATHS inserts list with $(inherited).
+    let l1 = append_search_path(h2, "LIBRARY_SEARCH_PATHS", "$(SRCROOT)/libs")
+    assert l1.contains("LIBRARY_SEARCH_PATHS = (")
+    assert l1.contains("\"$(SRCROOT)/libs\"")
+}
+
+test "pbx_add_framework_and_source_file_are_idempotent" {
+    let f1 = add_framework_reference(sample_pbxproj(), "FooKit.xcframework", "plugins/foo/FooKit.xcframework", true)
+    let f2 = add_framework_reference(f1, "FooKit.xcframework", "plugins/foo/FooKit.xcframework", true)
+    assert f1 == f2
+    assert f2.contains("wrapper.xcframework")
+    assert f2.contains("plugins/foo/FooKit.xcframework")
+    assert f2.contains("Embed Frameworks")
+    assert f2.contains("CodeSignOnCopy")
+    assert f2.contains("name = Frameworks;")
+
+    // Static library without embed.
+    let a1 = add_framework_reference(f2, "libNative.a", "plugins/bar/libNative.a", false)
+    let a2 = add_framework_reference(a1, "libNative.a", "plugins/bar/libNative.a", false)
+    assert a1 == a2
+    assert a2.contains("archive.ar")
+
+    // Swift source file added to Sources phase; header added without Sources build file.
+    let src1 = add_source_file_reference(a2, "Bridge.swift", "Demo/Bridge.swift")
+    let src2 = add_source_file_reference(src1, "Bridge.swift", "Demo/Bridge.swift")
+    assert src1 == src2
+    assert src2.contains("sourcecode.swift")
+    assert src2.contains("Bridge.swift in Sources")
+
+    let hdr1 = add_source_file_reference(src2, "Bridge.h", "Demo/Bridge.h")
+    assert hdr1.contains("sourcecode.c.h")
+    assert !hdr1.contains("Bridge.h in Sources")
+}
+
+test "pbx_add_spm_package_and_widget_extension_target" {
+    let spm_spec = SpmPackageInput {
+        pkg_name: "Alamofire",
+        repo_url: "https://github.com/Alamofire/Alamofire.git",
+        version_rule: "5.9.0",
+        product_names: ["Alamofire"],
+    }
+    let spm1 = add_spm_package(sample_pbxproj(), spm_spec)
+    let spm2 = add_spm_package(spm1, spm_spec)
+    assert spm1 == spm2
+    assert spm2.contains("/* Begin XCRemoteSwiftPackageReference section */")
+    assert spm2.contains("repositoryURL = \"https://github.com/Alamofire/Alamofire.git\";")
+    assert spm2.contains("minimumVersion = 5.9.0;")
+    assert spm2.contains("packageReferences = (")
+    assert spm2.contains("/* Begin XCSwiftPackageProductDependency section */")
+    assert spm2.contains("productName = Alamofire;")
+    assert spm2.contains("packageProductDependencies = (")
+    assert spm2.contains("productRef = ")
+
+    let widget_spec = WidgetExtensionSpec {
+        widget_name: "WeatherWidget",
+        bundle_id: "org.acme.demo.WeatherWidget",
+        swift_rel_path: "WeatherWidget/WeatherWidget.swift",
+        info_plist_rel_path: "WeatherWidget/Info.plist",
+    }
+    let w1 = add_widget_extension_target(spm2, widget_spec)
+    let w2 = add_widget_extension_target(w1, widget_spec)
+    assert w1 == w2
+    assert w2.contains("productType = \"com.apple.product-type.app-extension\";")
+    assert w2.contains("PRODUCT_BUNDLE_IDENTIFIER = org.acme.demo.WeatherWidget;")
+    assert w2.contains("WeatherWidget.appex")
+    assert w2.contains("WeatherWidget/WeatherWidget.swift")
+    assert w2.contains("WeatherWidget/Info.plist")
+}

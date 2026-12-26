@@ -76,27 +76,283 @@ pub fn render_podfile(
     plugin_podfile_snippets: Vec<str>,
     override_pods: bool,
 ) -> str {
-    let safe_name = ns.core.escape_single_quoted_js(project_name)
-    let b = std.bytes.Bytes.new()
-    b.push_str("use_frameworks!\n\n")
-    b.push_str("target '$safe_name' do\n")
-    b.push_str("  platform :${spec.podfile_platform}, '${spec.default_deployment_target}'\n")
-    if override_pods {
-        b.push_str("  # overridePods enabled\n")
+    render_merged_podfile(spec, project_name, .None, plugin_podfile_snippets, override_pods)
+}
+
+/// Sanitizes a project name for Xcode `.xcodeproj` / target / scheme identifiers.
+pub fn sanitize_apple_project_name(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let trimmed = raw.trim()
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+        if ok {
+            out.push_byte(c)
+        }
     }
-    for snippet in plugin_podfile_snippets {
-        let trimmed = snippet.trim()
-        if !trimmed.is_empty() {
-            b.push_str("\n  # Plugin Podfile\n")
-            for line in trimmed.lines() {
-                b.push_str("  ")
-                b.push_str(line)
-                b.push_byte('\n')
+    let res = out.to_str() ?? ""
+    if res.is_empty() { "App" } else { res }
+}
+
+priv fn rename_placeholder_tree(dir: str, old_name: str, new_name: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if !ns.fs.is_dir(dir) {
+        return
+    }
+    let entries = ns.fs.list_dir_cli(dir)?
+    for entry in entries {
+        let cur_path = ns.fs.join_path(dir, entry.name)
+        if entry.kind is .Dir {
+            rename_placeholder_tree(cur_path, old_name, new_name)?
+        }
+        if entry.name.contains(old_name) {
+            let next_name = entry.name.replace(old_name, new_name)
+            let next_path = ns.fs.join_path(dir, next_name)
+            if cur_path != next_path && !ns.fs.path_exists(next_path) {
+                try {
+                    std.sys.Fs.rename(cur_path, next_path)?
+                } catch {
+                    e => fail ns.fs.io_to_cli(cur_path, e)
+                }
             }
         }
     }
-    b.push_str("end\n")
-    b.to_str() ?? ""
+}
+
+/// Renames `__PROJECT_NAME__.xcodeproj`, `__PROJECT_NAME__` dirs, `.xcscheme` files, and rewrites `project.pbxproj`.
+pub fn rename_apple_template_project(
+    plat_dir: str,
+    project_name: str,
+    app_id: str,
+) -> str needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let safe_name = sanitize_apple_project_name(project_name)
+    let ph = "__PROJECT_NAME__"
+    if safe_name != ph {
+        let ph_xc = ns.fs.join_path(plat_dir, "$ph.xcodeproj")
+        let dst_xc = ns.fs.join_path(plat_dir, "$safe_name.xcodeproj")
+        if ns.fs.is_dir(ph_xc) {
+            rename_placeholder_tree(ph_xc, ph, safe_name)?
+            if !ns.fs.path_exists(dst_xc) {
+                try {
+                    std.sys.Fs.rename(ph_xc, dst_xc)?
+                } catch {
+                    e => fail ns.fs.io_to_cli(ph_xc, e)
+                }
+            }
+        } else if ns.fs.is_dir(dst_xc) {
+            rename_placeholder_tree(dst_xc, ph, safe_name)?
+        }
+
+        let ph_src = ns.fs.join_path(plat_dir, ph)
+        let dst_src = ns.fs.join_path(plat_dir, safe_name)
+        if ns.fs.is_dir(ph_src) {
+            rename_placeholder_tree(ph_src, ph, safe_name)?
+            if !ns.fs.path_exists(dst_src) {
+                try {
+                    std.sys.Fs.rename(ph_src, dst_src)?
+                } catch {
+                    e => fail ns.fs.io_to_cli(ph_src, e)
+                }
+            }
+        } else if ns.fs.is_dir(dst_src) {
+            rename_placeholder_tree(dst_src, ph, safe_name)?
+        }
+    }
+
+    let pbx_path = ns.fs.join_path3(plat_dir, "$safe_name.xcodeproj", "project.pbxproj")
+    if ns.fs.read_text_opt(pbx_path) is .Some(pbx_text) {
+        let updated = ns.core.pbxproj.rename_project(pbx_text, ns.core.pbxproj.RenameProjectSpec {
+            old_name: ph,
+            new_name: safe_name.clone(),
+            bundle_id: app_id.clone(),
+        })
+        if updated != pbx_text {
+            ns.fs.write_text_atomic(pbx_path, updated)?
+        }
+    }
+    safe_name
+}
+
+priv fn collect_entitlements_in_dir(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !ns.fs.is_dir(dir) {
+        return out
+    }
+    let entries = (try ns.fs.list_dir_cli(dir)).ok() ?? []
+    for e in entries {
+        if e.kind is .File && e.name.ends_with(".entitlements") {
+            if ns.fs.read_text_opt(ns.fs.join_path(dir, e.name)) is .Some(txt) {
+                out.push(txt)
+            }
+        }
+    }
+    out
+}
+
+/// Merges `Info.plist` (injecting `nsdebug-<app_id>`), `.entitlements`, and `build.xcconfig`,
+/// and wires SwiftPM packages, `NativeSource` files, and plugin `.xcframework`/`.framework`/`.a` into `project.pbxproj`.
+pub fn configure_apple_native_project(
+    plat_dir: str,
+    proj_name: str,
+    spec: AppleTargetSpec,
+    cfg: ns.core.config.NativeScriptConfig,
+    res_src: str,
+    plugins: Vec<ns.core.plugins.PluginPackageInfo>,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let app_id = ns.core.config.effective_app_id(cfg, spec.platform)
+    let pbx_path = ns.fs.join_path3(plat_dir, "$proj_name.xcodeproj", "project.pbxproj")
+    let pbx_opt = ns.fs.read_text_opt(pbx_path)
+    let pbx_text = pbx_opt.clone() ?? ""
+    let has_pbx = pbx_opt.is_some()
+
+    // 1. Merge Info.plist + inject debug URL scheme.
+    let plist_dst = ns.fs.join_path3(plat_dir, proj_name, "Info.plist")
+    let plist_merged = ns.fs.read_text_opt(plist_dst) ?? ""
+    let had_plist = !plist_merged.is_empty()
+    let app_plist_path = ns.fs.join_path(res_src, "Info.plist")
+    if ns.fs.read_text_opt(app_plist_path) is .Some(app_plist) {
+        plist_merged = merge_plist_xml(plist_merged, app_plist)
+        had_plist = true
+    }
+    for p in plugins {
+        let plug_plist_path = ns.fs.join_path3(p.package_dir, "platforms", "${spec.platform_dir_name}/Info.plist")
+        if ns.fs.read_text_opt(plug_plist_path) is .Some(plug_plist) {
+            plist_merged = merge_plist_xml(plist_merged, plug_plist)
+            had_plist = true
+        }
+    }
+    if had_plist {
+        plist_merged = inject_plist_url_scheme(plist_merged, debug_url_scheme(app_id))
+        ns.fs.write_text_atomic(plist_dst, plist_merged)?
+    }
+
+    // 2. Merge .entitlements and set CODE_SIGN_ENTITLEMENTS in project.pbxproj.
+    let ent_parts: Vec<str> = []
+    for txt in collect_entitlements_in_dir(res_src) {
+        ent_parts.push(txt.clone())
+    }
+    for p in plugins {
+        let p_dir = ns.fs.join_path3(p.package_dir, "platforms", spec.platform_dir_name)
+        for txt in collect_entitlements_in_dir(p_dir) {
+            ent_parts.push(txt.clone())
+        }
+    }
+    if !ent_parts.is_empty() {
+        let ent_merged = ent_parts[0].clone()
+        let i: u64 = 1
+        while i < ent_parts.len() {
+            ent_merged = merge_plist_xml(ent_merged, ent_parts[i])
+            i += 1
+        }
+        let ent_rel = "$proj_name/$proj_name.entitlements"
+        ns.fs.write_text_atomic(ns.fs.join_path(plat_dir, ent_rel), ent_merged)?
+        if has_pbx {
+            pbx_text = ns.core.pbxproj.set_build_setting(pbx_text, "CODE_SIGN_ENTITLEMENTS", ent_rel)
+        }
+    }
+
+    // 3. Merge build.xcconfig (app overrides win over plugin overlays).
+    let app_xcconfig = ns.fs.read_text_opt(ns.fs.join_path(res_src, "build.xcconfig")) ?? ""
+    let plug_xcconfigs: Vec<str> = []
+    for p in plugins {
+        let xc_path = ns.fs.join_path3(p.package_dir, "platforms", "${spec.platform_dir_name}/build.xcconfig")
+        if ns.fs.read_text_opt(xc_path) is .Some(txt) {
+            plug_xcconfigs.push(txt)
+        }
+    }
+    if !app_xcconfig.trim().is_empty() || !plug_xcconfigs.is_empty() {
+        let xc_merged = merge_xcconfig(app_xcconfig, plug_xcconfigs)
+        ns.fs.write_text_atomic(ns.fs.join_path(plat_dir, "build.xcconfig"), xc_merged)?
+    }
+
+    if !has_pbx {
+        return
+    }
+
+    // 4. Register plugin .xcframework / .framework / .a binaries in project.pbxproj.
+    for p in plugins {
+        let native_dir = ns.fs.join_path3(p.package_dir, "platforms", spec.platform_dir_name)
+        if !ns.fs.is_dir(native_dir) {
+            continue
+        }
+        let safe_plug = ns.platforms.android.sanitize_aar_name(p.name)
+        let entries = (try ns.fs.list_dir_cli(native_dir)).ok() ?? []
+        for e in entries {
+            let low = std.text.ascii_lower_str(e.name)
+            let is_xcfw = low.ends_with(".xcframework")
+            let is_fw = low.ends_with(".framework")
+            let is_lib = low.ends_with(".a")
+            if !is_xcfw && !is_fw && !is_lib {
+                continue
+            }
+            let src_item = ns.fs.join_path(native_dir, e.name)
+            let rel_dir = "plugins/$safe_plug"
+            let rel_path = "$rel_dir/${e.name}"
+            let dst_item = ns.fs.join_path(plat_dir, rel_path)
+            if e.kind is .Dir {
+                let _ = ns.fs.copy_dir_recursive(src_item, dst_item)?
+            } else if e.kind is .File {
+                ns.fs.copy_file_ensured(src_item, dst_item)?
+            }
+            pbx_text = ns.core.pbxproj.add_framework_reference(pbx_text, e.name, rel_path, is_xcfw || is_fw)
+            let search_key = if is_lib { "LIBRARY_SEARCH_PATHS" } else { "FRAMEWORK_SEARCH_PATHS" }
+            pbx_text = ns.core.pbxproj.append_search_path(pbx_text, search_key, "$(SRCROOT)/$rel_dir")
+        }
+    }
+
+    // 5. Register NativeSource files and SwiftPM packages in project.pbxproj.
+    let acfg = cfg.apple_config(spec.platform)
+    for src in acfg.native_source {
+        let fname = ns.fs.file_basename(src.path)
+        if !fname.is_empty() {
+            pbx_text = ns.core.pbxproj.add_source_file_reference(pbx_text, fname, src.path)
+        }
+    }
+    for spm in acfg.spm_packages {
+        if spm.repository_url is .Some(repo_url) && !repo_url.trim().is_empty() {
+            pbx_text = ns.core.pbxproj.add_spm_package(
+                pbx_text,
+                ns.core.pbxproj.SpmPackageInput {
+                    pkg_name: spm.name.clone(),
+                    repo_url: repo_url.trim(),
+                    version_rule: spm.version.clone() ?? "",
+                    product_names: spm.libs.clone(),
+                },
+            )
+        }
+    }
+
+    if pbx_opt is .Some(orig) && pbx_text != orig {
+        ns.fs.write_text_atomic(pbx_path, pbx_text)?
+    }
+}
+
+/// Builds the `xcodebuild` argument list for Apple TypeScript declarations generation.
+pub fn build_typings_xcodebuild_args(
+    spec: AppleTargetSpec,
+    project_name: str,
+    platform_dir: str,
+    use_workspace: bool,
+    out_dir: str,
+) -> Vec<str> {
+    let args: Vec<str> = []
+    if use_workspace {
+        args.push("-workspace")
+        args.push(ns.fs.join_path(platform_dir, "$project_name.xcworkspace"))
+    } else {
+        args.push("-project")
+        args.push(ns.fs.join_path(platform_dir, "$project_name.xcodeproj"))
+    }
+    args.push("-scheme")
+    args.push(project_name.clone())
+    args.push("-sdk")
+    args.push(spec.simulator_sdk.clone())
+    args.push("TNS_TYPESCRIPT_DECLARATIONS_PATH=$out_dir")
+    args.push("build")
+    args
 }
 
 /// Renders an XML `ExportOptions.plist` for `xcodebuild -exportArchive` (App Store IPA export).
@@ -240,7 +496,7 @@ pub fn add_platform(
     )?
 
     let runtime_pkg = cfg.runtime_package(spec.platform)
-    let _ = ns.platforms.driver.shared_add_platform(
+    let plat_dir = ns.platforms.driver.shared_add_platform(
         project_dir,
         spec.platform_dir_name,
         runtime_pkg,
@@ -248,6 +504,14 @@ pub fn add_platform(
         framework_path,
         cfg,
     )?
+
+    let proj_name = if cfg.project_name.is_empty() {
+        ns.fs.file_basename(project_dir)
+    } else {
+        cfg.project_name.clone()
+    }
+    let app_id = ns.core.config.effective_app_id(cfg, spec.platform)
+    let _ = rename_apple_template_project(plat_dir, proj_name, app_id)?
 
     let elapsed = ns.fs.now_ms() - start_ms
     ns.core.progress.ProgressSink.emit(.StageDone { stage: "platform-add", elapsed_ms: elapsed, ok: true })
@@ -371,35 +635,36 @@ pub fn prepare(
     let app_pkg_path = ns.fs.join_path3(plat_dir, proj_name, "app/package.json")
     ns.fs.write_text_atomic(app_pkg_path, runtime_pkg_content)?
 
-    // 3. Collect plugin Podfiles (already ordered/filtered by `ProjectScanner.scan_plugins`).
+    // 3. Collect plugin Podfiles and configure Info.plist, entitlements, xcconfig, SwiftPM, NativeSource & frameworks.
     let scan_report = ns.core.ports.ProjectScanner.scan_plugins(req.project_dir, cfg)?
-    let pod_snippets: Vec<str> = []
-    let app_podfile = ns.fs.join_path(res_src, "Podfile")
-    if ns.fs.read_text_opt(app_podfile) is .Some(txt) {
-        pod_snippets.push(txt)
+    if !req.skip_native {
+        configure_apple_native_project(plat_dir, proj_name, spec, cfg, res_src, scan_report.included)?
     }
+
+    let app_pod_opt = ns.fs.read_text_opt(ns.fs.join_path(res_src, "Podfile"))
+    let plugin_pod_snippets: Vec<str> = []
     for p in scan_report.included {
         let plugin_pod = ns.fs.join_path3(p.package_dir, "platforms", "${spec.platform_dir_name}/Podfile")
         if ns.fs.read_text_opt(plugin_pod) is .Some(txt) {
-            pod_snippets.push(txt)
+            plugin_pod_snippets.push(txt)
         }
     }
 
-    if !req.skip_native && !pod_snippets.is_empty() {
-        let podfile_text = render_podfile(spec, proj_name, pod_snippets, cfg.override_pods ?? false)
+    let has_pods = app_pod_opt.is_some() || !plugin_pod_snippets.is_empty()
+    if !req.skip_native && has_pods {
+        let podfile_text = render_merged_podfile(spec, proj_name, app_pod_opt, plugin_pod_snippets, cfg.override_pods ?? false)
         ns.fs.write_text_atomic(ns.fs.join_path(plat_dir, "Podfile"), podfile_text)?
-        let pod_code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
-            program: "pod",
-            args: ["install"],
-            cwd: .Some(plat_dir.clone()),
-            stream_tag: .Some("cocoapods"),
-        })?
+        let pod_code = ns.core.ports.ProcessRunner.run_streaming(pod_install_spec(plat_dir, false))?
         if pod_code != 0 {
-            fail ns.core.error.process_failed("pod install", pod_code, "CocoaPods installation failed")
+            // Apple Silicon Rosetta fallback: retry once under `arch -x86_64 pod install`.
+            let rosetta_code = ns.core.ports.ProcessRunner.run_streaming(pod_install_spec(plat_dir, true))?
+            if rosetta_code != 0 {
+                fail ns.core.error.process_failed("pod install", pod_code, "CocoaPods installation failed")
+            }
         }
     }
 
-    // 4. Resolve SwiftPM packages when configured in `SPMPackages`.
+    // 4. Resolve SwiftPM packages when configured in `SPMPackages` (project.pbxproj already updated above).
     let acfg = cfg.apple_config(req.platform)
     if !req.skip_native && !acfg.spm_packages.is_empty() {
         let spm_manifest = std.json.encode(acfg.spm_packages)
@@ -407,9 +672,20 @@ pub fn prepare(
             ns.fs.join_path(plat_dir, "spm-packages.json"),
             std.json.format_pretty(spm_manifest) ?? spm_manifest,
         )?
+        let spm_args: Vec<str> = []
+        let ws_path = ns.fs.join_path(plat_dir, "$proj_name.xcworkspace")
+        let proj_path = ns.fs.join_path(plat_dir, "$proj_name.xcodeproj")
+        if ns.fs.path_exists(ws_path) {
+            spm_args.push("-workspace")
+            spm_args.push(ws_path)
+        } else if ns.fs.path_exists(proj_path) {
+            spm_args.push("-project")
+            spm_args.push(proj_path)
+        }
+        spm_args.push("-resolvePackageDependencies")
         let spm_code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
             program: "xcodebuild",
-            args: ["-resolvePackageDependencies"],
+            args: spm_args,
             cwd: .Some(plat_dir.clone()),
             stream_tag: .Some("xcodebuild"),
         })?
@@ -604,6 +880,7 @@ pub fn generate_typings(
 ) -> str needs {
     std.sys.Fs,
     std.sys.Clock,
+    ns.core.ports.ConfigLoader,
     ns.core.ports.ProcessRunner,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
@@ -611,11 +888,29 @@ pub fn generate_typings(
     ensure_macos("Generating ${spec.platform_dir_name} typings")?
 
     let start_ms = ns.fs.now_ms()
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv {
+            command: .Some("typings"),
+            platform: .Some(spec.platform_dir_name.clone()),
+            project_dir: project_dir.clone(),
+        },
+        .None,
+    )?
+    let plat_dir = ns.platforms.driver.resolve_platform_dir(project_dir, cfg.build_path, spec.platform_dir_name)?
+    let proj_name = if cfg.project_name.is_empty() {
+        ns.fs.file_basename(project_dir)
+    } else {
+        cfg.project_name.clone()
+    }
     let out_dir = match copy_to {
         .Some(c) if !c.trim().is_empty() => c.trim()
         _ => ns.fs.join_path(project_dir, "typings/${spec.platform_dir_name}")
     }
     ns.fs.ensure_dir(out_dir)?
+
+    let use_workspace = ns.fs.path_exists(ns.fs.join_path(plat_dir, "$proj_name.xcworkspace"))
+    let args = build_typings_xcodebuild_args(spec, proj_name, plat_dir, use_workspace, out_dir)
 
     let env: Map<str, str> = Map.new()
     env.insert("TNS_TYPESCRIPT_DECLARATIONS_PATH", out_dir.clone())
@@ -625,8 +920,8 @@ pub fn generate_typings(
 
     let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
         program: "xcodebuild",
-        args: ["-version"],
-        cwd: .Some(project_dir.clone()),
+        args,
+        cwd: .Some(plat_dir.clone()),
         env,
         stream_tag: .Some("typings"),
     })?
@@ -673,6 +968,26 @@ pub fn embed(
         ns.fs.join_path(plat_dir, "embed-config.json"),
         std.json.format_pretty(raw) ?? raw,
     )?
+    let proj_name = if cfg.project_name.is_empty() {
+        ns.fs.file_basename(project_dir)
+    } else {
+        cfg.project_name.clone()
+    }
+    let pbx_path = ns.fs.join_path3(plat_dir, "$proj_name.xcodeproj", "project.pbxproj")
+    if ns.fs.read_text_opt(pbx_path) is .Some(pbx_text) {
+        let updated = ns.core.pbxproj.set_build_setting(pbx_text, "EMBEDDED_CONTENT_CONTAINS_SWIFT", "YES")
+        updated = ns.core.pbxproj.set_build_setting(updated, "SKIP_INSTALL", "NO")
+        updated = ns.core.pbxproj.set_build_setting(updated, "NS_EMBED_HOST_PROJECT", host_path)
+        updated = ns.core.pbxproj.set_build_setting(updated, "NS_EMBED_HOST_MODULE", mod_name)
+        let low_host = std.text.ascii_lower_str(host_path)
+        if low_host.ends_with(".xcframework") || low_host.ends_with(".framework") {
+            let fw_name = ns.fs.file_basename(host_path)
+            updated = ns.core.pbxproj.add_framework_reference(updated, fw_name, host_path, true)
+        }
+        if updated != pbx_text {
+            ns.fs.write_text_atomic(pbx_path, updated)?
+        }
+    }
     ns.core.progress.ProgressSink.emit(.LogLine {
         source: spec.platform_dir_name,
         level: .Success,

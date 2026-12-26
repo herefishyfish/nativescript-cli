@@ -272,3 +272,87 @@ test "devices_deduplicates_running_avds_and_wires_devicectl" {
         assert apple_devs[1].is_emulator
     }
 }
+
+test "devices_physical_apple_devicectl_dispatch_and_android_aab_bundletool" {
+    let st = std.sync.Shared.new_mutex(MockAdbState {
+        devicectl_stdout: "{\"result\":{\"devices\":[{\"identifier\":\"PHYS-UDID-1\",\"deviceProperties\":{\"name\":\"iPhone 16 Pro\",\"osVersionNumber\":\"18.2\"},\"hardwareProperties\":{\"platform\":\"iOS\"},\"connectionProperties\":{\"tunnelState\":\"connected\"}}]}}",
+    })
+    defer std.sync.Shared.release_mutex(move st)
+
+    let bt_env = std.sys.EnvMap.empty()
+        .set("NS_BUNDLETOOL_PATH", "/tools/bundletool.jar")?
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move bt_env),
+        ns.core.progress.ProgressSink.Null,
+        MockAdbRunner(st),
+        DeviceBridge.Live,
+    } {
+        assert is_physical_apple_device("PHYS-UDID-1")
+        assert !is_physical_apple_device("SIM-UDID-99")
+
+        let apps_json = "{\"result\":{\"apps\":[{\"bundleIdentifier\":\"org.acme.one\"},{\"bundleIdentifier\":\"org.acme.two\"}]}}"
+        let parsed_apps = parse_devicectl_apps_json(apps_json)
+        assert parsed_apps.len() == 2
+        assert parsed_apps[0] == "org.acme.one"
+        assert parsed_apps[1] == "org.acme.two"
+
+        let p_inst = build_apple_install_args("PHYS-UDID-1", "/dist/App.app", true)
+        assert p_inst[0] == "devicectl" && p_inst[1] == "device" && p_inst[2] == "install" && p_inst[3] == "app"
+        let s_inst = build_apple_install_args("SIM-1", "/dist/App.app", false)
+        assert s_inst[0] == "simctl" && s_inst[1] == "install"
+
+        let p_launch = build_apple_launch_args("PHYS-UDID-1", "org.acme.one", true)
+        assert p_launch[0] == "devicectl" && p_launch[2] == "process" && p_launch[3] == "launch"
+        let s_launch = build_apple_launch_args("SIM-1", "org.acme.one", false)
+        assert s_launch[0] == "simctl" && s_launch[1] == "launch"
+
+        let p_uninst = build_apple_uninstall_args("PHYS-UDID-1", "org.acme.one", true)
+        assert p_uninst[0] == "devicectl" && p_uninst[2] == "uninstall"
+        let s_uninst = build_apple_uninstall_args("SIM-1", "org.acme.one", false)
+        assert s_uninst[0] == "simctl" && s_uninst[1] == "uninstall"
+
+        let p_list = build_apple_list_apps_args("PHYS-UDID-1", true)
+        assert p_list[0] == "devicectl" && p_list[2] == "info" && p_list[3] == "apps"
+        let s_list = build_apple_list_apps_args("SIM-1", false)
+        assert s_list[0] == "simctl" && s_list[1] == "listapps"
+
+        let copy_spec = AppleDeviceCopySpec {
+            device_id: "PHYS-UDID-1",
+            app_id: "org.acme.one",
+            remote_path: "Documents/a.db",
+            local_path: "/local/a.db",
+        }
+        let p_from = build_apple_copy_from_args(copy_spec)
+        assert p_from[0] == "devicectl" && p_from[2] == "copy" && p_from[3] == "from"
+        assert p_from.contains("appDataContainer")
+        let p_to = build_apple_copy_to_args(copy_spec)
+        assert p_to[0] == "devicectl" && p_to[2] == "copy" && p_to[3] == "to"
+
+        // Verify DeviceBridge.install_app routes .aab through bundletool and .apk through adb!
+        std.sys.Fs.make_dir_all("/tools")?
+        std.sys.write_text("/tools/bundletool.jar", "JAR")?
+        ns.core.ports.DeviceBridge.install_app("emulator-5554", .Android, "/build/app-release.aab")?
+        ns.core.ports.DeviceBridge.install_app("emulator-5554", .Android, "/build/app-debug.apk")?
+    }
+
+    let calls = st.with_mutex { mut s => s.calls.clone() }
+    let saw_build_apks = false
+    let saw_install_apks = false
+    let saw_adb_apk = false
+    for c in calls {
+        if c.contains("java -jar /tools/bundletool.jar build-apks") {
+            saw_build_apks = true
+        }
+        if c.contains("java -jar /tools/bundletool.jar install-apks") {
+            saw_install_apks = true
+        }
+        if c.contains("adb -s emulator-5554 install -r /build/app-debug.apk") {
+            saw_adb_apk = true
+        }
+    }
+    assert saw_build_apks
+    assert saw_install_apks
+    assert saw_adb_apk
+}

@@ -522,3 +522,76 @@ test "android_build_live_env_secrets_typings_format_and_list_platforms_delegatio
     assert specs[1].program == "java"
     assert specs[1].env.get_view("NS_TYPESCRIPT_DECLARATIONS_FORMAT").map { move v => v.to_owned() } == .Some("moduleGlobalCompat")
 }
+
+test "android_prune_values_v_dirs_and_bundletool_args_and_execution" {
+    let bt_env = std.sys.EnvMap.empty()
+        .set("NS_BUNDLETOOL_PATH", "/tools/bundletool-all.jar")?
+    let proc_state = std.sync.Shared.new_mutex(MockProcessLog {})
+    defer std.sync.Shared.release_mutex(move proc_state)
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move bt_env),
+        MockProcessRunner(proc_state),
+    } {
+        std.sys.Fs.make_dir_all("/res/values")?
+        std.sys.Fs.make_dir_all("/res/values-night")?
+        std.sys.Fs.make_dir_all("/res/values-v21")?
+        std.sys.Fs.make_dir_all("/res/values-v34")?
+        std.sys.Fs.make_dir_all("/res/values-v35")?
+        std.sys.Fs.make_dir_all("/res/values-v36")?
+        std.sys.write_text("/res/values-v35/styles.xml", "<resources/>")?
+
+        let removed = prune_android_values_v_dirs("/res", 34u32)?
+        assert removed.len() == 2
+        assert std.sys.Fs.exists("/res/values")?
+        assert std.sys.Fs.exists("/res/values-night")?
+        assert std.sys.Fs.exists("/res/values-v21")?
+        assert std.sys.Fs.exists("/res/values-v34")?
+        assert !std.sys.Fs.exists("/res/values-v35")?
+        assert !std.sys.Fs.exists("/res/values-v36")?
+
+        std.sys.Fs.make_dir_all("/tools")?
+        std.sys.write_text("/tools/bundletool-all.jar", "JAR")?
+        assert resolve_bundletool_jar() == .Some("/tools/bundletool-all.jar")
+
+        let univ_args = build_bundletool_build_apks_args("/tools/bundletool-all.jar", "/out/app.aab", "/out/app.apks", .None)
+        assert univ_args.contains("--mode=universal")
+        assert univ_args.contains("--bundle=/out/app.aab")
+        assert univ_args.contains("--output=/out/app.apks")
+
+        let dev_args = build_bundletool_build_apks_args("/tools/bundletool-all.jar", "/out/app.aab", "/out/app.apks", .Some("emulator-5554"))
+        assert dev_args.contains("--connected-device")
+        assert dev_args.contains("--device-id=emulator-5554")
+
+        let inst_args = build_bundletool_install_apks_args("/tools/bundletool-all.jar", "/out/app.apks", "emulator-5554")
+        assert inst_args.contains("install-apks")
+        assert inst_args.contains("--apks=/out/app.apks")
+        assert inst_args.contains("--device-id=emulator-5554")
+
+        install_aab_via_bundletool("emulator-5554", "/out/app.aab")?
+    }
+
+    let specs = proc_state.with_mutex { mut s => s.specs.clone() }
+    assert specs.len() == 2
+    assert specs[0].program == "java"
+    assert specs[0].args.contains("build-apks")
+    assert specs[0].args.contains("--device-id=emulator-5554")
+    assert specs[1].program == "java"
+    assert specs[1].args.contains("install-apks")
+    assert specs[1].args.contains("--apks=/out/app.apks")
+
+    // Missing bundletool.jar fails cleanly with ToolMissing.
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Empty,
+        MockProcessRunner(proc_state),
+    } {
+        let missing = try install_aab_via_bundletool("emulator-5554", "/out/app.aab")
+        assert missing.is_err()
+        match missing {
+            .Err(err) => assert err.kind == .ToolMissing && err.code == "NS_BUNDLETOOL_MISSING" || err.code == "NS_TOOL_MISSING"
+            .Ok(_) => assert false
+        }
+    }
+}

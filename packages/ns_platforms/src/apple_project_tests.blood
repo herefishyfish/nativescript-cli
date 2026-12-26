@@ -1,0 +1,207 @@
+namespace ns.platforms.apple
+
+test "apple_merge_plist_xml_deep_merges_dicts_and_injects_debug_url_scheme" {
+    let base_xml = std.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+        "<plist version=\"1.0\">",
+        "<dict>",
+        "  <key>CFBundleName</key>",
+        "  <string>DemoApp</string>",
+        "  <key>UIRequiredDeviceCapabilities</key>",
+        "  <array>",
+        "    <string>armv7</string>",
+        "  </array>",
+        "  <key>NSAppTransportSecurity</key>",
+        "  <dict>",
+        "    <key>NSAllowsArbitraryLoads</key>",
+        "    <false/>",
+        "  </dict>",
+        "</dict>",
+        "</plist>",
+        "",
+    ], "\n")
+
+    let overlay_xml = std.text.join([
+        "<plist version=\"1.0\">",
+        "<dict>",
+        "  <key>NSCameraUsageDescription</key>",
+        "  <string>Scan &amp; capture</string>",
+        "  <key>UIRequiredDeviceCapabilities</key>",
+        "  <array>",
+        "    <string>armv7</string>",
+        "    <string>arm64</string>",
+        "  </array>",
+        "  <key>NSAppTransportSecurity</key>",
+        "  <dict>",
+        "    <key>NSAllowsLocalNetworking</key>",
+        "    <true/>",
+        "  </dict>",
+        "</dict>",
+        "</plist>",
+        "",
+    ], "\n")
+
+    let merged = merge_plist_xml(base_xml, overlay_xml)
+    assert merged.contains("<key>CFBundleName</key>")
+    assert merged.contains("<string>DemoApp</string>")
+    assert merged.contains("<key>NSCameraUsageDescription</key>")
+    assert merged.contains("<string>Scan &amp; capture</string>")
+    assert merged.contains("<key>NSAllowsArbitraryLoads</key>")
+    assert merged.contains("<key>NSAllowsLocalNetworking</key>")
+    assert merged.contains("<string>arm64</string>")
+
+    // Deduplicates repeated array entries on repeated merge.
+    let merged2 = merge_plist_xml(merged, overlay_xml)
+    assert merged2 == merged
+
+    // Injects nsdebug-<app_id> URL scheme idempotently.
+    let scheme = debug_url_scheme("org.nativescript.demo")
+    assert scheme == "nsdebug-org.nativescript.demo"
+    let with_url1 = inject_plist_url_scheme(merged, scheme)
+    let with_url2 = inject_plist_url_scheme(with_url1, scheme)
+    assert with_url1 == with_url2
+    assert with_url2.contains("<key>CFBundleURLSchemes</key>")
+    assert with_url2.contains("<string>nsdebug-org.nativescript.demo</string>")
+
+    // Entitlements merge preserves arrays and booleans.
+    let ent_base = "<plist version=\"1.0\"><dict><key>aps-environment</key><string>development</string></dict></plist>"
+    let ent_over = "<plist version=\"1.0\"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"
+    let ent_merged = merge_plist_xml(ent_base, ent_over)
+    assert ent_merged.contains("<key>aps-environment</key>")
+    assert ent_merged.contains("<key>com.apple.security.app-sandbox</key>")
+    assert ent_merged.contains("<true/>")
+}
+
+test "apple_merge_xcconfig_app_overrides_win" {
+    let plugin_a = std.text.join([
+        "#include \"Shared.xcconfig\"",
+        "IPHONEOS_DEPLOYMENT_TARGET = 14.0",
+        "OTHER_LDFLAGS = -ObjC",
+        "",
+    ], "\n")
+    let plugin_b = std.text.join([
+        "#include \"Shared.xcconfig\"",
+        "IPHONEOS_DEPLOYMENT_TARGET = 15.0",
+        "ENABLE_BITCODE = NO",
+        "",
+    ], "\n")
+    let app_cfg = std.text.join([
+        "IPHONEOS_DEPLOYMENT_TARGET = 16.2",
+        "SWIFT_VERSION = 5.9",
+        "",
+    ], "\n")
+    let merged = merge_xcconfig(app_cfg, [plugin_a, plugin_b])
+    assert merged.contains("#include \"Shared.xcconfig\"")
+    assert merged.contains("IPHONEOS_DEPLOYMENT_TARGET = 16.2")
+    assert !merged.contains("IPHONEOS_DEPLOYMENT_TARGET = 14.0")
+    assert !merged.contains("IPHONEOS_DEPLOYMENT_TARGET = 15.0")
+    assert merged.contains("OTHER_LDFLAGS = -ObjC")
+    assert merged.contains("ENABLE_BITCODE = NO")
+    assert merged.contains("SWIFT_VERSION = 5.9")
+}
+
+test "apple_render_merged_podfile_highest_platform_and_post_install_rewriting" {
+    let spec = target_spec(.Ios)?
+    let app_pod = "platform :ios, '14.0'\npod 'FirebaseCore', '~> 10.0'\n"
+    let plug1 = std.text.join([
+        "platform :ios, '16.2'",
+        "pod 'FirebaseCore', '~> 9.0'",
+        "pod 'Alamofire', '~> 5.9'",
+        "post_install do |installer|",
+        "  installer.pods_project.targets.each do |t|",
+        "    t.build_configurations.each do |c|",
+        "      c.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '16.2'",
+        "    end",
+        "  end",
+        "end",
+        "",
+    ], "\n")
+    let plug2 = std.text.join([
+        "platform :ios, '15.5'",
+        "pod 'SnapKit'",
+        "post_install do |pi|",
+        "  puts pi.pods_project.path",
+        "end",
+        "",
+    ], "\n")
+
+    let out = render_merged_podfile(spec, "MyApp", .Some(app_pod), [plug1, plug2], true)
+    assert out.contains("platform :ios, '16.2'")
+    assert !out.contains("platform :ios, '14.0'")
+    assert !out.contains("platform :ios, '15.5'")
+    assert out.contains("def ns_post_install_1(installer)")
+    assert out.contains("def ns_post_install_2(pi)")
+    assert out.contains("  ns_post_install_1(installer)")
+    assert out.contains("  ns_post_install_2(installer)")
+    assert out.contains("# overridden by app Podfile: pod 'FirebaseCore'")
+    assert out.contains("pod 'SnapKit'")
+
+    let rosetta = pod_install_spec("/proj/platforms/ios", true)
+    assert rosetta.program == "arch"
+    assert rosetta.args[0] == "-x86_64"
+    assert rosetta.args[1] == "pod"
+    assert rosetta.args[2] == "install"
+}
+
+test "apple_parse_mobileprovision_cms_bytes_and_security_identities" {
+    let plist_payload = std.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<plist version=\"1.0\"><dict>",
+        "  <key>UUID</key><string>11112222-3333-4444-5555-666677778888</string>",
+        "  <key>Name</key><string>Acme Dev Profile</string>",
+        "  <key>TeamIdentifier</key><array><string>TEAM123456</string></array>",
+        "  <key>TeamName</key><string>Acme Inc.</string>",
+        "  <key>ExpirationDate</key><date>2027-01-15T00:00:00Z</date>",
+        "  <key>AppIDName</key><string>Acme Demo App</string>",
+        "  <key>ProvisionedDevices</key><array><string>00008110-AAAA</string><string>00008110-BBBB</string></array>",
+        "</dict></plist>",
+    ], "\n")
+
+    let cms = std.bytes.Bytes.new()
+    // Leading non-UTF-8 CMS DER bytes
+    cms.push_byte(0x30u8)
+    cms.push_byte(0x82u8)
+    cms.push_byte(0xFFu8)
+    cms.push_str(plist_payload)
+    // Trailing non-UTF-8 signature bytes
+    cms.push_byte(0x04u8)
+    cms.push_byte(0x81u8)
+    cms.push_byte(0xFEu8)
+
+    let info_opt = parse_mobileprovision_plist(cms.view_of())
+    assert info_opt.is_some()
+    let .Some(info) = info_opt else { assert false; return }
+    assert info.uuid == "11112222-3333-4444-5555-666677778888"
+    assert info.name == "Acme Dev Profile"
+    assert info.team_identifier.len() == 1 && info.team_identifier[0] == "TEAM123456"
+    assert info.team_name == "Acme Inc."
+    assert info.expiration_date == "2027-01-15T00:00:00Z"
+    assert info.app_id_name == "Acme Demo App"
+    assert info.provisioned_devices.len() == 2
+    assert info.provisioned_devices[1] == "00008110-BBBB"
+
+    assert parse_mobileprovision_plist(b"not a profile").is_none()
+
+    let sec_out = std.text.join([
+        "  1) A1B2C3D4E5F60718293A4B5C6D7E8F9012345678 \"Apple Development: Jane Doe (TEAM123456)\"",
+        "  2) 00112233445566778899AABBCCDDEEFF00112233 \"Apple Distribution: Acme Inc. (TEAM123456)\" (CSSMERR_TP_CERT_REVOKED)",
+        "  3) FFEEDDCCBBAA99887766554433221100FFEEDDCC \"Apple Distribution: Other Corp (OTHER99999)\"",
+        "     3 valid identities found",
+        "",
+    ], "\n")
+    let ids = parse_security_identities(sec_out)
+    assert ids.len() == 2
+    assert ids[0].sha1 == "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678"
+    assert ids[1].name.contains("Other Corp")
+
+    let matched = match_signing_identity(ids, .Some("TEAM123456"), false)
+    assert matched.is_some()
+    let .Some(m) = matched else { assert false; return }
+    assert m.sha1 == "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678"
+
+    let dist_match = match_signing_identity(ids, .Some("OTHER99999"), true)
+    assert dist_match.is_some()
+    let .Some(dm) = dist_match else { assert false; return }
+    assert dm.sha1 == "FFEEDDCCBBAA99887766554433221100FFEEDDCC"
+}

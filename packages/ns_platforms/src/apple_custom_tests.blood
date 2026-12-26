@@ -178,3 +178,186 @@ test "appstore_altool_uses_env_var_secrets_not_argv_and_host_guard" {
         }
     }
 }
+
+priv fn minimal_apple_pbxproj() -> str {
+    let lines: Vec<str> = [
+        "// !$*UTF8*$!",
+        "{",
+        "\tobjects = {",
+        "/* Begin PBXBuildFile section */",
+        "/* End PBXBuildFile section */",
+        "/* Begin PBXFileReference section */",
+        "\t\t222222222222222222222222 /* __PROJECT_NAME__.app */ = {isa = PBXFileReference; path = \"__PROJECT_NAME__.app\"; sourceTree = BUILT_PRODUCTS_DIR; };",
+        "/* End PBXFileReference section */",
+        "/* Begin PBXFrameworksBuildPhase section */",
+        "\t\t444444444444444444444444 /* Frameworks */ = {",
+        "\t\t\tisa = PBXFrameworksBuildPhase;",
+        "\t\t\tfiles = (",
+        "\t\t\t);",
+        "\t\t};",
+        "/* End PBXFrameworksBuildPhase section */",
+        "/* Begin PBXGroup section */",
+        "\t\t555555555555555555555555 = {",
+        "\t\t\tisa = PBXGroup;",
+        "\t\t\tchildren = (",
+        "\t\t\t);",
+        "\t\t\tsourceTree = \"<group>\";",
+        "\t\t};",
+        "/* End PBXGroup section */",
+        "/* Begin PBXNativeTarget section */",
+        "\t\t777777777777777777777777 /* __PROJECT_NAME__ */ = {",
+        "\t\t\tisa = PBXNativeTarget;",
+        "\t\t\tbuildConfigurationList = 888888888888888888888888;",
+        "\t\t\tbuildPhases = (",
+        "\t\t\t\t999999999999999999999999 /* Sources */,",
+        "\t\t\t\t444444444444444444444444 /* Frameworks */,",
+        "\t\t\t);",
+        "\t\t\tname = \"__PROJECT_NAME__\";",
+        "\t\t\tproductName = \"__PROJECT_NAME__\";",
+        "\t\t};",
+        "/* End PBXNativeTarget section */",
+        "/* Begin PBXProject section */",
+        "\t\tAAAAAAAAAAAAAAAAAAAAAAAA /* Project object */ = {",
+        "\t\t\tisa = PBXProject;",
+        "\t\t\tmainGroup = 555555555555555555555555;",
+        "\t\t\ttargets = (",
+        "\t\t\t\t777777777777777777777777 /* __PROJECT_NAME__ */,",
+        "\t\t\t);",
+        "\t\t};",
+        "/* End PBXProject section */",
+        "/* Begin PBXSourcesBuildPhase section */",
+        "\t\t999999999999999999999999 /* Sources */ = {",
+        "\t\t\tisa = PBXSourcesBuildPhase;",
+        "\t\t\tfiles = (",
+        "\t\t\t);",
+        "\t\t};",
+        "/* End PBXSourcesBuildPhase section */",
+        "/* Begin XCBuildConfiguration section */",
+        "\t\tDDDDDDDDDDDDDDDDDDDDDDDD /* Debug */ = {",
+        "\t\t\tisa = XCBuildConfiguration;",
+        "\t\t\tbuildSettings = {",
+        "\t\t\t\tINFOPLIST_FILE = \"__PROJECT_NAME__/Info.plist\";",
+        "\t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = org.old.id;",
+        "\t\t\t};",
+        "\t\t\tname = Debug;",
+        "\t\t};",
+        "/* End XCBuildConfiguration section */",
+        "/* Begin XCConfigurationList section */",
+        "\t\t888888888888888888888888 = {",
+        "\t\t\tisa = XCConfigurationList;",
+        "\t\t\tbuildConfigurations = (",
+        "\t\t\t\tDDDDDDDDDDDDDDDDDDDDDDDD /* Debug */,",
+        "\t\t\t);",
+        "\t\t};",
+        "/* End XCConfigurationList section */",
+        "\t};",
+        "\trootObject = AAAAAAAAAAAAAAAAAAAAAAAA;",
+        "}",
+        "",
+    ]
+    std.text.join(lines, "\n")
+}
+
+test "apple_rename_template_configure_native_project_and_typings_args" {
+    let spec = target_spec(.Ios)?
+    let cfg = ns.core.config.NativeScriptConfig {
+        id: "org.acme.demo",
+        project_name: "DemoApp",
+        ios: ns.core.config.ApplePlatformConfig {
+            spm_packages: [
+                ns.core.config.SpmPackageSpec {
+                    name: "Alamofire",
+                    libs: ["Alamofire"],
+                    repository_url: .Some("https://github.com/Alamofire/Alamofire.git"),
+                    version: .Some("5.9.0"),
+                },
+            ],
+            native_source: [
+                ns.core.config.NativeSourceSpec {
+                    name: "CustomHelper",
+                    path: "App_Resources/iOS/src/CustomHelper.swift",
+                },
+            ],
+        },
+    }
+    let plug = ns.core.plugins.PluginPackageInfo {
+        name: "@acme/camera",
+        version: "1.0.0",
+        package_dir: "/proj/node_modules/@acme/camera",
+        is_ns_plugin: true,
+        has_ios_native: true,
+    }
+
+    provide { std.sys.Fs = std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/platforms/ios/__PROJECT_NAME__.xcodeproj/xcshareddata/xcschemes")?
+        std.sys.Fs.make_dir_all("/proj/platforms/ios/__PROJECT_NAME__")?
+        std.sys.write_text("/proj/platforms/ios/__PROJECT_NAME__.xcodeproj/project.pbxproj", minimal_apple_pbxproj())?
+        std.sys.write_text("/proj/platforms/ios/__PROJECT_NAME__.xcodeproj/xcshareddata/xcschemes/__PROJECT_NAME__.xcscheme", "<Scheme/>")?
+        std.sys.write_text("/proj/platforms/ios/__PROJECT_NAME__/Info.plist", "<plist version=\"1.0\"><dict><key>CFBundleName</key><string>Base</string></dict></plist>")?
+
+        let safe = rename_apple_template_project("/proj/platforms/ios", "DemoApp", "org.acme.demo")?
+        assert safe == "DemoApp"
+        assert std.sys.Fs.exists("/proj/platforms/ios/DemoApp.xcodeproj/project.pbxproj")?
+        assert std.sys.Fs.exists("/proj/platforms/ios/DemoApp.xcodeproj/xcshareddata/xcschemes/DemoApp.xcscheme")?
+        assert std.sys.Fs.exists("/proj/platforms/ios/DemoApp/Info.plist")?
+
+        let renamed_pbx = std.sys.Fs.read_text("/proj/platforms/ios/DemoApp.xcodeproj/project.pbxproj")?
+        assert !renamed_pbx.contains("__PROJECT_NAME__")
+        assert renamed_pbx.contains("PRODUCT_BUNDLE_IDENTIFIER = org.acme.demo;")
+
+        // Prepare native inputs (App_Resources/iOS + plugin Info.plist, entitlements, xcconfig, xcframework, .a)
+        std.sys.Fs.make_dir_all("/proj/App_Resources/iOS")?
+        std.sys.write_text("/proj/App_Resources/iOS/Info.plist", "<plist version=\"1.0\"><dict><key>CFBundleDisplayName</key><string>Demo</string></dict></plist>")?
+        std.sys.write_text("/proj/App_Resources/iOS/DemoApp.entitlements", "<plist version=\"1.0\"><dict><key>aps-environment</key><string>development</string></dict></plist>")?
+        std.sys.write_text("/proj/App_Resources/iOS/build.xcconfig", "IPHONEOS_DEPLOYMENT_TARGET = 16.0\n")?
+
+        std.sys.Fs.make_dir_all("/proj/node_modules/@acme/camera/platforms/ios/CamKit.xcframework")?
+        std.sys.write_text("/proj/node_modules/@acme/camera/platforms/ios/CamKit.xcframework/Info.plist", "<plist/>")?
+        std.sys.write_text("/proj/node_modules/@acme/camera/platforms/ios/libCam.a", "LIB")?
+        std.sys.write_text("/proj/node_modules/@acme/camera/platforms/ios/Info.plist", "<plist version=\"1.0\"><dict><key>NSCameraUsageDescription</key><string>Cam</string></dict></plist>")?
+        std.sys.write_text("/proj/node_modules/@acme/camera/platforms/ios/plugin.entitlements", "<plist version=\"1.0\"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>")?
+        std.sys.write_text("/proj/node_modules/@acme/camera/platforms/ios/build.xcconfig", "IPHONEOS_DEPLOYMENT_TARGET = 14.0\nOTHER_LDFLAGS = -ObjC\n")?
+
+        configure_apple_native_project(
+            "/proj/platforms/ios",
+            "DemoApp",
+            spec,
+            cfg,
+            "/proj/App_Resources/iOS",
+            [plug],
+        )?
+
+        let plist = std.sys.Fs.read_text("/proj/platforms/ios/DemoApp/Info.plist")?
+        assert plist.contains("<key>CFBundleDisplayName</key>")
+        assert plist.contains("<key>NSCameraUsageDescription</key>")
+        assert plist.contains("<string>nsdebug-org.acme.demo</string>")
+
+        let ent = std.sys.Fs.read_text("/proj/platforms/ios/DemoApp/DemoApp.entitlements")?
+        assert ent.contains("<key>aps-environment</key>")
+        assert ent.contains("<key>com.apple.security.app-sandbox</key>")
+
+        let xcc = std.sys.Fs.read_text("/proj/platforms/ios/build.xcconfig")?
+        assert xcc.contains("IPHONEOS_DEPLOYMENT_TARGET = 16.0")
+        assert !xcc.contains("IPHONEOS_DEPLOYMENT_TARGET = 14.0")
+        assert xcc.contains("OTHER_LDFLAGS = -ObjC")
+
+        let final_pbx = std.sys.Fs.read_text("/proj/platforms/ios/DemoApp.xcodeproj/project.pbxproj")?
+        assert final_pbx.contains("CODE_SIGN_ENTITLEMENTS = DemoApp/DemoApp.entitlements;")
+        assert final_pbx.contains("CamKit.xcframework")
+        assert final_pbx.contains("libCam.a")
+        assert final_pbx.contains("CustomHelper.swift")
+        assert final_pbx.contains("XCRemoteSwiftPackageReference")
+        assert final_pbx.contains("https://github.com/Alamofire/Alamofire.git")
+        assert final_pbx.contains("LIBRARY_SEARCH_PATHS")
+        assert final_pbx.contains("FRAMEWORK_SEARCH_PATHS")
+    }
+
+    let typings_args = build_typings_xcodebuild_args(spec, "DemoApp", "/proj/platforms/ios", true, "/proj/typings/ios")
+    assert typings_args.contains("-workspace")
+    assert typings_args.contains("-scheme")
+    assert typings_args.contains("DemoApp")
+    assert typings_args.contains("-sdk")
+    assert typings_args.contains("iphonesimulator")
+    assert typings_args.contains("TNS_TYPESCRIPT_DECLARATIONS_PATH=/proj/typings/ios")
+    assert typings_args.contains("build")
+}
