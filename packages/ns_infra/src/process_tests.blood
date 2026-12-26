@@ -1,0 +1,168 @@
+namespace ns.infra.process_tests
+
+priv struct RecordedEvents {
+    events: Vec<ns.core.progress.ProgressEvent> = []
+}
+
+priv layer RecordingSink(
+    state: view std.sync.Shared<std.sync.Mutex<RecordedEvents>>,
+): ns.core.progress.ProgressSink {
+    fn emit(ev: ns.core.progress.ProgressEvent) {
+        std.sync.Shared.with_mutex(state, |mut st| {
+            st.events.push(ev.clone())
+        })
+    }
+}
+
+test "ProcessRunnerFake records calls, matches rules, and streams lines to ProgressSink" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    fake_state.on_cmd(
+        "adb",
+        "devices",
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "List of devices\nemulator-5554\tdevice\n", stderr: "" },
+    )
+    fake_state.on_program(
+        "failing-tool",
+        ns.core.ports.ProcessOutput { exit_code: 2, stdout: "", stderr: "boom error" },
+    )
+    fake_state.on_cmd_once(
+        "stream-tool",
+        "build",
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "line-1\nline-2\n", stderr: "warn-1\n" },
+    )
+    fake_state.on_which("adb", "/sdk/platform-tools/adb")
+
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+    let shared_events = std.sync.Shared.new_mutex<RecordedEvents>(RecordedEvents {})
+    defer std.sync.Shared.release_mutex(move shared_events)
+
+    provide {
+        RecordingSink(shared_events),
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+    } {
+        let out = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+            program: "adb",
+            args: ["devices", "-l"],
+        })?
+        assert out.exit_code == 0
+        assert out.stdout.contains("emulator-5554")
+
+        // run_status returns non-zero without failing
+        let st_out = ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+            program: "failing-tool",
+            args: [],
+        })?
+        assert st_out.exit_code == 2
+        assert st_out.stderr == "boom error"
+
+        // run fails with CliError(.ProcessFailed) on non-zero exit
+        let err_res = try ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+            program: "failing-tool",
+            args: [],
+        })
+        assert err_res.is_err()
+        if err_res.err() is .Some(err) {
+            assert err.kind is .ProcessFailed
+            assert err.message.contains("boom error")
+        }
+
+        // run_streaming emits lines to ProgressSink
+        let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
+            program: "stream-tool",
+            args: ["build"],
+            stream_tag: .Some("gradle"),
+        })?
+        assert code == 0
+
+        // Second call to `once` rule falls back to default (empty stdout)
+        let second = ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+            program: "stream-tool",
+            args: ["build"],
+        })?
+        assert second.stdout.is_empty()
+
+        // which resolves stubbed executable
+        assert ns.core.ports.ProcessRunner.which("adb") == .Some("/sdk/platform-tools/adb")
+        assert ns.core.ports.ProcessRunner.which("unknown-bin") == .None
+    }
+
+    let call_count = std.sync.Shared.with_mutex(shared_proc, |mut st| st.calls.len())
+    assert call_count == 5
+
+    let ev_count = std.sync.Shared.with_mutex(shared_events, |mut st| st.events.len())
+    assert ev_count == 3
+}
+
+test "ProcessRunnerLive runs real streaming command and resolves which on MemFs" {
+    let shared_events = std.sync.Shared.new_mutex<RecordedEvents>(RecordedEvents {})
+    defer std.sync.Shared.release_mutex(move shared_events)
+
+    // 1. Live spawn_io streaming test on host OS
+    provide {
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        RecordingSink(shared_events),
+        ns.infra.process.ProcessRunnerLive,
+    } {
+        let is_win = std.os.target() is .Windows
+        let spec = if is_win {
+            ns.core.ports.ProcessSpec {
+                program: "cmd",
+                args: ["/c", "echo live-stream-ok"],
+                stream_tag: .Some("echo-test"),
+            }
+        } else {
+            ns.core.ports.ProcessSpec {
+                program: "sh",
+                args: ["-c", "echo live-stream-ok"],
+                stream_tag: .Some("echo-test"),
+            }
+        }
+        let code = ns.core.ports.ProcessRunner.run_streaming(spec)?
+        assert code == 0
+    }
+
+    let saw_streamed = std.sync.Shared.with_mutex(shared_events, |mut st| {
+        for ev in st.events {
+            match ev {
+                .LogLine { source, text, .. } => {
+                    if source == "echo-test" && text.contains("live-stream-ok") {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    })
+    assert saw_streamed
+
+    // 2. Virtual MemFs + Env.Test `which` check (including Windows PATHEXT)
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerLive,
+    } {
+        if std.os.target() is .Windows {
+            std.sys.Fs.make_dir_all("C:\\fakebin")?
+            std.sys.write_text("C:\\fakebin\\mytool.cmd", "@echo off\n")?
+            std.sys.Env.Test.set("PATH", "C:\\fakebin")
+            std.sys.Env.Test.set("PATHEXT", ".EXE;.CMD;.BAT")
+            let found = ns.core.ports.ProcessRunner.which("mytool")
+            assert found.is_some()
+            if found is .Some(p) {
+                assert std.text.ascii_lower_str(p).ends_with("mytool.cmd")
+            }
+        } else {
+            std.sys.Fs.make_dir_all("/fakebin")?
+            std.sys.write_text("/fakebin/mytool", "#!/bin/sh\n")?
+            std.sys.Env.Test.set("PATH", "/fakebin")
+            let found = ns.core.ports.ProcessRunner.which("mytool")
+            assert found == .Some("/fakebin/mytool")
+        }
+    }
+}

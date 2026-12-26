@@ -1,0 +1,348 @@
+namespace ns.infra.extensions
+
+priv const NODE_EXT_SHIM: str = "const path=require('path');(async()=>{const entry=path.resolve(process.argv[1]);const cmdId=process.argv[2]||'';const args=process.argv.slice(3);const mod=require(entry);const fn=typeof mod==='function'?mod:(mod&&typeof mod.default==='function'?mod.default:(mod&&typeof mod.execute==='function'?mod.execute:null));if(!fn)return;let res=fn(args,cmdId);if(res&&typeof res.then==='function')await res;})().catch(e=>{process.stderr.write(String(e&&e.stack||e));process.exit(1);});"
+
+priv struct LoadedExtension {
+    info: ns.core.ports.ExtensionInfo
+    blood_binary: Option<str> = .None
+    command_scripts: Map<str, str> = Map.new()
+    default_entry: Option<str> = .None
+}
+
+priv fn normalize_cmd_key(cmd: str) -> str {
+    std.text.ascii_lower_str(cmd.trim()).replace(" ", "|")
+}
+
+priv fn parse_extension_dir(dir: str) -> Option<LoadedExtension> needs { std.sys.Fs } {
+    let manifest_path = ns.infra.join_path(dir, "package.json")
+    let actual_manifest = if ns.infra.is_file(manifest_path) {
+        manifest_path
+    } else {
+        let alt = ns.infra.join_path(dir, "extension.json")
+        if ns.infra.is_file(alt) {
+            alt
+        } else {
+            return .None
+        }
+    }
+
+    let parsed = (try ns.infra.read_json_value(actual_manifest)).ok()
+    let .Some(val) = parsed else { return .None }
+
+    let name = match val.get_view("name") {
+        .Some(v) => v.to_owned().as_str() ?? ns.infra.file_basename(dir)
+        .None => ns.infra.file_basename(dir)
+    }
+    let version = match val.get_view("version") {
+        .Some(v) => v.to_owned().as_str() ?? "0.0.0"
+        .None => "0.0.0"
+    }
+    let main_entry: Option<str> = match val.get_view("main") {
+        .Some(v) => v.to_owned().as_str()
+        .None => .Some("index.js")
+    }
+
+    let ns_section = match val.get_view("nativescript") {
+        .Some(v) => v.to_owned()
+        .None => {
+            // Standalone extension.json may declare bloodBinary/commands at top level
+            if val.get_view("bloodBinary").is_some() || val.get_view("commands").is_some() {
+                val
+            } else {
+                return .None
+            }
+        }
+    }
+
+    let commands: Vec<str> = []
+    let command_scripts: Map<str, str> = Map.new()
+    let blood_binary: Option<str> = match ns_section.get_view("bloodBinary") {
+        .Some(bv) => bv.to_owned().as_str()
+        .None => .None
+    }
+
+    let kind: str = if blood_binary.is_some() {
+        "blood_native"
+    } else {
+        "node_legacy"
+    }
+
+    if ns_section.get_view("commands") is .Some(cv) {
+        match cv.to_owned() {
+            .Object { keys, values } => {
+                if blood_binary.is_none() {
+                    kind = "node_map"
+                }
+                for i in 0..keys.len() {
+                    let k = std.buf.get(keys, i)
+                    let v = std.buf.get(values, i)
+                    commands.push(k.clone())
+                    if v.as_str() is .Some(script_rel) {
+                        command_scripts.insert(normalize_cmd_key(k), move script_rel)
+                    }
+                }
+            }
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item = std.buf.get(items, i)
+                    if item.as_str() is .Some(cmd_name) {
+                        commands.push(move cmd_name)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    commands.sort()
+    let info = ns.core.ports.ExtensionInfo {
+        name,
+        version,
+        kind,
+        commands,
+        install_dir: dir.clone(),
+    }
+    .Some(LoadedExtension {
+        info,
+        blood_binary,
+        command_scripts,
+        default_entry: main_entry,
+    })
+}
+
+priv fn scan_loaded_extensions(ext_root: str) -> Vec<LoadedExtension> needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let out: Vec<LoadedExtension> = []
+    let seen: Set<str> = Set.new()
+    if !ns.infra.is_dir(ext_root) {
+        return out
+    }
+
+    // 1. Scan <profileDir>/extensions/node_modules/* (npm-installed extensions)
+    let nm_dir = ns.infra.join_path(ext_root, "node_modules")
+    if ns.infra.is_dir(nm_dir) {
+        let entries = try {
+            std.sys.Fs.list(nm_dir)?
+        } catch {
+            e => fail ns.infra.io_to_cli(nm_dir, e)
+        }
+        for e in entries {
+            if !(e.kind is .Dir) || e.name.starts_with(".") { continue }
+            let full = ns.infra.join_path(nm_dir, e.name)
+            if e.name.starts_with("@") {
+                let scoped = try {
+                    std.sys.Fs.list(full)?
+                } catch {
+                    std.sys.IoError { .. } => continue
+                }
+                for se in scoped {
+                    if !(se.kind is .Dir) || se.name.starts_with(".") { continue }
+                    let pkg_dir = ns.infra.join_path(full, se.name)
+                    if parse_extension_dir(pkg_dir) is .Some(ext) {
+                        if !seen.contains(ext.info.name) {
+                            let _ = seen.insert(ext.info.name.clone())
+                            out.push(move ext)
+                        }
+                    }
+                }
+            } else {
+                if parse_extension_dir(full) is .Some(ext) {
+                    if !seen.contains(ext.info.name) {
+                        let _ = seen.insert(ext.info.name.clone())
+                        out.push(move ext)
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Scan direct subdirectories of <profileDir>/extensions/* (standalone Blood native or local extensions)
+    let direct = try {
+        std.sys.Fs.list(ext_root)?
+    } catch {
+        e => fail ns.infra.io_to_cli(ext_root, e)
+    }
+    for e in direct {
+        if !(e.kind is .Dir) || e.name.starts_with(".") || e.name == "node_modules" {
+            continue
+        }
+        let full = ns.infra.join_path(ext_root, e.name)
+        if parse_extension_dir(full) is .Some(ext) {
+            if !seen.contains(ext.info.name) {
+                let _ = seen.insert(ext.info.name.clone())
+                out.push(move ext)
+            }
+        }
+    }
+
+    out.sort_by { a, b => a.info.name.cmp(b.info.name) }
+    out
+}
+
+priv fn ext_claims_command(ext: LoadedExtension, norm_cmd: str) -> bool {
+    for c in ext.info.commands {
+        if normalize_cmd_key(c) == norm_cmd {
+            return true
+        }
+    }
+    false
+}
+
+priv fn exit_i32_to_u8(code: i32) -> u8 {
+    if code <= 0 {
+        return 0u8
+    }
+    if code >= 255 {
+        return 255u8
+    }
+    code.to_u8()
+}
+
+pub layer ExtensionHostLive: ns.core.ports.ExtensionHost needs {
+    std.sys.Fs,
+    ns.core.ports.SettingsStore,
+    ns.core.ports.PackageManager,
+    ns.core.ports.ProcessRunner,
+    ns.core.progress.ProgressSink,
+} {
+    fn list_extensions() -> Vec<ns.core.ports.ExtensionInfo> fails { ns.core.error.CliError } {
+        let prof = ns.core.ports.SettingsStore.profile_dir()?
+        let ext_root = ns.infra.join_path(prof, "extensions")
+        let loaded = scan_loaded_extensions(ext_root)?
+        let out: Vec<ns.core.ports.ExtensionInfo> = []
+        for ext in loaded {
+            out.push(ext.info.clone())
+        }
+        out
+    }
+
+    fn install_extension(name: str) fails { ns.core.error.CliError } {
+        let trimmed = name.trim()
+        if trimmed.is_empty() {
+            fail ns.core.error.usage("extension install requires a package name")
+        }
+        let prof = ns.core.ports.SettingsStore.profile_dir()?
+        let ext_root = ns.infra.join_path(prof, "extensions")
+        let pkg_json = ns.infra.join_path(ext_root, "package.json")
+        if !ns.infra.is_file(pkg_json) {
+            ns.infra.write_text_atomic(pkg_json, "{\n  \"name\": \"nativescript-cli-extensions\",\n  \"private\": true\n}\n")?
+        }
+        let pm = ns.core.ports.PackageManager.resolve_kind(.None, .None)?
+        ns.core.ports.PackageManager.add_packages(ext_root, pm, [trimmed], ns.core.ports.InstallOptions {})?
+    }
+
+    fn uninstall_extension(name: str) fails { ns.core.error.CliError } {
+        let trimmed = name.trim()
+        if trimmed.is_empty() {
+            fail ns.core.error.usage("extension uninstall requires a package name")
+        }
+        let prof = ns.core.ports.SettingsStore.profile_dir()?
+        let ext_root = ns.infra.join_path(prof, "extensions")
+        let direct_dir = ns.infra.join_path(ext_root, trimmed)
+        if ns.infra.is_dir(direct_dir) {
+            try {
+                std.sys.Fs.remove_tree(direct_dir)?
+            } catch {
+                e => fail ns.infra.io_to_cli(direct_dir, e)
+            }
+            ns.core.progress.ProgressSink.emit(.LogLine {
+                source: "extensions",
+                level: .Info,
+                text: "Removed standalone extension $trimmed",
+            })
+            return
+        }
+        let pm = ns.core.ports.PackageManager.resolve_kind(.None, .None)?
+        ns.core.ports.PackageManager.remove_packages(ext_root, pm, [trimmed])?
+    }
+
+    fn dispatch_extension(
+        command_id: str,
+        args: Vec<str>,
+        project_dir: Option<str>,
+    ) -> Option<u8> fails { ns.core.error.CliError } {
+        let prof = ns.core.ports.SettingsStore.profile_dir()?
+        let ext_root = ns.infra.join_path(prof, "extensions")
+        let loaded = scan_loaded_extensions(ext_root)?
+        let norm_cmd = normalize_cmd_key(command_id)
+
+        let matches: Vec<LoadedExtension> = []
+        for ext in loaded {
+            if ext_claims_command(ext, norm_cmd) {
+                matches.push(ext.clone())
+            }
+        }
+        if matches.is_empty() {
+            return .None
+        }
+        if matches.len() > 1 {
+            let names: Vec<str> = []
+            for m in matches {
+                names.push(m.info.name.clone())
+            }
+            let joined = std.text.join(names, ", ")
+            fail ns.core.error.CliError.new(
+                .ExtensionError,
+                "NS_EXTENSION_CONFLICT",
+                "Multiple extensions register command '$command_id': $joined",
+            )
+        }
+
+        let target = matches[0].clone()
+        let env_map: Map<str, str> = Map.new()
+        env_map.insert("NS_EXTENSION_COMMAND", command_id.clone())
+        env_map.insert("NS_CLI_VERSION", ns.core.model.CLI_VERSION.clone())
+        if project_dir is .Some(pd) {
+            env_map.insert("NS_PROJECT_DIR", pd.clone())
+        }
+
+        if target.blood_binary is .Some(bin_rel) {
+            let bin_path = if std.path.is_abs_in(std.path.host_flavor(), bin_rel) {
+                bin_rel.clone()
+            } else {
+                ns.infra.join_path(target.info.install_dir, bin_rel)
+            }
+            let resolved_bin = if (std.os.target() is .Windows) && !ns.infra.is_file(bin_path) && ns.infra.is_file("$bin_path.exe") {
+                "$bin_path.exe"
+            } else {
+                bin_path
+            }
+            let bin_args: Vec<str> = [command_id.clone()]
+            for a in args {
+                bin_args.push(a.clone())
+            }
+            let spec = ns.core.ports.ProcessSpec {
+                program: resolved_bin,
+                args: bin_args,
+                cwd: project_dir.clone(),
+                env: env_map,
+                stream_tag: .Some(target.info.name.clone()),
+            }
+            let code = ns.core.ports.ProcessRunner.run_streaming(spec)?
+            return .Some(exit_i32_to_u8(code))
+        }
+
+        // Legacy Node extension (`node_map` or `node_legacy`)
+        let script_rel = match target.command_scripts.get_view(norm_cmd) {
+            .Some(s) => s.to_owned()
+            .None => target.default_entry.clone() ?? "index.js"
+        }
+        let script_path = if std.path.is_abs_in(std.path.host_flavor(), script_rel) {
+            script_rel
+        } else {
+            ns.infra.join_path(target.info.install_dir, script_rel)
+        }
+        let node_args: Vec<str> = ["-e", NODE_EXT_SHIM, "--", script_path, command_id.clone()]
+        for a in args {
+            node_args.push(a.clone())
+        }
+        let spec = ns.core.ports.ProcessSpec {
+            program: "node",
+            args: node_args,
+            cwd: project_dir.clone(),
+            env: env_map,
+            stream_tag: .Some(target.info.name.clone()),
+        }
+        let code = ns.core.ports.ProcessRunner.run_streaming(spec)?
+        .Some(exit_i32_to_u8(code))
+    }
+}

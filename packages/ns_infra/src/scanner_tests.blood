@@ -1,0 +1,147 @@
+namespace ns.infra.scanner_tests
+
+test "ProjectScannerLive finds project root upward and detects framework priority order" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.scanner.ProjectScannerLive,
+    } {
+        std.sys.Fs.make_dir_all("/ws/myapp/src/app/pages")?
+        std.sys.Fs.make_dir_all("/ws/myapp/platforms/android")?
+        std.sys.Fs.make_dir_all("/ws/myapp/node_modules/@nativescript/core")?
+        std.sys.Fs.make_dir_all("/ws/myapp/node_modules/@nativescript/android")?
+        std.sys.Fs.make_dir_all("/ws/myapp/node_modules/@nativescript/webpack")?
+        std.sys.Fs.make_dir_all("/ws/myapp/node_modules/nativescript")?
+
+        std.sys.write_text(
+            "/ws/myapp/package.json",
+            "{\"name\":\"my-ng-app\",\"version\":\"1.2.3\",\"dependencies\":{\"@nativescript/core\":\"^8.9.0\",\"@nativescript/angular\":\"^19.0.0\"},\"devDependencies\":{\"@nativescript/android\":\"8.9.1\",\"@nativescript/webpack\":\"5.0.22\",\"@nativescript/windows\":\"0.1.0\"}}",
+        )?
+        std.sys.write_text(
+            "/ws/myapp/nativescript.config.ts",
+            "export default { id: 'org.acme.ng', appPath: 'src', windows: {} };\n",
+        )?
+        std.sys.write_text("/ws/myapp/node_modules/@nativescript/core/package.json", "{\"name\":\"@nativescript/core\",\"version\":\"8.9.4\"}")?
+        std.sys.write_text("/ws/myapp/node_modules/@nativescript/android/package.json", "{\"name\":\"@nativescript/android\",\"version\":\"8.9.1\"}")?
+        std.sys.write_text("/ws/myapp/node_modules/@nativescript/webpack/package.json", "{\"name\":\"@nativescript/webpack\",\"version\":\"5.0.22\"}")?
+        std.sys.write_text("/ws/myapp/node_modules/nativescript/package.json", "{\"name\":\"nativescript\",\"version\":\"9.2.2\"}")?
+
+        let found = ns.core.ports.ProjectScanner.find_project_root("/ws/myapp/src/app/pages")?
+        assert found.is_some()
+        if found is .Some(root) {
+            assert ns.infra.normalize_slashes(root).ends_with("/ws/myapp")
+        }
+
+        assert ns.core.ports.ProjectScanner.find_project_root("/unrelated/dir")? == .None
+
+        let snap = ns.core.ports.ProjectScanner.inspect_project("/ws/myapp", .None)?
+        assert snap.name == "my-ng-app"
+        assert snap.version == "1.2.3"
+        assert snap.framework == .Angular
+        assert snap.core_version == .Some("8.9.4")
+        assert snap.bundler_version == .Some("5.0.22")
+        assert snap.local_cli_version == .Some("9.2.2")
+        assert snap.platforms.len() == 2
+        assert snap.platforms[0].platform == .Android
+        assert snap.platforms[0].prepared
+        assert snap.platforms[1].platform == .Custom("windows")
+
+        // Verify remaining framework detection priority: Vue -> React -> Svelte -> Solid -> TS -> JS
+        let empty: Map<str, str> = Map.new()
+        let vue_deps: Map<str, str> = Map.new()
+        vue_deps.insert("nativescript-vue", "3.0.0")
+        vue_deps.insert("react", "18.0.0")
+        assert ns.infra.scanner.detect_framework("/ws/myapp", vue_deps, empty) == .Vue
+
+        let react_deps: Map<str, str> = Map.new()
+        react_deps.insert("react-nativescript", "1.0.0")
+        assert ns.infra.scanner.detect_framework("/ws/myapp", react_deps, empty) == .React
+
+        let svelte_deps: Map<str, str> = Map.new()
+        svelte_deps.insert("@nativescript-community/svelte-native", "1.0.0")
+        assert ns.infra.scanner.detect_framework("/ws/myapp", svelte_deps, empty) == .Svelte
+
+        let solid_deps: Map<str, str> = Map.new()
+        solid_deps.insert("solid-js", "1.8.0")
+        assert ns.infra.scanner.detect_framework("/ws/myapp", solid_deps, empty) == .Solid
+
+        let ts_dev: Map<str, str> = Map.new()
+        ts_dev.insert("typescript", "5.5.0")
+        assert ns.infra.scanner.detect_framework("/ws/myapp", empty, ts_dev) == .TypeScript
+
+        std.sys.Fs.make_dir_all("/js-only")?
+        assert ns.infra.scanner.detect_framework("/js-only", empty, empty) == .JavaScript
+    }
+}
+
+test "ProjectScannerLive scans plugin graph transitively and resolves clean_targets" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.scanner.ProjectScannerLive,
+    } {
+        std.sys.Fs.make_dir_all("/pproj/node_modules/@nativescript/core/platforms/android")?
+        std.sys.Fs.make_dir_all("/pproj/node_modules/@acme/plugin-a/platforms/ios")?
+        std.sys.Fs.make_dir_all("/pproj/node_modules/@acme/plugin-b/platforms/android")?
+        std.sys.Fs.make_dir_all("/pproj/node_modules/ignored-plugin/platforms/android")?
+
+        std.sys.write_text(
+            "/pproj/package.json",
+            "{\"name\":\"plug-app\",\"dependencies\":{\"@nativescript/core\":\"8.9.0\",\"@acme/plugin-a\":\"1.0.0\",\"ignored-plugin\":\"1.0.0\"}}",
+        )?
+        std.sys.write_text(
+            "/pproj/node_modules/@nativescript/core/package.json",
+            "{\"name\":\"@nativescript/core\",\"version\":\"8.9.0\",\"nativescript\":{\"platforms\":{\"android\":\"8.9.0\"}}}",
+        )?
+        std.sys.write_text(
+            "/pproj/node_modules/@acme/plugin-a/package.json",
+            "{\"name\":\"@acme/plugin-a\",\"version\":\"1.0.0\",\"nativescript\":{\"platforms\":{\"ios\":\"8.9.0\"}},\"dependencies\":{\"@acme/plugin-b\":\"2.0.0\"}}",
+        )?
+        std.sys.write_text(
+            "/pproj/node_modules/@acme/plugin-b/package.json",
+            "{\"name\":\"@acme/plugin-b\",\"version\":\"2.0.0\",\"nativescript\":{\"platforms\":{\"android\":\"8.9.0\"}}}",
+        )?
+        std.sys.write_text(
+            "/pproj/node_modules/ignored-plugin/package.json",
+            "{\"name\":\"ignored-plugin\",\"version\":\"1.0.0\",\"nativescript\":{\"platforms\":{\"android\":\"8.9.0\"}}}",
+        )?
+
+        let cfg = ns.core.config.NativeScriptConfig {
+            id: "org.plug",
+            ignored_native_dependencies: ["ignored-plugin"],
+            cli: ns.core.config.CliConfigSection {
+                additional_paths_to_clean: .Some([".ns-vite-build", "platforms"]),
+            },
+        }
+        let report = ns.core.ports.ProjectScanner.scan_plugins("/pproj", cfg.clone())?
+        // @nativescript/core first, then plugin-b before plugin-a (topological order!)
+        assert report.included.len() == 3
+        assert report.included[0].name == "@nativescript/core"
+        assert report.included[1].name == "@acme/plugin-b"
+        assert report.included[2].name == "@acme/plugin-a"
+        assert report.excluded_by_config.len() == 1
+        assert report.excluded_by_config[0].name == "ignored-plugin"
+
+        // clean_targets deduplicates `platforms` while adding `.ns-vite-build`
+        let targets = ns.core.ports.ProjectScanner.clean_targets("/pproj", cfg)?
+        assert targets.len() == 4
+
+        // scan_fonts delegates to fonts.scan_fonts_dir (empty when no fonts dir)
+        let fonts = ns.core.ports.ProjectScanner.scan_fonts("/pproj", "app")?
+        assert fonts.is_empty()
+    }
+}

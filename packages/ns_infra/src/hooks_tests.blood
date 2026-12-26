@@ -1,0 +1,128 @@
+namespace ns.infra.hooks_tests
+
+test "HookRunnerLive lists, runs, skips on no_hooks, and installs plugin hooks" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(false),
+    } {
+        std.sys.Fs.make_dir_all("/hproj/hooks/after-prepare")?
+        std.sys.Fs.make_dir_all("/hproj/scripts")?
+        std.sys.write_text("/hproj/hooks/after-prepare/01-custom.js", "module.exports = () => {};\n")?
+        std.sys.write_text("/hproj/scripts/inline.sh", "#!/bin/sh\necho hi\n")?
+        std.sys.write_text(
+            "/hproj/nativescript.config.ts",
+            "export default { id: 'org.hooks', hooks: [{ type: 'before-prepare', script: 'scripts/inline.sh' }] };\n",
+        )?
+
+        let listed = ns.core.ports.HookRunner.list_hooks("/hproj")?
+        assert listed.len() == 2
+        assert listed[0].hook_type == "after-prepare"
+        assert listed[0].source == "project_dir"
+        assert listed[0].sha256.len() == 64
+        assert listed[1].hook_type == "before-prepare"
+        assert listed[1].source == "config_inline"
+
+        ns.core.ports.HookRunner.run_hook("/hproj", "after-prepare", "{\"platform\":\"android\"}")?
+        ns.core.ports.HookRunner.run_hook("/hproj", "before-prepare", "{}")?
+
+        // Install plugin hooks from node_modules/@acme/ns-plugin/hooks/after-prepare/
+        std.sys.Fs.make_dir_all("/hproj/node_modules/@acme/ns-plugin/hooks/after-prepare")?
+        std.sys.write_text(
+            "/hproj/node_modules/@acme/ns-plugin/package.json",
+            "{\"name\":\"@acme/ns-plugin\",\"version\":\"1.0.0\",\"nativescript\":{\"platforms\":{\"android\":\"8.0.0\"}}}",
+        )?
+        std.sys.write_text(
+            "/hproj/node_modules/@acme/ns-plugin/hooks/after-prepare/setup.js",
+            "module.exports = () => {};\n",
+        )?
+
+        ns.core.ports.HookRunner.install_plugin_hooks("/hproj")?
+        let after_install = ns.core.ports.HookRunner.list_hooks("/hproj")?
+        assert after_install.len() == 3
+    }
+
+    let ran_ok = std.sync.Shared.with_mutex(shared_proc, |mut st| {
+        if st.calls.len() != 2 { return false }
+        let c0 = st.calls[0].program == "node"
+            && st.calls[0].env.contains("TNS-HOOK_FULL_PATH")
+            && st.calls[0].env.contains("TNS-VERSION")
+        let c1 = st.calls[1].program == "sh"
+        c0 && c1
+    })
+    assert ran_ok
+
+    // Verify no_hooks = true skips execution completely
+    let skip_state = ns.infra.process.FakeProcessState.new()
+    let skip_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move skip_state)
+    defer std.sync.Shared.release_mutex(move skip_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(skip_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(true),
+    } {
+        std.sys.Fs.make_dir_all("/noproj/hooks/after-prepare")?
+        std.sys.write_text("/noproj/hooks/after-prepare/run.js", "module.exports = () => {};\n")?
+        ns.core.ports.HookRunner.run_hook("/noproj", "after-prepare", "{}")?
+    }
+    assert std.sync.Shared.with_mutex(skip_proc, |mut st| st.calls.len()) == 0
+}
+
+test "HookRunnerLive lock_hooks and verify_hooks detect matched, mismatched, missing, and unlocked" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(false),
+    } {
+        std.sys.Fs.make_dir_all("/lockproj/hooks/after-prepare")?
+        std.sys.write_text("/lockproj/hooks/after-prepare/a.js", "console.log('a');\n")?
+        std.sys.write_text("/lockproj/hooks/after-prepare/b.js", "console.log('b');\n")?
+
+        // Before locking: both are unlocked
+        let pre = ns.core.ports.HookRunner.verify_hooks("/lockproj")?
+        assert !pre.ok
+        assert pre.unlocked.len() == 2
+
+        // Lock hooks
+        let locked_count = ns.core.ports.HookRunner.lock_hooks("/lockproj")?
+        assert locked_count == 2
+
+        // Clean verification
+        let clean = ns.core.ports.HookRunner.verify_hooks("/lockproj")?
+        assert clean.ok
+        assert clean.matched == 2
+        assert clean.mismatched.is_empty()
+        assert clean.missing.is_empty()
+        assert clean.unlocked.is_empty()
+
+        // Mutate a.js (mismatched), delete b.js (missing), add c.js (unlocked)
+        std.sys.write_text("/lockproj/hooks/after-prepare/a.js", "console.log('tampered');\n")?
+        std.sys.Fs.remove("/lockproj/hooks/after-prepare/b.js")?
+        std.sys.write_text("/lockproj/hooks/after-prepare/c.js", "console.log('new');\n")?
+
+        let dirty = ns.core.ports.HookRunner.verify_hooks("/lockproj")?
+        assert !dirty.ok
+        assert dirty.matched == 0
+        assert dirty.mismatched.len() == 1
+        assert dirty.missing.len() == 1
+        assert dirty.unlocked.len() == 1
+    }
+}

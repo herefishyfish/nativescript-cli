@@ -1,0 +1,197 @@
+namespace ns.infra.config_loader_tests
+
+test "ConfigLoaderLive loads static TS config natively with zero Node invocations" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+    } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/package.json", "{\"name\":\"demo-app\",\"version\":\"1.0.0\"}")?
+        std.sys.write_text(
+            "/proj/nativescript.config.ts",
+            "import { NativeScriptConfig } from '@nativescript/core';\nexport default {\n  id: 'org.nativescript.demo',\n  appPath: 'src',\n  bundler: 'vite',\n  android: { v8Flags: '--expose_gc', markingMode: 'none' },\n} as NativeScriptConfig;\n",
+        )?
+
+        let cfg = ns.core.ports.ConfigLoader.load_project_config(
+            "/proj",
+            ns.core.config.ConfigEnv { project_dir: "/proj" },
+            .None,
+        )?
+        assert cfg.id == "org.nativescript.demo"
+        assert cfg.app_path == "src"
+        assert cfg.bundler == "vite"
+        assert cfg.project_name == "demo-app"
+        assert cfg.android.v8_flags == .Some("--expose_gc")
+        assert cfg.source_kind is .NativeStaticTs
+    }
+
+    let calls = std.sync.Shared.with_mutex(shared_proc, |mut st| st.calls.len())
+    assert calls == 0
+}
+
+test "ConfigLoaderLive honors discovery precedence and legacy nsconfig + package.json fallback" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+    } {
+        std.sys.Fs.make_dir_all("/legacy/app")?
+        std.sys.write_text(
+            "/legacy/package.json",
+            "{\"name\":\"legacy-app\",\"nativescript\":{\"id\":\"org.legacy.root\",\"android\":{\"codeCache\":true}}}",
+        )?
+        std.sys.write_text(
+            "/legacy/nsconfig.json",
+            "{\"appPath\":\"app\",\"appResourcesPath\":\"App_Resources\",\"bundler\":\"webpack\"}",
+        )?
+        std.sys.write_text(
+            "/legacy/app/package.json",
+            "{\"main\":\"app.js\"}",
+        )?
+
+        let cfg = ns.core.ports.ConfigLoader.load_project_config(
+            "/legacy",
+            ns.core.config.ConfigEnv { project_dir: "/legacy" },
+            .None,
+        )?
+        assert cfg.id == "org.legacy.root"
+        assert cfg.main == .Some("app.js")
+        assert cfg.android.code_cache == .Some(true)
+        assert cfg.source_kind is .LegacyNsConfigJson
+
+        // Explicit --config override beats nativescript.config.ts
+        std.sys.write_text("/legacy/nativescript.config.ts", "export default { id: 'org.default' };")?
+        std.sys.write_text("/legacy/custom.config.js", "module.exports = { id: 'org.override', bundler: 'rspack' };")?
+
+        let over = ns.core.ports.ConfigLoader.load_project_config(
+            "/legacy",
+            ns.core.config.ConfigEnv { project_dir: "/legacy" },
+            .Some("custom.config.js"),
+        )?
+        assert over.id == "org.override"
+        assert over.bundler == "rspack"
+
+        // NATIVESCRIPT_CONFIG_NAME=false falls through to nativescript.config.ts
+        std.sys.Env.Test.set("NATIVESCRIPT_CONFIG_NAME", "false")
+        let fallthrough = ns.core.ports.ConfigLoader.load_project_config(
+            "/legacy",
+            ns.core.config.ConfigEnv { project_dir: "/legacy" },
+            .None,
+        )?
+        assert fallthrough.id == "org.default"
+    }
+}
+
+test "ConfigLoaderLive falls back to Node evaluator for dynamic callback configs with ConfigEnv.is_test" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    fake_state.on_program(
+        "node",
+        ns.core.ports.ProcessOutput {
+            exit_code: 0,
+            stdout: "user log noise\n__NS_CFG_JSON__:{\"id\":\"org.dynamic.app\",\"appPath\":\"src\",\"android\":{\"forceLog\":true}}",
+            stderr: "",
+        },
+    )
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+    } {
+        std.sys.Fs.make_dir_all("/dyn")?
+        std.sys.write_text(
+            "/dyn/nativescript.config.ts",
+            "import { defineConfig } from 'nativescript';\nexport default defineConfig((env) => ({ id: env.test ? 'org.dynamic.test' : 'org.dynamic.app' }));\n",
+        )?
+
+        let cfg = ns.core.ports.ConfigLoader.load_project_config(
+            "/dyn",
+            ns.core.config.ConfigEnv {
+                command: .Some("test"),
+                platform: .Some("android"),
+                release: true,
+                is_test: true,
+                project_dir: "/dyn",
+            },
+            .None,
+        )?
+        assert cfg.id == "org.dynamic.app"
+        assert cfg.app_path == "src"
+        assert cfg.android.force_log == .Some(true)
+        assert cfg.source_kind is .NodeDynamicEval
+    }
+
+    let env_json = std.sync.Shared.with_mutex(shared_proc, |mut st| {
+        assert st.calls.len() == 1
+        assert st.calls[0].program == "node"
+        match st.calls[0].env.get_view("NATIVESCRIPT_CONFIG_ENV") {
+            .Some(v) => v.to_owned()
+            .None => ""
+        }
+    })
+    assert env_json.contains("\"test\":true")
+    assert env_json.contains("\"release\":true")
+}
+
+test "ConfigLoaderLive set_config_value updates static configs and rejects callback configs" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+    } {
+        std.sys.Fs.make_dir_all("/edit")?
+        std.sys.write_text(
+            "/edit/nativescript.config.ts",
+            "export default {\n  id: 'org.old.app',\n  android: {\n    markingMode: 'none',\n  },\n};\n",
+        )?
+
+        ns.core.ports.ConfigLoader.set_config_value("/edit", "id", "org.new.app", .None)?
+        ns.core.ports.ConfigLoader.set_config_value("/edit", "android.v8Flags", "--expose_gc", .None)?
+        ns.core.ports.ConfigLoader.set_config_value("/edit", "cli.packageManager", "pnpm", .None)?
+
+        let reloaded = ns.core.ports.ConfigLoader.load_project_config(
+            "/edit",
+            ns.core.config.ConfigEnv { project_dir: "/edit" },
+            .None,
+        )?
+        assert reloaded.id == "org.new.app"
+        assert reloaded.android.v8_flags == .Some("--expose_gc")
+        assert reloaded.android.marking_mode == .Some("none")
+        assert reloaded.cli.package_manager == .Some("pnpm")
+
+        // Dynamic callback config must be rejected cleanly
+        std.sys.Fs.make_dir_all("/cb")?
+        std.sys.write_text(
+            "/cb/nativescript.config.ts",
+            "export default defineConfig((env) => ({ id: 'org.cb' }));\n",
+        )?
+        let res = try ns.core.ports.ConfigLoader.set_config_value("/cb", "id", "org.x", .None)
+        assert res.is_err()
+        if res.err() is .Some(err) {
+            assert err.kind is .ConfigDynamicRequired
+        }
+    }
+}

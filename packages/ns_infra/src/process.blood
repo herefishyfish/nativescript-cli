@@ -1,0 +1,482 @@
+namespace ns.infra.process
+
+// =========================================================================
+// Helpers for Live Process Execution
+// =========================================================================
+
+priv fn exit_to_i32(exit: std.sys.Exit) -> i32 {
+    match exit {
+        .Code { code } => code.to_i64().to_i32()
+        .Signal { number } => 128 + number.to_i64().to_i32()
+        .Unknown => -1
+    }
+}
+
+priv fn process_io_error(program: str, err: std.sys.IoError) -> ns.core.error.CliError {
+    match err.kind {
+        .NotFound => ns.core.error.tool_missing(
+            program,
+            "Ensure '$program' is installed and available on your PATH.",
+        )
+        .TimedOut => ns.core.error.process_failed(program, 124, "command timed out")
+        _ => ns.infra.io_to_cli(program, err)
+    }
+}
+
+priv fn build_merged_env(overrides: Map<str, str>) -> Vec<str> needs { std.sys.Env } {
+    let base_vars = std.sys.Env.vars()
+    let is_win = std.os.target() is .Windows
+    let merged: Map<str, str> = Map.new()
+    let key_lookup: Map<str, str> = Map.new()
+
+    for pair in base_vars {
+        let k = pair.0.clone()
+        let v = pair.1.clone()
+        if is_win {
+            let low = std.text.ascii_lower_str(k)
+            key_lookup.insert(low, k.clone())
+        }
+        merged.insert(k, v)
+    }
+
+    overrides.for_each { k, v =>
+        if is_win {
+            let low = std.text.ascii_lower_str(k)
+            if key_lookup.get_view(low) is .Some(existing) {
+                let _ = merged.remove(existing.to_owned())
+            }
+            key_lookup.insert(low, k.clone())
+        }
+        merged.insert(k.clone(), v.clone())
+    }
+
+    let out: Vec<str> = []
+    merged.for_each { k, v =>
+        out.push("$k=$v")
+    }
+    out
+}
+
+priv fn build_command(spec: ns.core.ports.ProcessSpec) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(spec.program)
+    for a in spec.args {
+        std.sys.arg(mut cmd, a)
+    }
+    if spec.cwd is .Some(dir) {
+        cmd.cwd = dir.clone()
+    }
+    if spec.timeout_ms is .Some(ms) {
+        cmd.timeout_ns = ms * 1_000_000u64
+    }
+    if spec.inherit_stdio {
+        cmd.stdout = std.sys.Stream.Inherit
+        cmd.stderr = std.sys.Stream.Inherit
+    }
+    if !spec.env.is_empty() {
+        cmd.env = .Some(build_merged_env(spec.env))
+    }
+    cmd
+}
+
+priv fn concise_failure_detail(out: ns.core.ports.ProcessOutput) -> str {
+    let err_t = out.stderr.trim()
+    let raw = if !err_t.is_empty() { err_t } else { out.stdout.trim() }
+    if raw.len() <= 512 {
+        return raw
+    }
+    let cut = raw.floor_char_boundary(512)
+    let v: view str = raw[0..cut]
+    "${v.to_owned()}..."
+}
+
+priv fn flush_stream_lines(
+    mut buf: std.bytes.Bytes,
+    source: str,
+    level: ns.core.progress.ProgressLevel,
+    flush_tail: bool,
+) needs { ns.core.progress.ProgressSink } {
+    loop {
+        let len = buf.len()
+        if len == 0 {
+            break
+        }
+        let nl = std.bytes.find_byte(buf.view_of(), 0, len, '\n')
+        if nl < len {
+            let line_end = if nl > 0 && buf.view_of()[nl - 1] == '\r' { nl - 1 } else { nl }
+            let text = std.text.from_utf8_lossy(buf.view_of()[0..line_end])
+            ns.core.progress.ProgressSink.emit(.LogLine {
+                source: source.clone(),
+                level,
+                text,
+            })
+            buf.consume(nl + 1)
+        } else {
+            if flush_tail {
+                let line_end = if len > 0 && buf.view_of()[len - 1] == '\r' { len - 1 } else { len }
+                let text = std.text.from_utf8_lossy(buf.view_of()[0..line_end])
+                if !text.is_empty() {
+                    ns.core.progress.ProgressSink.emit(.LogLine {
+                        source: source.clone(),
+                        level,
+                        text,
+                    })
+                }
+                buf.clear()
+            }
+            break
+        }
+    }
+}
+
+priv fn emit_text_lines(
+    text: str,
+    source: str,
+    level: ns.core.progress.ProgressLevel,
+) needs { ns.core.progress.ProgressSink } {
+    if text.is_empty() {
+        return
+    }
+    let lines = text.lines()
+    for line in lines {
+        ns.core.progress.ProgressSink.emit(.LogLine {
+            source: source.clone(),
+            level,
+            text: line.clone(),
+        })
+    }
+}
+
+priv fn resolve_which(program: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let trimmed = program.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if std.sys.which(trimmed, std.sys.WhichMode.AllowScripts) is .Some(found) {
+        return .Some(found)
+    }
+
+    // Fallback PATH + PATHEXT scan (also works smoothly with virtual MemFs where POSIX mode bits are 0).
+    let path_var = match std.sys.Env.var("PATH") {
+        .Some(p) => p
+        .None => match std.sys.Env.var("Path") {
+            .Some(p) => p
+            .None => return .None
+        }
+    }
+    let is_win = std.os.target() is .Windows
+    let exts: Vec<str> = [""]
+    if is_win {
+        let pathext = std.sys.Env.var("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD"
+        let raw_exts = pathext.split(";")
+        for e in raw_exts {
+            let te = e.trim()
+            if !te.is_empty() {
+                exts.push(te)
+            }
+        }
+    }
+
+    let dirs = std.path.split_paths(path_var)
+    for d in dirs {
+        if d.is_empty() { continue }
+        for ext in exts {
+            let full = if ext.is_empty() {
+                ns.infra.join_path(d, trimmed)
+            } else {
+                ns.infra.join_path(d, "$trimmed$ext")
+            }
+            if ns.infra.is_file(full) {
+                return .Some(full)
+            }
+        }
+    }
+    .None
+}
+
+// =========================================================================
+// Live Layer: ProcessRunnerLive
+// =========================================================================
+
+pub layer ProcessRunnerLive: ns.core.ports.ProcessRunner needs {
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Fs,
+    ns.core.progress.ProgressSink,
+} {
+    fn run_status(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        let cmd = build_command(spec)
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail process_io_error(spec.program, e)
+        }
+        if out.timed_out {
+            fail ns.core.error.process_failed(spec.program, 124, "command timed out")
+        }
+        ns.core.ports.ProcessOutput {
+            exit_code: exit_to_i32(out.status),
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }
+    }
+
+    fn run(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        let cmd = build_command(spec)
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail process_io_error(spec.program, e)
+        }
+        if out.timed_out {
+            fail ns.core.error.process_failed(spec.program, 124, "command timed out")
+        }
+        let res = ns.core.ports.ProcessOutput {
+            exit_code: exit_to_i32(out.status),
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }
+        if res.exit_code != 0 {
+            fail ns.core.error.process_failed(spec.program, res.exit_code, concise_failure_detail(res))
+        }
+        res
+    }
+
+    fn run_streaming(spec: ns.core.ports.ProcessSpec) -> i32 fails { ns.core.error.CliError } {
+        let cmd = build_command(spec)
+        let child = try {
+            std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        } catch {
+            e => fail process_io_error(spec.program, e)
+        }
+        child.close_stdin()
+
+        let source = match spec.stream_tag {
+            .Some(t) if !t.is_empty() => t.clone()
+            _ => spec.program.clone()
+        }
+        let stdout_buf = std.bytes.Bytes.new()
+        let stderr_buf = std.bytes.Bytes.new()
+        let stdout_eof = false
+        let stderr_eof = false
+
+        while !stdout_eof || !stderr_eof {
+            if !stdout_eof {
+                match try child.read_stdout_within(mut stdout_buf, 20_000_000u64) {
+                    .Ok(n) => {
+                        if n == 0 {
+                            stdout_eof = true
+                        } else {
+                            flush_stream_lines(mut stdout_buf, source, .Info, false)
+                        }
+                    }
+                    .Err(e) => {
+                        if !(e.kind is .TimedOut | .WouldBlock) {
+                            std.sys.IoChild.abort(move child)
+                            fail process_io_error(spec.program, e)
+                        }
+                    }
+                }
+            }
+            if !stderr_eof {
+                match try child.read_stderr_within(mut stderr_buf, 20_000_000u64) {
+                    .Ok(n) => {
+                        if n == 0 {
+                            stderr_eof = true
+                        } else {
+                            flush_stream_lines(mut stderr_buf, source, .Warn, false)
+                        }
+                    }
+                    .Err(e) => {
+                        if !(e.kind is .TimedOut | .WouldBlock) {
+                            std.sys.IoChild.abort(move child)
+                            fail process_io_error(spec.program, e)
+                        }
+                    }
+                }
+            }
+        }
+
+        flush_stream_lines(mut stdout_buf, source, .Info, true)
+        flush_stream_lines(mut stderr_buf, source, .Warn, true)
+
+        let exit = try {
+            child.wait()?
+        } catch {
+            e => fail process_io_error(spec.program, e)
+        }
+        exit_to_i32(exit)
+    }
+
+    fn which(program: str) -> Option<str> {
+        resolve_which(program)
+    }
+}
+
+// =========================================================================
+// Fake Layer: ProcessRunnerFake (Shared<Mutex<FakeProcessState>>)
+// =========================================================================
+
+@derive(Eq, Show)
+pub struct FakeProcessRule {
+    pub program: str
+    pub arg_contains: Option<str> = .None
+    pub output: ns.core.ports.ProcessOutput = ns.core.ports.ProcessOutput { exit_code: 0, stdout: "", stderr: "" }
+    pub fail_error: Option<ns.core.error.CliError> = .None
+    pub once: bool = false
+    pub used: bool = false
+}
+
+@derive(Eq, Show)
+pub struct FakeProcessState {
+    pub calls: Vec<ns.core.ports.ProcessSpec> = []
+    pub rules: Vec<FakeProcessRule> = []
+    pub which_map: Map<str, str> = Map.new()
+    pub default_output: ns.core.ports.ProcessOutput = ns.core.ports.ProcessOutput {
+        exit_code: 0,
+        stdout: "",
+        stderr: "",
+    }
+}
+
+pub fn FakeProcessState.new() -> FakeProcessState {
+    FakeProcessState {}
+}
+
+pub fn FakeProcessState.on_program(
+    mut s: FakeProcessState,
+    program: str,
+    output: ns.core.ports.ProcessOutput,
+) {
+    s.rules.push(FakeProcessRule { program: program.clone(), output: output.clone() })
+}
+
+pub fn FakeProcessState.on_cmd(
+    mut s: FakeProcessState,
+    program: str,
+    arg_contains: str,
+    output: ns.core.ports.ProcessOutput,
+) {
+    s.rules.push(FakeProcessRule {
+        program: program.clone(),
+        arg_contains: .Some(arg_contains.clone()),
+        output: output.clone(),
+    })
+}
+
+pub fn FakeProcessState.on_error(
+    mut s: FakeProcessState,
+    program: str,
+    err: ns.core.error.CliError,
+) {
+    s.rules.push(FakeProcessRule {
+        program: program.clone(),
+        fail_error: .Some(err.clone()),
+    })
+}
+
+pub fn FakeProcessState.on_cmd_once(
+    mut s: FakeProcessState,
+    program: str,
+    arg_contains: str,
+    output: ns.core.ports.ProcessOutput,
+) {
+    s.rules.push(FakeProcessRule {
+        program: program.clone(),
+        arg_contains: .Some(arg_contains.clone()),
+        output: output.clone(),
+        once: true,
+    })
+}
+
+pub fn FakeProcessState.set_default(
+    mut s: FakeProcessState,
+    output: ns.core.ports.ProcessOutput,
+) {
+    s.default_output = output.clone()
+}
+
+pub fn FakeProcessState.on_which(mut s: FakeProcessState, program: str, resolved: str) {
+    s.which_map.insert(program.clone(), resolved.clone())
+}
+
+priv fn fake_eval_spec(
+    mut state: FakeProcessState,
+    spec: ns.core.ports.ProcessSpec,
+) -> Result<ns.core.ports.ProcessOutput, ns.core.error.CliError> {
+    state.calls.push(spec.clone())
+    let joined_args = std.text.join(spec.args, " ")
+    for i in 0..state.rules.len() {
+        let rule = state.rules[i].clone()
+        if rule.once && rule.used {
+            continue
+        }
+        let prog_ok = rule.program == "*" || rule.program == spec.program
+        if !prog_ok {
+            continue
+        }
+        let arg_ok = match rule.arg_contains {
+            .None => true
+            .Some(needle) => joined_args.contains(needle)
+        }
+        if !arg_ok {
+            continue
+        }
+        if rule.once {
+            state.rules[i].used = true
+        }
+        if rule.fail_error is .Some(err) {
+            return .Err(err.clone())
+        }
+        return .Ok(rule.output.clone())
+    }
+    .Ok(state.default_output.clone())
+}
+
+pub layer ProcessRunnerFake(
+    state: view std.sync.Shared<std.sync.Mutex<FakeProcessState>>,
+): ns.core.ports.ProcessRunner needs { ns.core.progress.ProgressSink } {
+    fn run_status(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        let res = std.sync.Shared.with_mutex(state, |mut st| fake_eval_spec(mut st, spec))
+        match res {
+            .Ok(out) => out
+            .Err(e) => fail e
+        }
+    }
+
+    fn run(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        let res = std.sync.Shared.with_mutex(state, |mut st| fake_eval_spec(mut st, spec))
+        match res {
+            .Ok(out) => {
+                if out.exit_code != 0 {
+                    fail ns.core.error.process_failed(spec.program, out.exit_code, concise_failure_detail(out))
+                }
+                out
+            }
+            .Err(e) => fail e
+        }
+    }
+
+    fn run_streaming(spec: ns.core.ports.ProcessSpec) -> i32 fails { ns.core.error.CliError } {
+        let res = std.sync.Shared.with_mutex(state, |mut st| fake_eval_spec(mut st, spec))
+        let out = match res {
+            .Ok(o) => o
+            .Err(e) => fail e
+        }
+        let source = match spec.stream_tag {
+            .Some(t) if !t.is_empty() => t.clone()
+            _ => spec.program.clone()
+        }
+        emit_text_lines(out.stdout, source, .Info)
+        emit_text_lines(out.stderr, source, .Warn)
+        out.exit_code
+    }
+
+    fn which(program: str) -> Option<str> {
+        std.sync.Shared.with_mutex(state, |mut st| {
+            match st.which_map.get_view(program) {
+                .Some(p) => .Some(p.to_owned())
+                .None => .None
+            }
+        })
+    }
+}

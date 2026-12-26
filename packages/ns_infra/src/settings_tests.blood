@@ -1,0 +1,64 @@
+namespace ns.infra.settings_tests
+
+test "SettingsStoreLive honors --profile-dir override and atomically stores settings, pm, and proxy" {
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.infra.settings.SettingsStoreLive(.Some("/custom-profile")),
+    } {
+        assert ns.core.ports.SettingsStore.profile_dir()? == "/custom-profile"
+
+        // User settings CRUD
+        assert ns.core.ports.SettingsStore.get_setting("analytics")? == .None
+        ns.core.ports.SettingsStore.set_setting("analytics", "false")?
+        ns.core.ports.SettingsStore.set_setting("theme", "dark")?
+        assert ns.core.ports.SettingsStore.get_setting("analytics")? == .Some("false")
+        assert ns.core.ports.SettingsStore.get_setting("theme")? == .Some("dark")
+
+        ns.core.ports.SettingsStore.delete_setting("analytics")?
+        assert ns.core.ports.SettingsStore.get_setting("analytics")? == .None
+        assert ns.core.ports.SettingsStore.get_setting("theme")? == .Some("dark")
+
+        // Package manager store
+        assert ns.core.ports.SettingsStore.get_package_manager()? == .None
+        ns.core.ports.SettingsStore.set_package_manager(.Pnpm)?
+        assert ns.core.ports.SettingsStore.get_package_manager()? == .Some(.Pnpm)
+
+        // Proxy store + clear
+        assert ns.core.ports.SettingsStore.get_proxy()? == .None
+        let proxy = ns.core.ports.ProxySettings {
+            url: "http://proxy.corp.local:8080",
+            username: .Some("alice"),
+            password: .Some("secret"),
+            insecure: true,
+        }
+        ns.core.ports.SettingsStore.set_proxy(proxy)?
+        assert ns.core.ports.SettingsStore.get_proxy()? == .Some(proxy)
+
+        ns.core.ports.SettingsStore.clear_proxy()?
+        assert ns.core.ports.SettingsStore.get_proxy()? == .None
+    }
+}
+
+test "SettingsStoreLive resolves platform profile dir and legacy user-settings packageManager fallback" {
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.infra.settings.SettingsStoreLive(.None),
+    } {
+        if std.os.target() is .Windows {
+            std.sys.Env.Test.set("APPDATA", "C:\\Users\\Dev\\AppData\\Roaming")
+            let pdir = ns.core.ports.SettingsStore.profile_dir()?
+            assert pdir.ends_with(".nativescript-cli")
+            assert pdir.contains("Roaming")
+        } else {
+            std.sys.Env.Test.set("HOME", "/home/dev")
+            let pdir = ns.core.ports.SettingsStore.profile_dir()?
+            assert pdir == "/home/dev/.local/share/.nativescript-cli"
+        }
+
+        // Legacy fallback in user-settings.json
+        ns.core.ports.SettingsStore.set_setting("packageManager", "yarn")?
+        assert ns.core.ports.SettingsStore.get_package_manager()? == .Some(.Yarn)
+    }
+}

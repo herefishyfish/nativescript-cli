@@ -1,0 +1,372 @@
+namespace ns.infra.fonts
+
+// =========================================================================
+// Pure Blood Binary TrueType / OpenType (sfnt) `name` + `OS/2` Table Parser
+// =========================================================================
+
+priv const TAG_OTTO: u32 = 0x4F54544Fu32 // "OTTO" (OpenType CFF)
+priv const TAG_TTF1: u32 = 0x00010000u32 // TrueType 1.0
+priv const TAG_TRUE: u32 = 0x74727565u32 // "true" (Apple TrueType)
+priv const TAG_NAME: u32 = 0x6E616D65u32 // "name"
+priv const TAG_OS2: u32 = 0x4F532F32u32  // "OS/2"
+
+priv fn decode_utf16_be(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        let hi = raw[i].to_u64()
+        let lo = raw[i + 1].to_u64()
+        let code = (hi << 8) | lo
+        i += 2
+        if code == 0 {
+            continue
+        }
+        // Handle UTF-16 surrogate pair
+        if code >= 0xD800 && code <= 0xDBFF && i + 1 < raw.len() {
+            let lo_hi = raw[i].to_u64()
+            let lo_lo = raw[i + 1].to_u64()
+            let low = (lo_hi << 8) | lo_lo
+            if low >= 0xDC00 && low <= 0xDFFF {
+                i += 2
+                let cp = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                push_utf8_cp(mut out, cp)
+                continue
+            }
+        }
+        push_utf8_cp(mut out, code)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0x10FFFF {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn decode_mac_roman(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == 0 { continue }
+        if b < 0x80 {
+            out.push_byte(b)
+        } else {
+            // Preserve valid printable ASCII fallback for high Mac Roman bytes
+            out.push_byte('?')
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn infer_weight_from_subfamily(subfamily: str) -> u32 {
+    let low = std.text.ascii_lower_str(subfamily.trim())
+    if low.contains("thin") || low.contains("hairline") { return 100u32 }
+    if low.contains("extralight") || low.contains("extra light") || low.contains("ultralight") || low.contains("ultra light") { return 200u32 }
+    if low.contains("light") { return 300u32 }
+    if low.contains("medium") { return 500u32 }
+    if low.contains("semibold") || low.contains("semi bold") || low.contains("demibold") || low.contains("demi bold") { return 600u32 }
+    if low.contains("extrabold") || low.contains("extra bold") || low.contains("ultrabold") || low.contains("ultra bold") { return 800u32 }
+    if low.contains("black") || low.contains("heavy") { return 900u32 }
+    if low.contains("bold") { return 700u32 }
+    400u32
+}
+
+priv fn strip_font_ext(file_name: str) -> (str, str) {
+    let low = std.text.ascii_lower_str(file_name)
+    if low.ends_with(".otf") && file_name.len() > 4 {
+        let v: view str = file_name[0..file_name.len() - 4]
+        return (v.to_owned(), "otf")
+    }
+    if low.ends_with(".ttf") && file_name.len() > 4 {
+        let v: view str = file_name[0..file_name.len() - 4]
+        return (v.to_owned(), "ttf")
+    }
+    (file_name.clone(), "ttf")
+}
+
+priv fn fallback_family_subfamily(file_name: str) -> (str, str, str) {
+    let stem_fmt = strip_font_ext(file_name)
+    let stem = stem_fmt.0
+    let fmt = stem_fmt.1
+    if (try stem.find("-")).ok() is .Some(idx) {
+        let fam_v: view str = stem[0..idx]
+        let sub_v: view str = stem[idx + 1..stem.len()]
+        let fam = fam_v.to_owned().trim()
+        let sub = sub_v.to_owned().trim()
+        if !fam.is_empty() {
+            return (fam, if sub.is_empty() { "Regular" } else { sub }, fmt)
+        }
+    }
+    if (try stem.find("_")).ok() is .Some(idx) {
+        let fam_v: view str = stem[0..idx]
+        let sub_v: view str = stem[idx + 1..stem.len()]
+        let fam = fam_v.to_owned().trim()
+        let sub = sub_v.to_owned().trim()
+        if !fam.is_empty() {
+            return (fam, if sub.is_empty() { "Regular" } else { sub }, fmt)
+        }
+    }
+    (stem, "Regular", fmt)
+}
+
+priv fn name_priority(platform_id: u16, encoding_id: u16, language_id: u16) -> u8 {
+    // Highest priority: Windows Unicode BMP/full English US
+    if platform_id == 3u16 && (encoding_id == 1u16 || encoding_id == 10u16) {
+        if language_id == 0x0409u16 { return 4u8 }
+        return 3u8
+    }
+    // Unicode platform (UTF-16BE)
+    if platform_id == 0u16 {
+        return 2u8
+    }
+    // Macintosh Roman English
+    if platform_id == 1u16 && encoding_id == 0u16 {
+        return 1u8
+    }
+    0u8
+}
+
+priv fn decode_name_bytes(platform_id: u16, encoding_id: u16, raw: [u8]) -> str {
+    if platform_id == 3u16 || platform_id == 0u16 {
+        return decode_utf16_be(raw)
+    }
+    if platform_id == 1u16 && encoding_id == 0u16 {
+        return decode_mac_roman(raw)
+    }
+    ""
+}
+
+priv fn read_u16_be_at(bytes: [u8], at: u64) -> Option<u16> {
+    if at + 2 > bytes.len() { return .None }
+    let r = std.bytes.Reader.new(bytes[at..at + 2])
+    r.u16_be()
+}
+
+priv fn read_u32_be_at(bytes: [u8], at: u64) -> Option<u32> {
+    if at + 4 > bytes.len() { return .None }
+    let r = std.bytes.Reader.new(bytes[at..at + 4])
+    r.u32_be()
+}
+
+/// Parses TrueType/OpenType binary `sfnt` font bytes (`name` + `OS/2` tables) with safe filename fallback.
+pub fn parse_sfnt_font(bytes: [u8], file_name: str, full_path: str) -> ns.core.ports.FontEntry {
+    let fb = fallback_family_subfamily(file_name)
+    let fallback_family = fb.0
+    let fallback_subfamily = fb.1
+    let fallback_format = fb.2
+
+    if bytes.len() < 12 {
+        return ns.core.ports.FontEntry {
+            file_name: file_name.clone(),
+            full_path: full_path.clone(),
+            font_family: fallback_family,
+            font_subfamily: fallback_subfamily.clone(),
+            css_weight: infer_weight_from_subfamily(fallback_subfamily),
+            format: fallback_format,
+        }
+    }
+
+    let sfnt_version = read_u32_be_at(bytes, 0) ?? 0u32
+    let format = if sfnt_version == TAG_OTTO {
+        "otf"
+    } else if sfnt_version == TAG_TTF1 || sfnt_version == TAG_TRUE {
+        "ttf"
+    } else {
+        return ns.core.ports.FontEntry {
+            file_name: file_name.clone(),
+            full_path: full_path.clone(),
+            font_family: fallback_family,
+            font_subfamily: fallback_subfamily.clone(),
+            css_weight: infer_weight_from_subfamily(fallback_subfamily),
+            format: fallback_format,
+        }
+    }
+
+    let num_tables = (read_u16_be_at(bytes, 4) ?? 0u16).to_u64()
+    let name_offset: u64 = 0
+    let name_len: u64 = 0
+    let os2_offset: u64 = 0
+    let os2_len: u64 = 0
+
+    let dir_off: u64 = 12
+    for i in 0..num_tables {
+        let rec = dir_off + i * 16
+        if rec + 16 > bytes.len() { break }
+        let tag = read_u32_be_at(bytes, rec) ?? 0u32
+        let tbl_off = (read_u32_be_at(bytes, rec + 8) ?? 0u32).to_u64()
+        let tbl_len = (read_u32_be_at(bytes, rec + 12) ?? 0u32).to_u64()
+        if tag == TAG_NAME {
+            name_offset = tbl_off
+            name_len = tbl_len
+        } else if tag == TAG_OS2 {
+            os2_offset = tbl_off
+            os2_len = tbl_len
+        }
+    }
+
+    // Parse OS/2 table usWeightClass (offset +4 inside OS/2)
+    let os2_weight: Option<u32> = .None
+    if os2_len >= 6 && os2_offset + 6 <= bytes.len() {
+        let raw_w = (read_u16_be_at(bytes, os2_offset + 4) ?? 0u16).to_u64()
+        if raw_w >= 1 && raw_w <= 9 {
+            os2_weight = .Some((raw_w * 100).to_u32())
+        } else if raw_w >= 100 && raw_w <= 1000 {
+            os2_weight = .Some(raw_w.to_u32())
+        }
+    }
+
+    // Parse name table: prefer ID 16/17 (typographic family/subfamily), fallback ID 1/2
+    let fam1: str = ""
+    let fam1_prio: u8 = 0
+    let fam16: str = ""
+    let fam16_prio: u8 = 0
+    let sub2: str = ""
+    let sub2_prio: u8 = 0
+    let sub17: str = ""
+    let sub17_prio: u8 = 0
+
+    if name_len >= 6 && name_offset + 6 <= bytes.len() {
+        let count = (read_u16_be_at(bytes, name_offset + 2) ?? 0u16).to_u64()
+        let string_offset = (read_u16_be_at(bytes, name_offset + 4) ?? 0u16).to_u64()
+        let storage_base = name_offset + string_offset
+
+        for i in 0..count {
+            let rec = name_offset + 6 + i * 12
+            if rec + 12 > bytes.len() { break }
+            let platform_id = read_u16_be_at(bytes, rec) ?? 0u16
+            let encoding_id = read_u16_be_at(bytes, rec + 2) ?? 0u16
+            let language_id = read_u16_be_at(bytes, rec + 4) ?? 0u16
+            let name_id = read_u16_be_at(bytes, rec + 6) ?? 0u16
+            let str_len = (read_u16_be_at(bytes, rec + 8) ?? 0u16).to_u64()
+            let str_off = (read_u16_be_at(bytes, rec + 10) ?? 0u16).to_u64()
+
+            if name_id != 1u16 && name_id != 2u16 && name_id != 16u16 && name_id != 17u16 {
+                continue
+            }
+            let prio = name_priority(platform_id, encoding_id, language_id)
+            if prio == 0u8 { continue }
+            let s_start = storage_base + str_off
+            let s_end = s_start + str_len
+            if s_end > bytes.len() || s_start > s_end { continue }
+
+            let decoded = decode_name_bytes(platform_id, encoding_id, bytes[s_start..s_end]).trim()
+            if decoded.is_empty() { continue }
+
+            if name_id == 1u16 && prio > fam1_prio {
+                fam1 = decoded
+                fam1_prio = prio
+            } else if name_id == 16u16 && prio > fam16_prio {
+                fam16 = decoded
+                fam16_prio = prio
+            } else if name_id == 2u16 && prio > sub2_prio {
+                sub2 = decoded
+                sub2_prio = prio
+            } else if name_id == 17u16 && prio > sub17_prio {
+                sub17 = decoded
+                sub17_prio = prio
+            }
+        }
+    }
+
+    let font_family = if !fam16.is_empty() {
+        fam16
+    } else if !fam1.is_empty() {
+        fam1
+    } else {
+        fallback_family
+    }
+
+    let font_subfamily = if !sub17.is_empty() {
+        sub17
+    } else if !sub2.is_empty() {
+        sub2
+    } else {
+        fallback_subfamily
+    }
+
+    let css_weight = match os2_weight {
+        .Some(w) => w
+        .None => infer_weight_from_subfamily(font_subfamily)
+    }
+
+    ns.core.ports.FontEntry {
+        file_name: file_name.clone(),
+        full_path: full_path.clone(),
+        font_family,
+        font_subfamily,
+        css_weight,
+        format,
+    }
+}
+
+priv fn is_font_file(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low.ends_with(".ttf") || low.ends_with(".otf")
+}
+
+priv fn collect_fonts_in_dir(
+    dir: str,
+    depth: u64,
+    mut out: Vec<ns.core.ports.FontEntry>,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if depth > 4 { return }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail ns.infra.io_to_cli(dir, e)
+    }
+    for entry in entries {
+        let full = ns.infra.join_path(dir, entry.name)
+        match entry.kind {
+            .File => {
+                if is_font_file(entry.name) {
+                    let data = try {
+                        std.sys.Fs.read(full)?
+                    } catch {
+                        e => fail ns.infra.io_to_cli(full, e)
+                    }
+                    out.push(parse_sfnt_font(data, entry.name, full))
+                }
+            }
+            .Dir => {
+                if !entry.name.starts_with(".") {
+                    collect_fonts_in_dir(full, depth + 1, mut out)?
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn scan_fonts_dir(project_dir: str, app_path: str) -> Vec<ns.core.ports.FontEntry> needs {
+    std.sys.Fs,
+} fails { ns.core.error.CliError } {
+    let app_dir = if app_path.trim().is_empty() { "app" } else { app_path.trim() }
+    let fonts_dir = ns.infra.join_path(ns.infra.join_path(project_dir, app_dir), "fonts")
+    if !ns.infra.is_dir(fonts_dir) {
+        return []
+    }
+    let out: Vec<ns.core.ports.FontEntry> = []
+    collect_fonts_in_dir(fonts_dir, 0, mut out)?
+    out.sort_by { a, b =>
+        let c1 = a.font_family.cmp(b.font_family)
+        if !(c1 is .Equal) { return c1 }
+        if a.css_weight < b.css_weight { return .Less }
+        if a.css_weight > b.css_weight { return .Greater }
+        a.file_name.cmp(b.file_name)
+    }
+    out
+}

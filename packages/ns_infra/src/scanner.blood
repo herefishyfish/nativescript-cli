@@ -1,0 +1,519 @@
+namespace ns.infra.scanner
+
+priv fn extract_string_map(val: std.json.Value, field: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if val.get_view(field) is .Some(sub) {
+        match sub.to_owned() {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let k = std.buf.get(keys, i)
+                    let v = std.buf.get(values, i)
+                    if v.as_str() is .Some(s) {
+                        out.insert(k.clone(), move s)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn has_dep(deps: Map<str, str>, dev_deps: Map<str, str>, pkg: str) -> bool {
+    deps.contains(pkg) || dev_deps.contains(pkg)
+}
+
+priv fn is_ns_project_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let pkg_path = ns.infra.join_path(dir, "package.json")
+    if !ns.infra.is_file(pkg_path) {
+        return false
+    }
+    if ns.infra.is_file(ns.infra.join_path(dir, "nativescript.config.ts")) { return true }
+    if ns.infra.is_file(ns.infra.join_path(dir, "nativescript.config.js")) { return true }
+    if ns.infra.is_file(ns.infra.join_path(dir, "nsconfig.json")) { return true }
+
+    let parsed = (try ns.infra.read_json_value(pkg_path)).ok()
+    let .Some(val) = parsed else { return false }
+    if val.get_view("nativescript").is_some() { return true }
+    let deps = extract_string_map(val, "dependencies")
+    let dev_deps = extract_string_map(val, "devDependencies")
+    has_dep(deps, dev_deps, "@nativescript/core") || has_dep(deps, dev_deps, "tns-core-modules")
+}
+
+/// Detects project framework in strict priority order:
+/// Angular -> Vue -> React -> Svelte -> Solid -> TypeScript -> JavaScript.
+pub fn detect_framework(
+    project_dir: str,
+    deps: Map<str, str>,
+    dev_deps: Map<str, str>,
+) -> ns.core.model.ProjectFramework needs { std.sys.Fs } {
+    if has_dep(deps, dev_deps, "@nativescript/angular")
+        || has_dep(deps, dev_deps, "nativescript-angular")
+        || has_dep(deps, dev_deps, "@angular/core")
+    {
+        return .Angular
+    }
+    if has_dep(deps, dev_deps, "nativescript-vue") || has_dep(deps, dev_deps, "vue") {
+        return .Vue
+    }
+    if has_dep(deps, dev_deps, "react-nativescript") || has_dep(deps, dev_deps, "react") {
+        return .React
+    }
+    if has_dep(deps, dev_deps, "@nativescript-community/svelte-native")
+        || has_dep(deps, dev_deps, "svelte-native")
+        || has_dep(deps, dev_deps, "svelte")
+    {
+        return .Svelte
+    }
+    if has_dep(deps, dev_deps, "@nativescript-community/solid-js")
+        || has_dep(deps, dev_deps, "solid-js")
+    {
+        return .Solid
+    }
+    if has_dep(deps, dev_deps, "typescript")
+        || ns.infra.is_file(ns.infra.join_path(project_dir, "tsconfig.json"))
+    {
+        return .TypeScript
+    }
+    .JavaScript
+}
+
+priv fn installed_pkg_version(project_dir: str, pkg_name: str) -> Option<str> needs { std.sys.Fs } {
+    let pkg_path = ns.infra.join_path(
+        ns.infra.join_path(ns.infra.join_path(project_dir, "node_modules"), pkg_name),
+        "package.json",
+    )
+    if !ns.infra.is_file(pkg_path) {
+        return .None
+    }
+    let parsed = (try ns.infra.read_json_value(pkg_path)).ok()
+    let .Some(val) = parsed else { return .None }
+    match val.get_view("version") {
+        .Some(v) => v.to_owned().as_str()
+        .None => .None
+    }
+}
+
+priv fn resolve_pkg_version(
+    project_dir: str,
+    pkg_name: str,
+    deps: Map<str, str>,
+    dev_deps: Map<str, str>,
+) -> Option<str> needs { std.sys.Fs } {
+    if installed_pkg_version(project_dir, pkg_name) is .Some(v) {
+        return .Some(v)
+    }
+    if deps.get_view(pkg_name) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    if dev_deps.get_view(pkg_name) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+priv fn runtime_pkg_for_platform(
+    cfg: ns.core.config.NativeScriptConfig,
+    platform: ns.core.model.PlatformKind,
+) -> str {
+    let override_pkg: Option<str> = match platform {
+        .Android => cfg.android.runtime_package_name.clone()
+        .Ios => cfg.ios.runtime_package_name.clone()
+        .VisionOs => cfg.visionos.runtime_package_name.clone()
+        .Tvos => cfg.tvos.runtime_package_name.clone()
+        .Custom(_) => .None
+    }
+    match override_pkg {
+        .Some(s) if !s.is_empty() => s
+        _ => ns.core.model.PlatformKind.default_runtime_package(platform)
+    }
+}
+
+priv fn collect_platform_summaries(
+    project_dir: str,
+    cfg: ns.core.config.NativeScriptConfig,
+    deps: Map<str, str>,
+    dev_deps: Map<str, str>,
+) -> Vec<ns.core.ports.InstalledPlatformSummary> needs { std.sys.Fs } {
+    let candidates: Vec<ns.core.model.PlatformKind> = [.Android, .Ios, .VisionOs, .Tvos]
+    let seen_names: Set<str> = Set.new()
+    let _ = seen_names.insert("android")
+    let _ = seen_names.insert("ios")
+    let _ = seen_names.insert("visionos")
+    let _ = seen_names.insert("tvos")
+
+    // Include custom platforms configured as top-level blocks (e.g. `windows: {}`)
+    cfg.custom_blocks_raw_json.for_each { k, _v =>
+        let low = std.text.ascii_lower_str(k)
+        if !seen_names.contains(low) {
+            let pkg_candidate = "@nativescript/$low"
+            let pdir = ns.infra.join_path(ns.infra.join_path(project_dir, cfg.build_path), low)
+            if has_dep(deps, dev_deps, pkg_candidate) || ns.infra.is_dir(pdir) {
+                let _ = seen_names.insert(low.clone())
+                candidates.push(.Custom(low))
+            }
+        }
+    }
+
+    // Also inspect subdirectories under `<buildPath>/`
+    let platforms_root = ns.infra.join_path(project_dir, cfg.build_path)
+    if ns.infra.is_dir(platforms_root) {
+        if (try std.sys.Fs.list(platforms_root)).ok() is .Some(entries) {
+            for e in entries {
+                if !(e.kind is .Dir) || e.name.starts_with(".") { continue }
+                let low = std.text.ascii_lower_str(e.name)
+                if !seen_names.contains(low) {
+                    let _ = seen_names.insert(low.clone())
+                    candidates.push(ns.core.model.PlatformKind.parse(low))
+                }
+            }
+        }
+    }
+
+    let out: Vec<ns.core.ports.InstalledPlatformSummary> = []
+    for plat in candidates {
+        let cname = ns.core.model.PlatformKind.canonical_name(plat)
+        let runtime_pkg = runtime_pkg_for_platform(cfg, plat)
+        let runtime_ver = resolve_pkg_version(project_dir, runtime_pkg, deps, dev_deps)
+        let plat_dir = ns.infra.join_path(platforms_root, cname)
+        let prepared = ns.infra.is_dir(plat_dir)
+        if runtime_ver.is_some() || prepared {
+            out.push(ns.core.ports.InstalledPlatformSummary {
+                platform: plat.clone(),
+                runtime_package: runtime_pkg,
+                runtime_version: runtime_ver,
+                prepared,
+                platform_dir: plat_dir,
+            })
+        }
+    }
+    out
+}
+
+priv fn find_node_module_dir(project_dir: str, parent_pkg_dir: Option<str>, pkg_name: str) -> Option<str> needs {
+    std.sys.Fs,
+} {
+    if parent_pkg_dir is .Some(pdir) {
+        let nested = ns.infra.join_path(ns.infra.join_path(pdir, "node_modules"), pkg_name)
+        if ns.infra.is_file(ns.infra.join_path(nested, "package.json")) {
+            return .Some(nested)
+        }
+    }
+    let root_cand = ns.infra.join_path(ns.infra.join_path(project_dir, "node_modules"), pkg_name)
+    if ns.infra.is_file(ns.infra.join_path(root_cand, "package.json")) {
+        return .Some(root_cand)
+    }
+    .None
+}
+
+priv fn inspect_plugin_package(pkg_name: str, pkg_dir: str) -> Option<ns.core.plugins.PluginPackageInfo> needs {
+    std.sys.Fs,
+} {
+    let pkg_json = ns.infra.join_path(pkg_dir, "package.json")
+    if !ns.infra.is_file(pkg_json) {
+        return .None
+    }
+    let parsed = (try ns.infra.read_json_value(pkg_json)).ok()
+    let .Some(val) = parsed else { return .None }
+
+    let version = match val.get_view("version") {
+        .Some(v) => v.to_owned().as_str() ?? "0.0.0"
+        .None => "0.0.0"
+    }
+
+    let is_ns_plugin = false
+    let plugin_variables: Map<str, str> = Map.new()
+    let has_ns_hooks_decl = false
+
+    if val.get_view("nativescript") is .Some(ns_v) {
+        match ns_v.to_owned() {
+            .Object { .. } => {
+                is_ns_plugin = true
+                let ns_obj = ns_v.to_owned()
+                if ns_obj.get_view("hooks").is_some() {
+                    has_ns_hooks_decl = true
+                }
+                if ns_obj.get_view("pluginVariables") is .Some(pv) {
+                    match pv.to_owned() {
+                        .Object { keys, values } => {
+                            for i in 0..keys.len() {
+                                let k = std.buf.get(keys, i)
+                                let v = std.buf.get(values, i)
+                                plugin_variables.insert(k.clone(), v.encode())
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let plat_dir = ns.infra.join_path(pkg_dir, "platforms")
+    let has_android = ns.infra.is_dir(ns.infra.join_path(plat_dir, "android"))
+    let has_ios = ns.infra.is_dir(ns.infra.join_path(plat_dir, "ios"))
+    let has_visionos = ns.infra.is_dir(ns.infra.join_path(plat_dir, "visionos"))
+    let has_tvos = ns.infra.is_dir(ns.infra.join_path(plat_dir, "tvos"))
+    let has_bundler_config = ns.infra.is_file(ns.infra.join_path(pkg_dir, "nativescript.webpack.js"))
+        || ns.infra.is_file(ns.infra.join_path(pkg_dir, "nativescript.rspack.js"))
+        || ns.infra.is_file(ns.infra.join_path(pkg_dir, "nativescript.vite.js"))
+    let has_hooks = has_ns_hooks_decl || ns.infra.is_dir(ns.infra.join_path(pkg_dir, "hooks"))
+
+    let deps_map = extract_string_map(val, "dependencies")
+    let dep_names: Vec<str> = []
+    deps_map.for_each { k, _v => dep_names.push(k.clone()) }
+    dep_names.sort()
+
+    .Some(ns.core.plugins.PluginPackageInfo {
+        name: pkg_name.clone(),
+        version,
+        package_dir: pkg_dir.clone(),
+        is_ns_plugin,
+        has_android_native: has_android,
+        has_ios_native: has_ios,
+        has_visionos_native: has_visionos,
+        has_tvos_native: has_tvos,
+        has_bundler_config,
+        has_hooks,
+        dependencies: dep_names,
+        plugin_variables,
+    })
+}
+
+priv fn list_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+pub layer ProjectScannerLive: ns.core.ports.ProjectScanner needs {
+    std.sys.Fs,
+    ns.core.ports.ConfigLoader,
+} {
+    fn find_project_root(start_dir: str) -> Option<str> fails { ns.core.error.CliError } {
+        let cur = std.path.normalize_in(std.path.host_flavor(), start_dir.trim())
+        if cur.is_empty() {
+            return .None
+        }
+        let steps: u64 = 0
+        while steps < 64 {
+            if is_ns_project_dir(cur) {
+                return .Some(cur)
+            }
+            match (try std.path.parent_in(std.path.host_flavor(), cur)).ok() {
+                .Some(parent) => {
+                    if parent == cur || parent.is_empty() {
+                        break
+                    }
+                    cur = parent
+                }
+                .None => break
+            }
+            steps += 1
+        }
+        .None
+    }
+
+    fn inspect_project(
+        project_dir: str,
+        config_override: Option<str>,
+    ) -> ns.core.ports.ProjectSnapshot fails { ns.core.error.CliError } {
+        let pkg_path = ns.infra.join_path(project_dir, "package.json")
+        if !ns.infra.is_file(pkg_path) {
+            fail ns.core.error.not_in_project(project_dir)
+        }
+        let pkg_val = ns.infra.read_json_value(pkg_path)?
+        let name = match pkg_val.get_view("name") {
+            .Some(v) => v.to_owned().as_str() ?? ""
+            .None => ""
+        }
+        let version = match pkg_val.get_view("version") {
+            .Some(v) => v.to_owned().as_str() ?? "0.0.0"
+            .None => "0.0.0"
+        }
+        let dependencies = extract_string_map(pkg_val, "dependencies")
+        let dev_dependencies = extract_string_map(pkg_val, "devDependencies")
+
+        let cfg = ns.core.ports.ConfigLoader.load_project_config(
+            project_dir,
+            ns.core.config.ConfigEnv { project_dir: project_dir.clone() },
+            config_override,
+        )?
+        if cfg.project_name.is_empty() {
+            cfg.project_name = name.clone()
+        }
+
+        let framework = detect_framework(project_dir, dependencies, dev_dependencies)
+        let core_version: Option<str> = match resolve_pkg_version(project_dir, "@nativescript/core", dependencies, dev_dependencies) {
+            .Some(v) => .Some(v)
+            .None => resolve_pkg_version(project_dir, "tns-core-modules", dependencies, dev_dependencies)
+        }
+        let bundler_pkg = match cfg.webpack_package_name {
+            .Some(p) if !p.is_empty() => p.clone()
+            _ => ns.core.model.BundlerKind.default_package(ns.core.model.BundlerKind.parse(cfg.bundler))
+        }
+        let bundler_version = resolve_pkg_version(project_dir, bundler_pkg, dependencies, dev_dependencies)
+        let local_cli_version = installed_pkg_version(project_dir, "nativescript")
+        let platforms = collect_platform_summaries(project_dir, cfg, dependencies, dev_dependencies)
+
+        ns.core.ports.ProjectSnapshot {
+            project_dir: project_dir.clone(),
+            name,
+            version,
+            framework,
+            config: cfg,
+            core_version,
+            bundler_version,
+            local_cli_version,
+            platforms,
+            dependencies,
+            dev_dependencies,
+        }
+    }
+
+    fn scan_fonts(project_dir: str, app_path: str) -> Vec<ns.core.ports.FontEntry> fails { ns.core.error.CliError } {
+        ns.infra.fonts.scan_fonts_dir(project_dir, app_path)?
+    }
+
+    fn scan_plugins(
+        project_dir: str,
+        cfg: ns.core.config.NativeScriptConfig,
+    ) -> ns.core.plugins.PluginScanReport fails { ns.core.error.CliError } {
+        let pkg_path = ns.infra.join_path(project_dir, "package.json")
+        if !ns.infra.is_file(pkg_path) {
+            fail ns.core.error.not_in_project(project_dir)
+        }
+        let pkg_val = ns.infra.read_json_value(pkg_path)?
+        let root_deps = extract_string_map(pkg_val, "dependencies")
+
+        // BFS over transitive production dependencies in node_modules
+        let queue_names: Vec<str> = []
+        let queue_parents: Vec<Option<str>> = []
+        root_deps.for_each { k, _v =>
+            queue_names.push(k.clone())
+            queue_parents.push(.None)
+        }
+        if cfg.native_dependencies is .Some(explicit_list) {
+            for dep in explicit_list {
+                if !root_deps.contains(dep) {
+                    queue_names.push(dep.clone())
+                    queue_parents.push(.None)
+                }
+            }
+        }
+
+        let visited: Set<str> = Set.new()
+        let discovered: Vec<ns.core.plugins.PluginPackageInfo> = []
+        let head: u64 = 0
+        while head < queue_names.len() {
+            let pkg_name = queue_names[head].clone()
+            let parent_dir = queue_parents[head].clone()
+            head += 1
+            if visited.contains(pkg_name) {
+                continue
+            }
+            let _ = visited.insert(pkg_name.clone())
+
+            let .Some(pkg_dir) = find_node_module_dir(project_dir, parent_dir, pkg_name) else {
+                continue
+            }
+            let .Some(info) = inspect_plugin_package(pkg_name, pkg_dir) else {
+                continue
+            }
+            for child_dep in info.dependencies {
+                if !visited.contains(child_dep) {
+                    queue_names.push(child_dep.clone())
+                    queue_parents.push(.Some(pkg_dir.clone()))
+                }
+            }
+            discovered.push(move info)
+        }
+
+        let resolved = ns.core.plugins.resolve_plugin_graph(
+            discovered,
+            cfg.native_dependencies,
+            cfg.ignored_native_dependencies,
+        )
+
+        let included_names: Set<str> = Set.new()
+        for inc in resolved.ordered {
+            let _ = included_names.insert(inc.name.clone())
+        }
+
+        let excluded_by_config: Vec<ns.core.plugins.PluginPackageInfo> = []
+        let native_capable_not_included: Vec<ns.core.plugins.PluginPackageInfo> = []
+        for pkg in discovered {
+            if included_names.contains(pkg.name) {
+                continue
+            }
+            let is_ignored = list_contains_str(cfg.ignored_native_dependencies, pkg.name)
+            let excluded_by_allow = match cfg.native_dependencies {
+                .Some(allow) => !list_contains_str(allow, pkg.name)
+                .None => false
+            }
+            if is_ignored || (excluded_by_allow && (pkg.is_ns_plugin || ns.core.plugins.PluginPackageInfo.has_any_native(pkg))) {
+                excluded_by_config.push(pkg.clone())
+            } else if ns.core.plugins.PluginPackageInfo.has_any_native(pkg) {
+                native_capable_not_included.push(pkg.clone())
+            }
+        }
+
+        let warnings: Vec<str> = []
+        for cyc in resolved.cycles {
+            warnings.push("Circular plugin dependency detected: $cyc")
+        }
+        if cfg.native_dependencies is .Some(allow) {
+            let found_names: Set<str> = Set.new()
+            for d in discovered {
+                let _ = found_names.insert(d.name.clone())
+            }
+            for req in allow {
+                if !found_names.contains(req) {
+                    warnings.push("Configured nativeDependency '$req' was not found in node_modules")
+                }
+            }
+        }
+
+        ns.core.plugins.PluginScanReport {
+            included: resolved.ordered,
+            excluded_by_config,
+            native_capable_not_included,
+            warnings,
+        }
+    }
+
+    fn clean_targets(
+        project_dir: str,
+        cfg: ns.core.config.NativeScriptConfig,
+    ) -> Vec<str> fails { ns.core.error.CliError } {
+        let rel_targets: Vec<str> = match cfg.cli.paths_to_clean {
+            .Some(custom) => custom.clone()
+            .None => ["hooks", cfg.build_path.clone(), "node_modules"]
+        }
+        if cfg.cli.additional_paths_to_clean is .Some(extra) {
+            for p in extra {
+                rel_targets.push(p.clone())
+            }
+        }
+
+        let out: Vec<str> = []
+        let seen: Set<str> = Set.new()
+        for rel in rel_targets {
+            let trimmed = rel.trim()
+            if trimmed.is_empty() { continue }
+            let full = if std.path.is_abs_in(std.path.host_flavor(), trimmed) {
+                trimmed
+            } else {
+                ns.infra.join_path(project_dir, trimmed)
+            }
+            let norm = ns.infra.normalize_slashes(full)
+            if !seen.contains(norm) {
+                let _ = seen.insert(norm)
+                out.push(full)
+            }
+        }
+        out
+    }
+}

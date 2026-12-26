@@ -1,0 +1,117 @@
+namespace ns.infra.extensions_tests
+
+test "ExtensionHostLive discovers and dispatches Blood native and Node map/legacy extensions" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    fake_state.on_program(
+        "node",
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "node-ext-ok\n", stderr: "" },
+    )
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.settings.SettingsStoreLive(.Some("/prof-ext")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+        ns.infra.extensions.ExtensionHostLive,
+    } {
+        // 1. Standalone Blood native extension
+        std.sys.Fs.make_dir_all("/prof-ext/extensions/ns-ext-blood/bin")?
+        std.sys.write_text(
+            "/prof-ext/extensions/ns-ext-blood/package.json",
+            "{\"name\":\"ns-ext-blood\",\"version\":\"0.1.0\",\"nativescript\":{\"bloodBinary\":\"bin/ns-ext-blood\",\"commands\":[\"blood-cmd\"]}}",
+        )?
+
+        // 2. npm-installed Node map extension
+        std.sys.Fs.make_dir_all("/prof-ext/extensions/node_modules/ns-ext-map")?
+        std.sys.write_text(
+            "/prof-ext/extensions/node_modules/ns-ext-map/package.json",
+            "{\"name\":\"ns-ext-map\",\"version\":\"1.2.0\",\"nativescript\":{\"commands\":{\"deploy|cloud\":\"./deploy.js\"}}}",
+        )?
+
+        // 3. npm-installed Node legacy array extension
+        std.sys.Fs.make_dir_all("/prof-ext/extensions/node_modules/@acme/ns-ext-legacy")?
+        std.sys.write_text(
+            "/prof-ext/extensions/node_modules/@acme/ns-ext-legacy/package.json",
+            "{\"name\":\"@acme/ns-ext-legacy\",\"version\":\"2.0.0\",\"main\":\"cli.js\",\"nativescript\":{\"commands\":[\"legacy-cmd\"]}}",
+        )?
+
+        let list = ns.core.ports.ExtensionHost.list_extensions()?
+        assert list.len() == 3
+        assert list[0].name == "@acme/ns-ext-legacy"
+        assert list[0].kind == "node_legacy"
+        assert list[1].name == "ns-ext-blood"
+        assert list[1].kind == "blood_native"
+        assert list[2].name == "ns-ext-map"
+        assert list[2].kind == "node_map"
+
+        // Dispatch Blood native extension
+        let r1 = ns.core.ports.ExtensionHost.dispatch_extension("blood-cmd", ["--fast"], .Some("/proj"))?
+        assert r1 == .Some(0u8)
+
+        // Dispatch Node map extension (matches space or pipe)
+        let r2 = ns.core.ports.ExtensionHost.dispatch_extension("deploy cloud", ["--prod"], .Some("/proj"))?
+        assert r2 == .Some(0u8)
+
+        // Dispatch Node legacy extension
+        let r3 = ns.core.ports.ExtensionHost.dispatch_extension("legacy-cmd", [], .None)?
+        assert r3 == .Some(0u8)
+
+        // Unknown command returns .None
+        let r4 = ns.core.ports.ExtensionHost.dispatch_extension("nope", [], .None)?
+        assert r4 == .None
+
+        // Install & uninstall extension
+        ns.core.ports.ExtensionHost.install_extension("ns-ext-new")?
+        ns.core.ports.ExtensionHost.uninstall_extension("ns-ext-blood")?
+        assert !ns.infra.is_dir("/prof-ext/extensions/ns-ext-blood")
+    }
+
+    let ok = std.sync.Shared.with_mutex(shared_proc, |mut st| {
+        if st.calls.len() != 4 { return false }
+        let c0 = st.calls[0].program.contains("ns-ext-blood")
+        let c1 = st.calls[1].program == "node" && std.text.join(st.calls[1].args, " ").contains("deploy.js")
+        let c2 = st.calls[2].program == "node" && std.text.join(st.calls[2].args, " ").contains("cli.js")
+        let c3 = st.calls[3].program == "npm" && std.text.join(st.calls[3].args, " ").contains("ns-ext-new")
+        c0 && c1 && c2 && c3
+    })
+    assert ok
+}
+
+test "ExtensionHostLive rejects conflicting extension commands" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.settings.SettingsStoreLive(.Some("/prof-conflict")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+        ns.infra.extensions.ExtensionHostLive,
+    } {
+        std.sys.Fs.make_dir_all("/prof-conflict/extensions/ext-a")?
+        std.sys.write_text(
+            "/prof-conflict/extensions/ext-a/package.json",
+            "{\"name\":\"ext-a\",\"version\":\"1.0.0\",\"nativescript\":{\"bloodBinary\":\"a\",\"commands\":[\"dup\"]}}",
+        )?
+        std.sys.Fs.make_dir_all("/prof-conflict/extensions/ext-b")?
+        std.sys.write_text(
+            "/prof-conflict/extensions/ext-b/package.json",
+            "{\"name\":\"ext-b\",\"version\":\"1.0.0\",\"nativescript\":{\"bloodBinary\":\"b\",\"commands\":[\"dup\"]}}",
+        )?
+
+        let res = try ns.core.ports.ExtensionHost.dispatch_extension("dup", [], .None)
+        assert res.is_err()
+        if res.err() is .Some(err) {
+            assert err.kind is .ExtensionError
+        }
+    }
+}

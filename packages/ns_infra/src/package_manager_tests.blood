@@ -1,0 +1,104 @@
+namespace ns.infra.package_manager_tests
+
+test "PackageManagerLive resolves exact precedence: cli_override > project config > SettingsStore > Npm" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.settings.SettingsStoreLive(.Some("/pm-prof")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+    } {
+        std.sys.Fs.make_dir_all("/app")?
+
+        // 4. Default is Npm when nothing configured
+        assert ns.core.ports.PackageManager.resolve_kind(.Some("/app"), .None)? == .Npm
+
+        // 3. SettingsStore overrides default
+        ns.core.ports.SettingsStore.set_package_manager(.Yarn)?
+        assert ns.core.ports.PackageManager.resolve_kind(.Some("/app"), .None)? == .Yarn
+
+        // 2. Project config overrides SettingsStore
+        std.sys.write_text(
+            "/app/nativescript.config.ts",
+            "export default { id: 'org.pm', cli: { packageManager: 'pnpm' } };\n",
+        )?
+        assert ns.core.ports.PackageManager.resolve_kind(.Some("/app"), .None)? == .Pnpm
+
+        // 1. CLI override overrides everything
+        assert ns.core.ports.PackageManager.resolve_kind(.Some("/app"), .Some(.Bun))? == .Bun
+    }
+}
+
+test "PackageManagerLive maps install, add, remove, and view_latest_version across npm/yarn/yarn2/pnpm/bun" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    fake_state.on_cmd(
+        "npm",
+        "view",
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "9.2.2\n", stderr: "" },
+    )
+    fake_state.on_cmd(
+        "yarn",
+        "npm info",
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "{\"name\":\"@nativescript/core\",\"version\":\"8.9.1\"}\n", stderr: "" },
+    )
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.settings.SettingsStoreLive(.Some("/pm-prof2")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+    } {
+        ns.core.ports.PackageManager.install_all(
+            "/app",
+            .Pnpm,
+            ns.core.ports.InstallOptions { ignore_scripts: true },
+        )?
+        ns.core.ports.PackageManager.add_packages(
+            "/app",
+            .Npm,
+            ["@nativescript/core"],
+            ns.core.ports.InstallOptions { save_dev: false },
+        )?
+        ns.core.ports.PackageManager.add_packages(
+            "/app",
+            .Bun,
+            ["@nativescript/webpack"],
+            ns.core.ports.InstallOptions { save_dev: true },
+        )?
+        ns.core.ports.PackageManager.remove_packages("/app", .Yarn, ["old-pkg"])?
+
+        // Dry run does not spawn process
+        ns.core.ports.PackageManager.install_all(
+            "/app",
+            .Npm,
+            ns.core.ports.InstallOptions { dry_run: true },
+        )?
+
+        let v_npm = ns.core.ports.PackageManager.view_latest_version(.Npm, "nativescript")?
+        assert v_npm == .Some("9.2.2")
+
+        let v_y2 = ns.core.ports.PackageManager.view_latest_version(.Yarn2, "@nativescript/core")?
+        assert v_y2 == .Some("8.9.1")
+    }
+
+    let ok = std.sync.Shared.with_mutex(shared_proc, |mut st| {
+        if st.calls.len() != 6 { return false }
+        let c0 = st.calls[0].program == "pnpm" && std.text.join(st.calls[0].args, " ") == "install --ignore-scripts"
+        let c1 = st.calls[1].program == "npm" && std.text.join(st.calls[1].args, " ") == "install --save @nativescript/core"
+        let c2 = st.calls[2].program == "bun" && std.text.join(st.calls[2].args, " ") == "add --dev @nativescript/webpack"
+        let c3 = st.calls[3].program == "yarn" && std.text.join(st.calls[3].args, " ") == "remove old-pkg"
+        c0 && c1 && c2 && c3
+    })
+    assert ok
+}

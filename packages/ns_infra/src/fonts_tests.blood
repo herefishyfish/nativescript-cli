@@ -1,0 +1,184 @@
+namespace ns.infra.fonts_tests
+
+priv fn encode_utf16_be_ascii(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len() * 2)
+    for i in 0..s.len() {
+        b.push_byte(0u8)
+        b.push_byte(s.byte(i))
+    }
+    b.into_vec()
+}
+
+priv fn build_synthetic_sfnt(
+    sfnt_version: u32,
+    family_id1: str,
+    subfamily_id2: str,
+    typo_family_id16: Option<str>,
+    typo_subfamily_id17: Option<str>,
+    os2_weight: Option<u16>,
+    use_mac_roman: bool,
+) -> Vec<u8> {
+    // Build `name` table bytes
+    let records: Vec<(u16, Vec<u8>)> = []
+    if use_mac_roman {
+        records.push((1u16, std.bytes.of_str(family_id1)))
+        records.push((2u16, std.bytes.of_str(subfamily_id2)))
+    } else {
+        records.push((1u16, encode_utf16_be_ascii(family_id1)))
+        records.push((2u16, encode_utf16_be_ascii(subfamily_id2)))
+        if typo_family_id16 is .Some(tf) {
+            records.push((16u16, encode_utf16_be_ascii(tf)))
+        }
+        if typo_subfamily_id17 is .Some(ts) {
+            records.push((17u16, encode_utf16_be_ascii(ts)))
+        }
+    }
+
+    let name_tbl = std.bytes.Bytes.new()
+    let rec_count = records.len().to_u16()
+    let string_offset: u16 = (6u64 + records.len() * 12u64).to_u16()
+    name_tbl.push_u16_be(0u16) // format
+    name_tbl.push_u16_be(rec_count)
+    name_tbl.push_u16_be(string_offset)
+
+    let str_pool = std.bytes.Bytes.new()
+    for i in 0..records.len() {
+        let name_id = records[i].0
+        let payload = records[i].1.clone()
+        let off = str_pool.len().to_u16()
+        let plen = payload.len().to_u16()
+        if use_mac_roman {
+            name_tbl.push_u16_be(1u16) // Macintosh
+            name_tbl.push_u16_be(0u16) // Roman
+            name_tbl.push_u16_be(0u16) // English
+        } else {
+            name_tbl.push_u16_be(3u16)      // Windows
+            name_tbl.push_u16_be(1u16)      // Unicode BMP
+            name_tbl.push_u16_be(0x0409u16) // en-US
+        }
+        name_tbl.push_u16_be(name_id)
+        name_tbl.push_u16_be(plen)
+        name_tbl.push_u16_be(off)
+        str_pool.push_bytes(payload)
+    }
+    name_tbl.push_bytes(str_pool.view_of())
+
+    let has_os2 = os2_weight.is_some()
+    let num_tables: u16 = if has_os2 { 2u16 } else { 1u16 }
+    let header_len: u32 = (12u64 + num_tables.to_u64() * 16u64).to_u32()
+
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(sfnt_version)
+    out.push_u16_be(num_tables)
+    out.push_u16_be(16u16) // searchRange
+    out.push_u16_be(0u16)  // entrySelector
+    out.push_u16_be(0u16)  // rangeShift
+
+    // Table dir entry 1: "name"
+    let name_off = header_len
+    let name_len = name_tbl.len().to_u32()
+    out.push_u32_be(0x6E616D65u32) // "name"
+    out.push_u32_be(0u32)
+    out.push_u32_be(name_off)
+    out.push_u32_be(name_len)
+
+    // Optional table dir entry 2: "OS/2"
+    if has_os2 {
+        let os2_off = name_off + name_len
+        out.push_u32_be(0x4F532F32u32) // "OS/2"
+        out.push_u32_be(0u32)
+        out.push_u32_be(os2_off)
+        out.push_u32_be(8u32)
+    }
+
+    // Write `name` table
+    out.push_bytes(name_tbl.view_of())
+
+    // Write `OS/2` table (version + xAvgCharWidth + usWeightClass + usWidthClass)
+    if os2_weight is .Some(w) {
+        out.push_u16_be(4u16)
+        out.push_u16_be(500u16)
+        out.push_u16_be(w)
+        out.push_u16_be(5u16)
+    }
+
+    out.into_vec()
+}
+
+test "parse_sfnt_font reads TTF and OTF name + OS/2 tables natively" {
+    let ttf_bytes = build_synthetic_sfnt(
+        0x00010000u32,
+        "Inter",
+        "Bold",
+        .None,
+        .None,
+        .Some(700u16),
+        false,
+    )
+    let ttf = ns.infra.fonts.parse_sfnt_font(ttf_bytes, "inter-b.ttf", "/app/fonts/inter-b.ttf")
+    assert ttf.format == "ttf"
+    assert ttf.font_family == "Inter"
+    assert ttf.font_subfamily == "Bold"
+    assert ttf.css_weight == 700u32
+
+    // OpenType CFF (`OTTO`) with typographic family/subfamily (ID 16/17) overriding ID 1/2
+    let otf_bytes = build_synthetic_sfnt(
+        0x4F54544Fu32,
+        "Source Sans Pro SemiBold",
+        "Regular",
+        .Some("Source Sans Pro"),
+        .Some("SemiBold"),
+        .Some(600u16),
+        false,
+    )
+    let otf = ns.infra.fonts.parse_sfnt_font(otf_bytes, "ssp.otf", "/app/fonts/ssp.otf")
+    assert otf.format == "otf"
+    assert otf.font_family == "Source Sans Pro"
+    assert otf.font_subfamily == "SemiBold"
+    assert otf.css_weight == 600u32
+
+    // Mac Roman name table without OS/2 falls back to subfamily weight inference
+    let mac_bytes = build_synthetic_sfnt(
+        0x74727565u32,
+        "Helvetica Neue",
+        "Light",
+        .None,
+        .None,
+        .None,
+        true,
+    )
+    let mac = ns.infra.fonts.parse_sfnt_font(mac_bytes, "hn.ttf", "/app/fonts/hn.ttf")
+    assert mac.format == "ttf"
+    assert mac.font_family == "Helvetica Neue"
+    assert mac.font_subfamily == "Light"
+    assert mac.css_weight == 300u32
+}
+
+test "parse_sfnt_font falls back safely to filename on invalid bytes and scan_fonts_dir walks MemFs" {
+    let bad: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    let fb = ns.infra.fonts.parse_sfnt_font(bad, "Roboto-ExtraBold.ttf", "/app/fonts/Roboto-ExtraBold.ttf")
+    assert fb.font_family == "Roboto"
+    assert fb.font_subfamily == "ExtraBold"
+    assert fb.css_weight == 800u32
+    assert fb.format == "ttf"
+
+    provide {
+        std.sys.MemFs(),
+    } {
+        std.sys.Fs.make_dir_all("/proj/src/fonts/nested")?
+        let f1 = build_synthetic_sfnt(0x00010000u32, "Lato", "Regular", .None, .None, .Some(400u16), false)
+        let f2 = build_synthetic_sfnt(0x4F54544Fu32, "Fira Code", "Medium", .None, .None, .Some(500u16), false)
+        std.sys.Fs.write("/proj/src/fonts/lato.ttf", f1)?
+        std.sys.Fs.write("/proj/src/fonts/nested/fira.otf", f2)?
+        std.sys.write_text("/proj/src/fonts/README.txt", "ignore me")?
+
+        let scanned = ns.infra.fonts.scan_fonts_dir("/proj", "src")?
+        assert scanned.len() == 2
+        assert scanned[0].font_family == "Fira Code"
+        assert scanned[0].css_weight == 500u32
+        assert scanned[0].format == "otf"
+        assert scanned[1].font_family == "Lato"
+        assert scanned[1].css_weight == 400u32
+        assert scanned[1].format == "ttf"
+    }
+}

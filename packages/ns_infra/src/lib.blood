@@ -3,3 +3,112 @@ namespace ns.infra
 pub fn infra_ready() -> bool {
     ns.core.cli_version().len() > 0
 }
+
+pub fn join_path(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+pub fn normalize_slashes(p: str) -> str {
+    p.replace("\\", "/")
+}
+
+pub fn file_basename(p: str) -> str {
+    let norm = normalize_slashes(p)
+    let trimmed = norm.trim()
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        return ""
+    }
+    let i = end
+    while i > 0 {
+        i -= 1
+        if trimmed.byte(i) == '/' {
+            let v: view str = trimmed[i + 1..end]
+            return v.to_owned()
+        }
+    }
+    let v: view str = trimmed[0..end]
+    v.to_owned()
+}
+
+pub fn io_kind_label(k: std.sys.IoKind) -> str {
+    match k {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid input"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected EOF"
+        .WouldBlock => "would block"
+        .Other { code } => "os error $code"
+    }
+}
+
+pub fn io_to_cli(path: str, e: std.sys.IoError) -> ns.core.error.CliError {
+    let target = if e.path.is_empty() { path.clone() } else { e.path.clone() }
+    ns.core.error.io_err(target, io_kind_label(e.kind))
+}
+
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn write_text_atomic(path: str, text: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    try {
+        if (try std.path.parent_in(std.path.host_flavor(), path)).ok() is .Some(parent) {
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent)?
+            }
+        }
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+    } catch {
+        e => fail io_to_cli(path, e)
+    }
+}
+
+pub fn read_text_cli(path: str) -> str needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { path: ep, kind } => fail io_to_cli(path, std.sys.IoError { path: ep, kind })
+        std.Malformed { .. } => fail ns.core.error.io_err(path, "invalid UTF-8")
+    }
+}
+
+pub fn read_json_value(path: str) -> std.json.Value needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let text = read_text_cli(path)?
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail ns.core.error.json_parse(path, "invalid JSON")
+    }
+}
