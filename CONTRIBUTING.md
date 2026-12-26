@@ -1,117 +1,81 @@
-Contribute to the Telerik NativeScript Command-Line Interface
-===
+# Contributing to NativeScript CLI
 
-*Help us improve the Telerik NativeScript CLI* 
+Thank you for contributing to `nativescript-cli`. This repository contains a 6-package Blood `0.0.23` workspace that compiles to the native `ns` executable.
 
-* [Report an Issue](#report-an-issue "Learn how to report an issue")
-* [Request a Feature](#request-a-feature "Learn how to submit a feature or improvement request")
-* [Contribute to the Code Base](#contribute-to-the-code-base "Learn how to submit your own improvements to the code")
-* [Updating the CLI Documentation](#updating-the-cli-documentation "Learn how to make changes to CLI help and documentation")
+The legacy TypeScript and Node.js v9.2.2 implementation is preserved on the `legacy-ts-v9.2.2` branch. Do not send Blood workspace changes to `legacy-ts-v9.2.2`.
 
-Report an Issue
-===
-If you find a bug in the source code or a mistake in the documentation, you can submit an issue to our [GitHub Repository][2].
-Before you submit your issue, search the archive to check if a similar issues has been logged or addressed. This will let us focus on fixing issues and adding new features.
-If your issue appears to be a bug, and hasn't been reported, open a new issue and select the `Bug report` option. To help us investigate your issue and respond in a timely manner, please follow the recommended bug report template.
+## Prerequisites
 
-[Back to Top][1]
+Install these tools before building or testing the workspace:
 
-Request a Feature
-===
-You can request a new feature by opening a new issue, selecting the `Feature request` option and following the recommended feature request template.
-If you want to implement a new feature yourself, consider submitting it to the [GitHub Repository][2] as a Pull Request.
+- **Blood `0.0.23`.** Install `blood` on `PATH` or at `%LOCALAPPDATA%\Programs\Blood\bin\blood.exe` on Windows.
+- **Native C and LLVM linker toolchain.** On Windows, `scripts/blood.ps1` automatically locates `clang.exe`, creates a local `blood-shim/lld-link.exe` shim from Android NDK `ld.lld.exe` when needed, and detects MSVC and Windows SDK `LIB` directories via `vswhere.exe`. On macOS and Linux, install `clang` and a system linker.
+- **Node.js (optional for unit tests, required for some smoke tests).** Needed only for dynamic `nativescript.config.ts` evaluation, Node hooks or extensions, and delegated commands (`preview`, `live`, `generate`, `test`).
+- **Platform SDKs (optional).** Android SDK, Java, and ADB for Android device tests, or Xcode and CocoaPods on macOS for Apple platform tests.
 
-[Back to Top][1]
+## Workspace commands
 
-Node.js Support
-===
+Run all verification and build tasks from the repository root.
 
-The CLI supports every Node.js LTS line that has not reached end of life, and any newer release.
+```powershell
+# Run any blood subcommand with Windows toolchain auto-detection
+.\scripts\blood.ps1 check
 
-* `engines.node` in `package.json` is a bare minimum (`>=x.y.z`): the lowest version the CLI runs on. Raise it when a dependency stops working on that version, not when a dependency narrows its own `engines` range.
-* CI reads the LTS lines from the [Node.js release schedule](https://github.com/nodejs/Release), so no workflow lists them by hand. A release is published only after the package installs and starts on the minimum version and on each LTS line.
+# Run pure ns_core tests on the Blood VM
+.\scripts\blood.ps1 test --engine vm -k ns.core
 
-Contribute to the Code Base
-===
+# Run full workspace verification: blood check, blood lint, and native blood test
+.\scripts\test.ps1
 
-Before you submit a Pull Request, consider the following guidelines.
+# Build development binary (target/ns.exe)
+.\scripts\build.ps1
 
-* Search <a href="https://github.com/NativeScript/nativescript-cli/pulls">GitHub</a> for an open or closed Pull Request that relates to your submission.
-* Clone the repository.
-```bash
-    git clone git@github.com:NativeScript/nativescript-cli.git
-```
-* Run the setup script. This will install the node dependencies and set up the git hooks.
-```bash
-    npm run setup
-```
-* Make your changes in a new `git` branch. We use the <a href="http://nvie.com/posts/a-successful-git-branching-model/">Gitflow branching model</a> so you will have to branch from our master branch.
-```bash
-    git checkout -b my-fix-branch master
-```
-* Create your patch and include appropriate test cases.
-* Build your changes locally.
-```bash
-    npm run build
-```
-* Ensure all the tests pass.
-```bash
-    npm test
-```
-* Ensure that your code is formatted.
-```bash
-    npm run prettier
-```
-* Commit your changes following the [commit message guidelines](https://github.com/NativeScript/NativeScript/blob/master/CONTRIBUTING.md#-commit-message-guidelines) (the commit message is used to generate release notes). 
-```bash
-    git commit -m "fix: my awesome fix"
-```
-* Push your branch to GitHub.
-```bash
-    git push origin my-fix-branch
-```
-* In GitHub, send a Pull Request to nativescript-cli:master.
-* If we suggest changes, you can modify your branch, rebase, and force a new push to your GitHub repository to update the Pull Request.
-```bash
-    git rebase master -i
-    git push -f
+# Build optimized release binary (target/ns.exe)
+.\scripts\build.ps1 -Release
+
+# Run read-only smoke and security checks against compiled target/ns.exe
+.\scripts\smoke-fixtures.ps1
 ```
 
-That's it! Thank you for your contribution!
+## Architecture and capability rules
 
-When the patch is reviewed and merged, you can safely delete your branch and pull the changes from the main (upstream) repository.
+Every pull request must keep the 6-package workspace boundaries intact:
 
-* Delete the remote branch on GitHub.
-```bash
-    git push origin --delete my-fix-branch
+1. **Keep `ns_core` pure.** `packages/ns_core/package.blood` must stay at `caps: []`, `test_caps: []`, and `deps: []`. Put pure parsing, validation, domain models, command routing, and `service` definitions here.
+2. **Use `ns_fs` for atomic writes and containment.** Never write config files, caches, manifests, or lockfiles with non-atomic writes. Use `write_text_atomic` or `write_bytes_atomic`, and validate every user-controlled or config-controlled deletion or execution path with `resolve_contained_descendant` or `validate_single_segment`.
+3. **Preserve sibling isolation.** Do not add dependencies between `ns_infra`, `ns_platforms`, and `ns_tui`, and do not depend on `ns_fs` from `ns_tui`. Route cross-package calls through the 14 services in `packages/ns_core/src/ports.blood`.
+4. **Keep business logic out of `ns_tui`.** `packages/ns_tui` must call CLI behavior through `ns.core.ports.*` and keep `update` and `render_root` pure and deterministic.
+5. **Keep lint output at zero findings.** `.\scripts\test.ps1` fails if `blood lint` reports any warning.
+
+## Testing requirements
+
+Add tests in the lowest package that can cover your change:
+
+- **Pure logic.** Add tests in `packages/ns_core/src/*_tests.blood` and verify them under both `blood test --engine vm` and native `blood test`.
+- **Filesystem, process, and platform code.** Add tests in `ns_fs`, `ns_infra`, `ns_platforms`, or `ns_cli` using virtual `MemFs`, `Env.Fixed`, `Stdio.Capture`, and `ProcessRunnerFake`.
+- **TUI views and state transitions.** Add deterministic tests with `tui.TestApp<TuiMsg>` in `packages/ns_tui/src/tui_tests.blood` covering `120x40` and `80x24` layouts.
+- **End-to-end CLI and security guards.** When changing command routing, help pages, flags, or security checks, run `.\scripts\build.ps1 -Release` and `.\scripts\smoke-fixtures.ps1`.
+
+## Updating CLI help pages
+
+`ns help <command>` reads Markdown files directly from `docs/man_pages/` at runtime through `find_man_page_text` in `packages/ns_cli/src/cmd_env_misc.blood`. You do not need to run an HTML generation build step.
+
+1. Match the filename to the command's `display` string in `packages/ns_core/src/command_registry.blood` with spaces replaced by hyphens (for example, `build android` maps to `build-android.md`, and `tui` maps to `docs/man_pages/tui.md`).
+2. Keep the file readable as plain Markdown in a terminal.
+3. Verify rendering against the compiled binary:
+
+```powershell
+.\target\ns.exe help <command>
 ```
-* Check out the master branch.
-```bash
-    git checkout master -f
-```
-* Delete the local branch.
-```bash
-    git branch -D my-fix-branch
-```
-* Update your master branch with the latest upstream version.
-```
-    git pull --ff upstream master
-```
 
-[Back to Top][1]
+## Branching and commit style
 
-Updating the CLI Documentation
-===
-
-The CLI documentation is what you see when running the `ns help` command. 
-This documentation is distributed as part of the CLI package and is generated from the *.md files that can be found in <a href="https://github.com/NativeScript/nativescript-cli/tree/master/docs/man_pages" target="_blank">man_pages folder</a>
-The output of the documentation is html static pages that are generated on post install hook of the CLI installation. 
-In addition, documentation generation is triggered every time there is no html article for the respective help command that is executed.
-
-In order to see a change applied in your development workspace after editing the *.md files, you can use the `ns dev-generate-help` command. 
-This will trigger regeneration of all html files on your local environment. Mind that you need to run from the /bin folder of the nativescript_cli.
-
-[Back to Top][1]
-
-[1]: #contribute-to-the-telerik-nativescript-command-line-interface
-[2]: https://github.com/NativeScript/nativescript-cli
+1. Create a topic branch from the current integration branch before making edits.
+2. Write Conventional Commit messages:
+   - `feat(scope): short summary`
+   - `fix(scope): short summary`
+   - `refactor(scope): short summary`
+   - `docs: short summary`
+   - `test(scope): short summary`
+3. Run `.\scripts\test.ps1` before committing. If you modified CLI behavior, also rebuild `target/ns.exe` and run `.\scripts\smoke-fixtures.ps1`.
+4. Open a pull request describing why the change is needed, what changed, and how you verified it.
