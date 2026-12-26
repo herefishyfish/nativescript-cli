@@ -1,0 +1,555 @@
+namespace ns.platforms.bundler
+
+/// Allocates a free ephemeral localhost TCP port using `std.sys.Net`.
+pub fn allocate_ephemeral_port() -> u16 needs { std.sys.Net } fails { ns.core.error.CliError } {
+    let listener = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
+            .BundlerFailed,
+            "NS_NET_PORT",
+            "Failed to allocate ephemeral localhost port for HMR: $kind",
+        )
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
+            .BundlerFailed,
+            "NS_NET_PORT",
+            "Failed to query ephemeral localhost port: $kind",
+        )
+    }
+}
+
+/// Generates a 32-char hex HMR session token via `ns.core.hashes.sha256_hex`.
+pub fn generate_hmr_token(project_dir: str, platform: ns.core.model.PlatformKind, nonce: u64) -> str {
+    let seed = "$project_dir:${platform.canonical_name()}:$nonce"
+    let digest = ns.core.hashes.sha256_hex(std.bytes.of_str(seed))
+    let tok: view str = digest[0..32]
+    tok.to_owned()
+}
+
+/// Encodes the NativeScript bundler environment map as a JSON object string.
+pub fn build_bundler_env_json(req: ns.core.ports.BundleRequest) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    let first = true
+
+    let plat_key = req.platform.canonical_name()
+    b.push_str(std.json.encode(plat_key))
+    b.push_str(":true")
+    first = false
+
+    if req.hmr {
+        if !first { b.push_byte(',') }
+        b.push_str("\"hmr\":true")
+        first = false
+    }
+    if req.release {
+        if !first { b.push_byte(',') }
+        b.push_str("\"production\":true,\"release\":true")
+        first = false
+    }
+    if req.unit_testing {
+        if !first { b.push_byte(',') }
+        b.push_str("\"unitTesting\":true")
+        first = false
+    }
+
+    let keys: Vec<str> = []
+    req.env_vars.for_each { k, _v => keys.push(k.clone()) }
+    keys.sort()
+    for k in keys {
+        if req.env_vars.get_view(k) is .Some(v) {
+            if !first { b.push_byte(',') }
+            first = false
+            b.push_str(std.json.encode(k))
+            b.push_byte(':')
+            let v_str = v.to_owned()
+            if v_str == "true" || v_str == "false" {
+                b.push_str(v_str)
+            } else {
+                b.push_str(std.json.encode(v_str))
+            }
+        }
+    }
+
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+/// Computes the platform runtime output directory where compiled bundle files are delivered.
+pub fn platform_app_output_dir(
+    project_dir: str,
+    build_path: str,
+    project_name: str,
+    platform: ns.core.model.PlatformKind,
+) -> str {
+    let platforms_dir = ns.platforms.assets.join_path(project_dir, build_path)
+    match platform {
+        .Android => ns.platforms.assets.join_path(platforms_dir, "android/app/src/main/assets/app")
+        .Ios | .VisionOs | .Tvos => {
+            let pname = if project_name.is_empty() {
+                ns.platforms.assets.base_name(project_dir)
+            } else {
+                project_name.clone()
+            }
+            ns.platforms.assets.join_path3(platforms_dir, platform.canonical_name(), "$pname/app")
+        }
+        .Custom(name) => ns.platforms.assets.join_path3(platforms_dir, name, "app")
+    }
+}
+
+priv fn json_section_has_key(root: std.json.Value, section: str, pkg_name: str) -> bool {
+    match root.get_view(section) {
+        .Some(obj) => obj.to_owned().get_view(pkg_name).is_some()
+        .None => false
+    }
+}
+
+priv fn package_json_has_dep(project_dir: str, pkg_name: str) -> bool needs { std.sys.Fs } {
+    let pkg_path = ns.platforms.assets.join_path(project_dir, "package.json")
+    let .Some(text) = ns.platforms.assets.read_text_opt(pkg_path) else { return false }
+    let parsed = (try std.json.Value.parse(text)).ok()
+    let .Some(root) = parsed else { return false }
+    json_section_has_key(root, "dependencies", pkg_name) || json_section_has_key(root, "devDependencies", pkg_name)
+}
+
+/// Detects the project's bundler from `nativescript.config`, config files, and `package.json`.
+pub fn detect_project_bundler(
+    project_dir: str,
+    cfg: ns.core.config.NativeScriptConfig,
+) -> ns.core.model.BundlerKind needs { std.sys.Fs } {
+    let configured = cfg.bundler.trim()
+    if !configured.is_empty() && std.text.ascii_lower_str(configured) != "webpack" {
+        return ns.core.model.BundlerKind.parse(configured)
+    }
+
+    // If explicitly set to webpack or default, still auto-detect Vite or Rspack if webpack config is absent.
+    let has_webpack_cfg = ns.platforms.assets.path_exists(ns.platforms.assets.join_path(project_dir, "webpack.config.js"))
+        || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(project_dir, "webpack.config.cjs"))
+        || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(project_dir, "webpack.config.mjs"))
+    if has_webpack_cfg {
+        return .Webpack
+    }
+
+    let has_vite_cfg = ns.platforms.assets.path_exists(ns.platforms.assets.join_path(project_dir, "vite.config.ts"))
+        || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(project_dir, "vite.config.mts"))
+        || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(project_dir, "vite.config.js"))
+    if has_vite_cfg || package_json_has_dep(project_dir, "@nativescript/vite") {
+        return .Vite
+    }
+
+    let has_rspack_cfg = ns.platforms.assets.path_exists(ns.platforms.assets.join_path(project_dir, "rspack.config.js"))
+        || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(project_dir, "rspack.config.cjs"))
+        || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(project_dir, "rspack.config.ts"))
+    if has_rspack_cfg || package_json_has_dep(project_dir, "@nativescript/rspack") {
+        return .Rspack
+    }
+
+    .Webpack
+}
+
+priv fn resolve_local_bin(project_dir: str, bin_name: str) -> Option<str> needs { std.sys.Fs } {
+    let bin_dir = ns.platforms.assets.join_path(project_dir, "node_modules/.bin")
+    if std.os.target() is .Windows {
+        let cmd_path = ns.platforms.assets.join_path(bin_dir, "$bin_name.cmd")
+        if ns.platforms.assets.path_exists(cmd_path) {
+            return .Some(cmd_path)
+        }
+        let exe_path = ns.platforms.assets.join_path(bin_dir, "$bin_name.exe")
+        if ns.platforms.assets.path_exists(exe_path) {
+            return .Some(exe_path)
+        }
+    }
+    let plain = ns.platforms.assets.join_path(bin_dir, bin_name)
+    if ns.platforms.assets.path_exists(plain) {
+        return .Some(plain)
+    }
+    .None
+}
+
+priv fn build_common_bundler_env(
+    req: ns.core.ports.BundleRequest,
+    bundler_env_json: str,
+) -> Map<str, str> needs { std.sys.Env } {
+    let env: Map<str, str> = Map.new()
+    env.insert("NATIVESCRIPT_BUNDLER_ENV", bundler_env_json.clone())
+    env.insert("NATIVESCRIPT_CONFIG_ENV", bundler_env_json.clone())
+
+    let cur_node_opts = std.sys.Env.var("NODE_OPTIONS") ?? ""
+    if !cur_node_opts.contains("max_old_space_size") && !cur_node_opts.contains("max-old-space-size") {
+        let next_opts = if cur_node_opts.is_empty() {
+            "--max_old_space_size=4096"
+        } else {
+            "$cur_node_opts --max_old_space_size=4096"
+        }
+        env.insert("NODE_OPTIONS", next_opts)
+    }
+    if req.release {
+        env.insert("NODE_ENV", "production")
+    }
+    env
+}
+
+/// Builds the `ProcessSpec` for Webpack compilation (exported for testing).
+pub fn build_webpack_process_spec(
+    req: ns.core.ports.BundleRequest,
+    cfg: ns.core.config.NativeScriptConfig,
+) -> ns.core.ports.ProcessSpec needs { std.sys.Fs, std.sys.Env } {
+    let env_json = build_bundler_env_json(req)
+    let env = build_common_bundler_env(req, env_json)
+    env.insert("NATIVESCRIPT_WEBPACK_ENV", env_json)
+    if cfg.webpack_package_name is .Some(wpkg) {
+        env.insert("NATIVESCRIPT_WEBPACK_PACKAGE", wpkg.clone())
+    }
+
+    let args: Vec<str> = []
+    let program: str = match resolve_local_bin(req.project_dir, "webpack") {
+        .Some(bin) => bin
+        .None => {
+            args.push("webpack")
+            if std.os.target() is .Windows { "npx.cmd" } else { "npx" }
+        }
+    }
+
+    let config_opt: Option<str> = match req.config_path {
+        .Some(c) if !c.is_empty() => .Some(c.clone())
+        _ => match cfg.bundler_config_path {
+            .Some(c) if !c.is_empty() => .Some(c.clone())
+            _ => cfg.webpack_config_path.clone()
+        }
+    }
+    if config_opt is .Some(cfg_path) {
+        args.push("--config")
+        args.push(cfg_path)
+    }
+
+    args.push("--env")
+    args.push(req.platform.canonical_name())
+    if req.hmr {
+        args.push("--env")
+        args.push("hmr")
+    }
+    if req.release {
+        args.push("--env")
+        args.push("production")
+    }
+    if req.unit_testing {
+        args.push("--env")
+        args.push("unitTesting")
+    }
+    if req.watch {
+        args.push("--watch")
+    }
+
+    let env_keys: Vec<str> = []
+    req.env_vars.for_each { k, _v => env_keys.push(k.clone()) }
+    env_keys.sort()
+    for k in env_keys {
+        if req.env_vars.get_view(k) is .Some(v) {
+            args.push("--env")
+            args.push("$k=${v.to_owned()}")
+        }
+    }
+
+    ns.core.ports.ProcessSpec {
+        program,
+        args,
+        cwd: .Some(req.project_dir.clone()),
+        env,
+        stream_tag: .Some("webpack"),
+    }
+}
+
+/// Builds the `ProcessSpec` for Rspack compilation (exported for testing).
+pub fn build_rspack_process_spec(
+    req: ns.core.ports.BundleRequest,
+    cfg: ns.core.config.NativeScriptConfig,
+) -> ns.core.ports.ProcessSpec needs { std.sys.Fs, std.sys.Env } {
+    let env_json = build_bundler_env_json(req)
+    let env = build_common_bundler_env(req, env_json)
+    env.insert("NATIVESCRIPT_RSPACK_ENV", env_json)
+
+    let args: Vec<str> = []
+    let program: str = match resolve_local_bin(req.project_dir, "rspack") {
+        .Some(bin) => bin
+        .None => {
+            args.push("rspack")
+            if std.os.target() is .Windows { "npx.cmd" } else { "npx" }
+        }
+    }
+
+    args.push("build")
+    let config_opt: Option<str> = match req.config_path {
+        .Some(c) if !c.is_empty() => .Some(c.clone())
+        _ => cfg.bundler_config_path.clone()
+    }
+    if config_opt is .Some(cfg_path) {
+        args.push("--config")
+        args.push(cfg_path)
+    }
+    if req.watch {
+        args.push("--watch")
+    }
+
+    ns.core.ports.ProcessSpec {
+        program,
+        args,
+        cwd: .Some(req.project_dir.clone()),
+        env,
+        stream_tag: .Some("rspack"),
+    }
+}
+
+/// Builds the `ProcessSpec` for Vite compilation with staging dir, HMR port, and HMR token.
+pub fn build_vite_process_spec(
+    req: ns.core.ports.BundleRequest,
+    cfg: ns.core.config.NativeScriptConfig,
+    staging_dir: str,
+    hmr_port: Option<u16>,
+    hmr_token: Option<str>,
+) -> ns.core.ports.ProcessSpec needs { std.sys.Fs, std.sys.Env } {
+    let env_json = build_bundler_env_json(req)
+    let env = build_common_bundler_env(req, env_json)
+    env.insert("NATIVESCRIPT_PLATFORM", req.platform.canonical_name())
+    env.insert("NS_VITE_OUT_DIR", staging_dir.clone())
+    if hmr_port is .Some(port) {
+        env.insert("NS_HMR_PORT", "$port")
+    }
+    if hmr_token is .Some(tok) {
+        env.insert("NS_HMR_TOKEN", tok.clone())
+    }
+
+    let args: Vec<str> = []
+    let program: str = match resolve_local_bin(req.project_dir, "vite") {
+        .Some(bin) => bin
+        .None => {
+            args.push("vite")
+            if std.os.target() is .Windows { "npx.cmd" } else { "npx" }
+        }
+    }
+
+    args.push("build")
+    let config_opt: Option<str> = match req.config_path {
+        .Some(c) if !c.is_empty() => .Some(c.clone())
+        _ => cfg.bundler_config_path.clone()
+    }
+    if config_opt is .Some(cfg_path) {
+        args.push("--config")
+        args.push(cfg_path)
+    }
+    args.push("--outDir")
+    args.push(staging_dir.clone())
+    if req.release {
+        args.push("--mode")
+        args.push("production")
+    } else {
+        args.push("--mode")
+        args.push("development")
+    }
+    if req.watch {
+        args.push("--watch")
+    }
+
+    ns.core.ports.ProcessSpec {
+        program,
+        args,
+        cwd: .Some(req.project_dir.clone()),
+        env,
+        stream_tag: .Some("vite"),
+    }
+}
+
+priv fn build_custom_process_spec(
+    req: ns.core.ports.BundleRequest,
+    cfg: ns.core.config.NativeScriptConfig,
+    custom_name: str,
+) -> ns.core.ports.ProcessSpec needs { std.sys.Fs, std.sys.Env } {
+    let env_json = build_bundler_env_json(req)
+    let env = build_common_bundler_env(req, env_json)
+    env.insert("NATIVESCRIPT_BUNDLER", custom_name.clone())
+
+    let args: Vec<str> = []
+    let program: str = match resolve_local_bin(req.project_dir, custom_name) {
+        .Some(bin) => bin
+        .None => {
+            args.push(custom_name.clone())
+            if std.os.target() is .Windows { "npx.cmd" } else { "npx" }
+        }
+    }
+
+    let config_opt: Option<str> = match req.config_path {
+        .Some(c) if !c.is_empty() => .Some(c.clone())
+        _ => cfg.bundler_config_path.clone()
+    }
+    if config_opt is .Some(cfg_path) {
+        args.push("--config")
+        args.push(cfg_path)
+    }
+    args.push("--platform")
+    args.push(req.platform.canonical_name())
+    if req.release {
+        args.push("--release")
+    }
+    if req.watch {
+        args.push("--watch")
+    }
+
+    ns.core.ports.ProcessSpec {
+        program,
+        args,
+        cwd: .Some(req.project_dir.clone()),
+        env,
+        stream_tag: .Some(custom_name.clone()),
+    }
+}
+
+pub layer Bundler.Live: ns.core.ports.Bundler
+    needs {
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Net,
+        std.sys.Clock,
+        ns.core.ports.ProcessRunner,
+        ns.core.ports.ConfigLoader,
+        ns.core.progress.ProgressSink,
+    }
+{
+    fn detect_bundler(
+        project_dir: str,
+        cfg: ns.core.config.NativeScriptConfig,
+    ) -> ns.core.model.BundlerKind fails { ns.core.error.CliError } {
+        detect_project_bundler(project_dir, cfg)
+    }
+
+    fn compile(req: ns.core.ports.BundleRequest) -> ns.core.ports.BundleResult fails { ns.core.error.CliError } {
+        let start_ms = ns.platforms.assets.now_ms()
+        let bname = req.bundler.canonical_name()
+        ns.core.progress.ProgressSink.emit(.StageStart {
+            stage: "bundle",
+            detail: "Bundling with $bname for ${req.platform.canonical_name()}",
+        })
+
+        let cfg = ns.core.ports.ConfigLoader.load_project_config(
+            req.project_dir,
+            ns.core.config.ConfigEnv {
+                command: .Some("prepare"),
+                platform: .Some(req.platform.canonical_name()),
+                release: req.release,
+                is_test: req.unit_testing,
+                env: req.env_vars.clone(),
+                project_dir: req.project_dir.clone(),
+            },
+            .None,
+        )?
+
+        let out_dir = platform_app_output_dir(
+            req.project_dir,
+            cfg.build_path,
+            cfg.project_name,
+            req.platform,
+        )
+
+        match req.bundler {
+            .Webpack => {
+                let spec = build_webpack_process_spec(req, cfg)
+                let code = ns.core.ports.ProcessRunner.run_streaming(spec)?
+                let elapsed = ns.platforms.assets.now_ms() - start_ms
+                ns.core.progress.ProgressSink.emit(.StageDone { stage: "bundle", elapsed_ms: elapsed, ok: code == 0 })
+                if code != 0 {
+                    fail ns.core.error.CliError.new(
+                        .BundlerFailed,
+                        "NS_WEBPACK_FAILED",
+                        "Webpack compilation failed with exit code $code",
+                    )
+                }
+                ns.core.ports.BundleResult {
+                    bundler: .Webpack,
+                    output_dir: out_dir,
+                    entry_main: .Some("bundle"),
+                }
+            }
+            .Rspack => {
+                let spec = build_rspack_process_spec(req, cfg)
+                let code = ns.core.ports.ProcessRunner.run_streaming(spec)?
+                let elapsed = ns.platforms.assets.now_ms() - start_ms
+                ns.core.progress.ProgressSink.emit(.StageDone { stage: "bundle", elapsed_ms: elapsed, ok: code == 0 })
+                if code != 0 {
+                    fail ns.core.error.CliError.new(
+                        .BundlerFailed,
+                        "NS_RSPACK_FAILED",
+                        "Rspack compilation failed with exit code $code",
+                    )
+                }
+                ns.core.ports.BundleResult {
+                    bundler: .Rspack,
+                    output_dir: out_dir,
+                    entry_main: .Some("bundle"),
+                }
+            }
+            .Vite => {
+                let staging_dir = ns.platforms.assets.join_path3(
+                    req.project_dir,
+                    ".ns-vite-build",
+                    req.platform.canonical_name(),
+                )
+                ns.platforms.assets.ensure_dir(staging_dir)?
+                let hmr_port: Option<u16> = if req.hmr || req.watch {
+                    .Some(allocate_ephemeral_port()?)
+                } else {
+                    .None
+                }
+                let hmr_token: Option<str> = if req.hmr || req.watch {
+                    .Some(generate_hmr_token(req.project_dir, req.platform, start_ms))
+                } else {
+                    .None
+                }
+                let spec = build_vite_process_spec(req, cfg, staging_dir, hmr_port, hmr_token)
+                let code = ns.core.ports.ProcessRunner.run_streaming(spec)?
+                if code != 0 {
+                    let elapsed = ns.platforms.assets.now_ms() - start_ms
+                    ns.core.progress.ProgressSink.emit(.StageDone { stage: "bundle", elapsed_ms: elapsed, ok: false })
+                    fail ns.core.error.CliError.new(
+                        .BundlerFailed,
+                        "NS_VITE_FAILED",
+                        "Vite build failed with exit code $code",
+                    )
+                }
+                // Copy staged Vite bundle into the platform app output directory when files exist.
+                if ns.platforms.assets.is_dir(staging_dir) {
+                    let _ = ns.platforms.assets.copy_dir_recursive(staging_dir, out_dir)?
+                }
+                let elapsed = ns.platforms.assets.now_ms() - start_ms
+                ns.core.progress.ProgressSink.emit(.StageDone { stage: "bundle", elapsed_ms: elapsed, ok: true })
+                ns.core.ports.BundleResult {
+                    bundler: .Vite,
+                    output_dir: out_dir,
+                    entry_main: .Some("bundle.mjs"),
+                    hmr_port,
+                    hmr_token,
+                }
+            }
+            .Custom(name) => {
+                let spec = build_custom_process_spec(req, cfg, name)
+                let code = ns.core.ports.ProcessRunner.run_streaming(spec)?
+                let elapsed = ns.platforms.assets.now_ms() - start_ms
+                ns.core.progress.ProgressSink.emit(.StageDone { stage: "bundle", elapsed_ms: elapsed, ok: code == 0 })
+                if code != 0 {
+                    fail ns.core.error.CliError.new(
+                        .BundlerFailed,
+                        "NS_BUNDLER_FAILED",
+                        "Custom bundler '$name' failed with exit code $code",
+                    )
+                }
+                ns.core.ports.BundleResult {
+                    bundler: .Custom(name.clone()),
+                    output_dir: out_dir,
+                    entry_main: .Some("bundle"),
+                }
+            }
+        }
+    }
+}

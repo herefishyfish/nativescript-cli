@@ -1,0 +1,155 @@
+namespace ns.platforms.devices
+
+priv struct MockAdbState {
+    pub devices_stdout: str = ""
+    pub apps_stdout: str = ""
+    pub calls: Vec<str> = []
+}
+
+priv layer MockAdbRunner(state: std.sync.Shared<std.sync.Mutex<MockAdbState>>): ns.core.ports.ProcessRunner {
+    fn run(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        let joined = std.text.join(spec.args, " ")
+        state.with_mutex { mut s => s.calls.push("${spec.program} $joined") }
+        let out = if joined.contains("pm list packages") {
+            state.with_mutex { mut s => s.apps_stdout.clone() }
+        } else {
+            ""
+        }
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: out, stderr: "" }
+    }
+
+    fn run_status(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        let joined = std.text.join(spec.args, " ")
+        state.with_mutex { mut s => s.calls.push("${spec.program} $joined") }
+        let out = if joined.contains("devices -l") {
+            state.with_mutex { mut s => s.devices_stdout.clone() }
+        } else {
+            ""
+        }
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: out, stderr: "" }
+    }
+
+    fn run_streaming(spec: ns.core.ports.ProcessSpec) -> i32 fails { ns.core.error.CliError } {
+        let joined = std.text.join(spec.args, " ")
+        state.with_mutex { mut s => s.calls.push("${spec.program} $joined") }
+        0
+    }
+
+    fn which(program: str) -> Option<str> {
+        .Some(program.clone())
+    }
+}
+
+test "devices_parse_adb_devices_and_avd_ini" {
+    let raw = "List of devices attached\nemulator-5554          device product:sdk_gphone64_x86_64 model:Pixel_8_API_34 device:emu64xa transport_id:1\nR5CR12345              device usb:1-1 product:dm1q model:SM_S911B device:dm1q\nABC999                 unauthorized\nOFF001                 offline\n"
+    let list = parse_adb_devices(raw)
+    assert list.len() == 4
+    assert list[0].id == "emulator-5554"
+    assert list[0].name == "Pixel 8 API 34"
+    assert list[0].is_emulator
+    assert list[0].state == .EmulatorRunning
+
+    assert list[1].id == "R5CR12345"
+    assert list[1].name == "SM S911B"
+    assert !list[1].is_emulator
+    assert list[1].state == .Connected
+
+    assert list[2].state == .Unauthorized
+    assert list[3].state == .Offline
+
+    let avd = parse_avd_ini("Pixel_7_Pro", "avd.ini.encoding=UTF-8\npath=/home/user/.android/avd/Pixel_7_Pro.avd\ntarget=android-34\n")
+    assert avd.id == "Pixel_7_Pro"
+    assert avd.name == "Pixel 7 Pro"
+    assert avd.os_version == "android-34"
+    assert avd.is_emulator
+    assert avd.state == .EmulatorAvailable
+}
+
+test "devices_parse_simctl_and_devicectl_json" {
+    let sim_json = "{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-17-5\":[{\"udid\":\"IOS-1\",\"name\":\"iPhone 15 Pro\",\"state\":\"Booted\",\"isAvailable\":true},{\"udid\":\"IOS-OFF\",\"name\":\"Old iPhone\",\"state\":\"Shutdown\",\"isAvailable\":false}],\"com.apple.CoreSimulator.SimRuntime.xrOS-2-0\":[{\"udid\":\"VIS-1\",\"name\":\"Apple Vision Pro\",\"state\":\"Shutdown\",\"isAvailable\":true}],\"com.apple.CoreSimulator.SimRuntime.tvOS-17-5\":[{\"udid\":\"TV-1\",\"name\":\"Apple TV 4K\",\"state\":\"Shutdown\",\"isAvailable\":true}]}}"
+    let sims = parse_simctl_devices_json(sim_json)?
+    assert sims.len() == 3
+    assert sims[0].id == "IOS-1"
+    assert sims[0].platform == .Ios
+    assert sims[0].os_version == "17.5"
+    assert sims[0].state == .EmulatorRunning
+    assert sims[1].id == "VIS-1"
+    assert sims[1].platform == .VisionOs
+    assert sims[1].os_version == "2.0"
+    assert sims[1].state == .EmulatorAvailable
+    assert sims[2].id == "TV-1"
+    assert sims[2].platform == .Tvos
+
+    let dctl_json = "{\"result\":{\"devices\":[{\"identifier\":\"UDID-PHYS\",\"deviceProperties\":{\"name\":\"Dylan's iPhone\",\"osVersionNumber\":\"18.1\"},\"hardwareProperties\":{\"platform\":\"iOS\"},\"connectionProperties\":{\"tunnelState\":\"connected\"}}]}}"
+    let phys = parse_devicectl_devices_json(dctl_json)?
+    assert phys.len() == 1
+    assert phys[0].id == "UDID-PHYS"
+    assert phys[0].name == "Dylan's iPhone"
+    assert phys[0].os_version == "18.1"
+    assert !phys[0].is_emulator
+    assert phys[0].state == .Connected
+}
+
+test "devices_android_livesync_binary_frames_and_tcp_loopback" {
+    let del_frame = encode_livesync_delete_frame("app/old.js")
+    assert del_frame[0] == LIVESYNC_OP_DELETE
+    assert verify_livesync_frame_md5(del_frame)
+
+    let create_frame = encode_livesync_create_frame("app/main.js", b"console.log(1)")
+    assert create_frame[0] == LIVESYNC_OP_CREATE
+    assert verify_livesync_frame_md5(create_frame)
+
+    let sync_frame = encode_livesync_sync_frame("0123456789abcdef0123456789abcdef")
+    assert sync_frame[0] == LIVESYNC_OP_DO_SYNC
+    assert verify_livesync_frame_md5(sync_frame)
+
+    // Corrupt a byte and verify MD5 trailer catches it.
+    let tampered = sync_frame.clone()
+    tampered[1] = 'X'
+    assert !verify_livesync_frame_md5(tampered)
+
+    // Verify real TCP loopback framing over std.sys.Net.Live.
+    provide { std.sys.Net.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+
+        std.sys.Net.send(client, create_frame)?
+        let rx = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv(server, mut rx)?
+        assert n == create_frame.len()
+        assert verify_livesync_frame_md5(rx.view_of())
+    }
+}
+
+test "devices_bridge_live_android_ops" {
+    let st = std.sync.Shared.new_mutex(MockAdbState {
+        devices_stdout: "List of devices attached\nemulator-5554 device model:Pixel_8\n",
+        apps_stdout: "package:org.nativescript.demo\npackage:com.example.other\n",
+    })
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Empty,
+        ns.core.progress.ProgressSink.Null,
+        MockAdbRunner(st),
+        DeviceBridge.Live,
+    } {
+        let devs = ns.core.ports.DeviceBridge.list_devices(.Some(.Android), false)?
+        assert devs.len() == 1
+        assert devs[0].id == "emulator-5554"
+
+        let apps = ns.core.ports.DeviceBridge.list_applications("emulator-5554", .Android)?
+        assert apps.len() == 2
+        assert apps[0] == "org.nativescript.demo"
+
+        let dbg_url = ns.core.ports.DeviceBridge.start_debug("emulator-5554", .Android, "org.nativescript.demo", 40000u16, true, true)?
+        assert dbg_url.contains("localhost:40000")
+    }
+}

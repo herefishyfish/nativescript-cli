@@ -1,0 +1,444 @@
+namespace ns.platforms.doctor
+
+pub const DOCTOR_CACHE_TTL_SECONDS: u64 = 300
+
+@derive(Eq, Show, std.Json)
+priv struct DoctorCacheEntry {
+    pub cache_key: str
+    pub timestamp_sec: u64
+    pub report: ns.core.ports.DoctorReport
+}
+
+/// Extracts the first `MAJOR.MINOR.PATCH` semver substring from arbitrary CLI version output.
+pub fn extract_semver_token(raw: str) -> Option<semver.Version> {
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let c = raw.byte(i)
+        if c >= '0' && c <= '9' {
+            let j = i
+            while j < n {
+                let ch = raw.byte(j)
+                let ok = (ch >= '0' && ch <= '9')
+                    || ch == '.'
+                    || ch == '-'
+                    || (ch >= 'a' && ch <= 'z')
+                    || (ch >= 'A' && ch <= 'Z')
+                if !ok { break }
+                j += 1
+            }
+            let cand: view str = raw[i..j]
+            let s = cand.to_owned()
+            // Normalize two-part version like "17.0" -> "17.0.0" if needed
+            let normalized = if !s.contains(".") {
+                "$s.0.0"
+            } else {
+                let parts = s.split(".")
+                if parts.len() == 2 { "$s.0" } else { s }
+            }
+            if (try semver.Version.parse(normalized)).ok() is .Some(v) {
+                return .Some(v)
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Computes the MD5 cache key for `doctor-cache.json`.
+pub fn compute_doctor_cache_key(
+    host_os: ns.core.model.HostOs,
+    project_dir: Option<str>,
+    platform_filter: Option<ns.core.model.PlatformKind>,
+    java_home: str,
+    android_home: str,
+    path_env: str,
+) -> str {
+    let pdir = project_dir ?? ""
+    let pfilt = match platform_filter {
+        .Some(p) => p.canonical_name()
+        .None => "all"
+    }
+    let payload = "${ns.core.model.CLI_VERSION}|${host_os.label()}|$pdir|$pfilt|$java_home|$android_home|$path_env"
+    ns.core.hashes.md5_hex(std.bytes.of_str(payload))
+}
+
+priv fn run_version_cmd(program: str, args: Vec<str>) -> Option<str> needs { ns.core.ports.ProcessRunner } {
+    let out_opt = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+        program: program.clone(),
+        args: args.clone(),
+    })).ok()
+    let .Some(out) = out_opt else { return .None }
+    if out.exit_code != 0 {
+        return .None
+    }
+    let combined = if !out.stdout.trim().is_empty() {
+        out.stdout.trim()
+    } else {
+        out.stderr.trim()
+    }
+    if combined.is_empty() { .None } else { .Some(combined) }
+}
+
+priv fn check_node() -> ns.core.ports.DoctorCheckResult needs { ns.core.ports.ProcessRunner } {
+    let .Some(out) = run_version_cmd("node", ["-v"]) else {
+        return ns.core.ports.DoctorCheckResult {
+            id: "node",
+            category: "runtime",
+            title: "Node.js",
+            status: .Warn,
+            detail: "Node.js not found on PATH (needed for webpack/vite/rspack bundlers and JS hooks).",
+            remediation: .Some("Install Node.js >= 18 LTS from https://nodejs.org/"),
+        }
+    }
+    match extract_semver_token(out) {
+        .Some(ver) => {
+            let req = (try semver.VersionReq.parse(">=18.0.0")).ok()
+            let ok = match req {
+                .Some(r) => r.matches(ver)
+                .None => ver.major >= 18
+            }
+            if ok {
+                ns.core.ports.DoctorCheckResult {
+                    id: "node",
+                    category: "runtime",
+                    title: "Node.js",
+                    status: .Pass,
+                    detail: "Node.js v${ver.to_str()}",
+                }
+            } else {
+                ns.core.ports.DoctorCheckResult {
+                    id: "node",
+                    category: "runtime",
+                    title: "Node.js",
+                    status: .Warn,
+                    detail: "Node.js v${ver.to_str()} is older than recommended >= 18.0.0",
+                    remediation: .Some("Upgrade Node.js to >= 18 LTS."),
+                }
+            }
+        }
+        .None => ns.core.ports.DoctorCheckResult {
+            id: "node",
+            category: "runtime",
+            title: "Node.js",
+            status: .Pass,
+            detail: out,
+        }
+    }
+}
+
+priv fn check_package_manager(project_dir: Option<str>) -> ns.core.ports.DoctorCheckResult
+    needs { ns.core.ports.ProcessRunner, ns.core.ports.PackageManager }
+{
+    let pm = (try ns.core.ports.PackageManager.resolve_kind(project_dir, .None)).ok() ?? .Npm
+    let prog = match pm {
+        .Npm => "npm"
+        .Yarn | .Yarn2 => "yarn"
+        .Pnpm => "pnpm"
+        .Bun => "bun"
+    }
+    match run_version_cmd(prog, ["--version"]) {
+        .Some(ver) => ns.core.ports.DoctorCheckResult {
+            id: "package-manager",
+            category: "runtime",
+            title: "Package Manager ($prog)",
+            status: .Pass,
+            detail: "$prog $ver",
+        }
+        .None => ns.core.ports.DoctorCheckResult {
+            id: "package-manager",
+            category: "runtime",
+            title: "Package Manager ($prog)",
+            status: .Fail,
+            detail: "Configured package manager '$prog' was not found on PATH.",
+            remediation: .Some("Install $prog or configure another via `ns package-manager set npm`."),
+        }
+    }
+}
+
+priv fn check_blood_toolchain() -> ns.core.ports.DoctorCheckResult needs { ns.core.ports.ProcessRunner } {
+    match run_version_cmd("blood", ["--version"]) {
+        .Some(ver) => ns.core.ports.DoctorCheckResult {
+            id: "blood",
+            category: "toolchain",
+            title: "Blood Toolchain",
+            status: .Pass,
+            detail: ver,
+        }
+        .None => ns.core.ports.DoctorCheckResult {
+            id: "blood",
+            category: "toolchain",
+            title: "Blood Toolchain",
+            status: .Warn,
+            detail: "blood compiler not detected on PATH (optional for end-users running compiled `ns`).",
+        }
+    }
+}
+
+priv fn check_java() -> ns.core.ports.DoctorCheckResult needs { std.sys.Env, ns.core.ports.ProcessRunner } {
+    let java_home = std.sys.Env.var("JAVA_HOME") ?? ""
+    match run_version_cmd("javac", ["-version"]) {
+        .Some(out) => {
+            let ver_ok = match extract_semver_token(out) {
+                .Some(v) => v.major >= 17
+                .None => true
+            }
+            if ver_ok {
+                let extra = if java_home.is_empty() { "" } else { " (JAVA_HOME=$java_home)" }
+                ns.core.ports.DoctorCheckResult {
+                    id: "java",
+                    category: "android",
+                    title: "Java JDK (javac)",
+                    status: .Pass,
+                    detail: "$out$extra",
+                }
+            } else {
+                ns.core.ports.DoctorCheckResult {
+                    id: "java",
+                    category: "android",
+                    title: "Java JDK (javac)",
+                    status: .Warn,
+                    detail: "$out (JDK 17+ recommended for NativeScript Android builds)",
+                    remediation: .Some("Install JDK 17 or 21 and set JAVA_HOME."),
+                }
+            }
+        }
+        .None => ns.core.ports.DoctorCheckResult {
+            id: "java",
+            category: "android",
+            title: "Java JDK (javac)",
+            status: .Fail,
+            detail: "javac not found on PATH.",
+            remediation: .Some("Install JDK 17+ and configure JAVA_HOME and PATH."),
+        }
+    }
+}
+
+priv fn check_android_sdk() -> Vec<ns.core.ports.DoctorCheckResult>
+    needs { std.sys.Fs, std.sys.Env, ns.core.ports.ProcessRunner }
+{
+    let out: Vec<ns.core.ports.DoctorCheckResult> = []
+    let sdk_root = std.sys.Env.var("ANDROID_HOME") ?? std.sys.Env.var("ANDROID_SDK_ROOT") ?? ""
+    if sdk_root.trim().is_empty() || !ns.platforms.assets.is_dir(sdk_root.trim()) {
+        out.push(ns.core.ports.DoctorCheckResult {
+            id: "android-sdk",
+            category: "android",
+            title: "Android SDK",
+            status: .Fail,
+            detail: "ANDROID_HOME / ANDROID_SDK_ROOT is not set to an existing directory.",
+            remediation: .Some("Install Android Studio / Android SDK and set ANDROID_HOME."),
+        })
+    } else {
+        let root = sdk_root.trim()
+        let has_build_tools = ns.platforms.assets.is_dir(ns.platforms.assets.join_path(root, "build-tools"))
+        let has_platforms = ns.platforms.assets.is_dir(ns.platforms.assets.join_path(root, "platforms"))
+        if has_build_tools && has_platforms {
+            out.push(ns.core.ports.DoctorCheckResult {
+                id: "android-sdk",
+                category: "android",
+                title: "Android SDK",
+                status: .Pass,
+                detail: "Android SDK found at $root (build-tools & platforms present)",
+            })
+        } else {
+            out.push(ns.core.ports.DoctorCheckResult {
+                id: "android-sdk",
+                category: "android",
+                title: "Android SDK",
+                status: .Warn,
+                detail: "Android SDK at $root is missing build-tools or platforms subdirectories.",
+                remediation: .Some("Install Android SDK Platform and Build-Tools via sdkmanager or Android Studio."),
+            })
+        }
+    }
+
+    match run_version_cmd("adb", ["version"]) {
+        .Some(ver) => {
+            let first_line = match ver.lines().get_cloned(0) {
+                .Some(l) => l.trim()
+                .None => ver
+            }
+            out.push(ns.core.ports.DoctorCheckResult {
+                id: "adb",
+                category: "android",
+                title: "Android Debug Bridge (adb)",
+                status: .Pass,
+                detail: first_line,
+            })
+        }
+        .None => out.push(ns.core.ports.DoctorCheckResult {
+            id: "adb",
+            category: "android",
+            title: "Android Debug Bridge (adb)",
+            status: .Fail,
+            detail: "adb not found on PATH.",
+            remediation: .Some("Add $$ANDROID_HOME/platform-tools to PATH."),
+        })
+    }
+
+    out
+}
+
+priv fn check_apple_toolchain() -> Vec<ns.core.ports.DoctorCheckResult>
+    needs { ns.core.ports.ProcessRunner }
+{
+    let out: Vec<ns.core.ports.DoctorCheckResult> = []
+    if !(std.os.target() is .MacOs) {
+        out.push(ns.core.ports.DoctorCheckResult {
+            id: "xcode",
+            category: "apple",
+            title: "Xcode & CocoaPods",
+            status: .Skipped,
+            detail: "Apple toolchain checks are skipped on ${ns.core.model.HostOs.current().label()} (requires macOS).",
+        })
+        return out
+    }
+
+    match run_version_cmd("xcodebuild", ["-version"]) {
+        .Some(ver) => out.push(ns.core.ports.DoctorCheckResult {
+            id: "xcode",
+            category: "apple",
+            title: "Xcode",
+            status: .Pass,
+            detail: ver.replace("\n", " "),
+        })
+        .None => out.push(ns.core.ports.DoctorCheckResult {
+            id: "xcode",
+            category: "apple",
+            title: "Xcode",
+            status: .Fail,
+            detail: "xcodebuild not found.",
+            remediation: .Some("Install Xcode from the Mac App Store and run `sudo xcode-select -s /Applications/Xcode.app`."),
+        })
+    }
+
+    match run_version_cmd("pod", ["--version"]) {
+        .Some(ver) => out.push(ns.core.ports.DoctorCheckResult {
+            id: "cocoapods",
+            category: "apple",
+            title: "CocoaPods",
+            status: .Pass,
+            detail: "CocoaPods $ver",
+        })
+        .None => out.push(ns.core.ports.DoctorCheckResult {
+            id: "cocoapods",
+            category: "apple",
+            title: "CocoaPods",
+            status: .Warn,
+            detail: "CocoaPods (`pod`) not found on PATH.",
+            remediation: .Some("Install CocoaPods via `gem install cocoapods` or Homebrew."),
+        })
+    }
+
+    out
+}
+
+pub layer DoctorService.Live: ns.core.ports.DoctorService
+    needs {
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Clock,
+        ns.core.ports.ProcessRunner,
+        ns.core.ports.SettingsStore,
+        ns.core.ports.PackageManager,
+    }
+{
+    fn run_checks(
+        project_dir: Option<str>,
+        platform_filter: Option<ns.core.model.PlatformKind>,
+        bypass_cache: bool,
+    ) -> ns.core.ports.DoctorReport fails { ns.core.error.CliError } {
+        let host = ns.core.model.HostOs.current()
+        let java_home = std.sys.Env.var("JAVA_HOME") ?? ""
+        let android_home = std.sys.Env.var("ANDROID_HOME") ?? std.sys.Env.var("ANDROID_SDK_ROOT") ?? ""
+        let path_env = std.sys.Env.var("PATH") ?? ""
+        let cache_key = compute_doctor_cache_key(
+            host,
+            project_dir,
+            platform_filter,
+            java_home,
+            android_home,
+            path_env,
+        )
+
+        let profile_dir_opt = (try ns.core.ports.SettingsStore.profile_dir()).ok()
+        let cache_path_opt: Option<str> = match profile_dir_opt {
+            .Some(pd) if !pd.trim().is_empty() => .Some(ns.platforms.assets.join_path(pd, "doctor-cache.json"))
+            _ => .None
+        }
+
+        let now_sec = ns.platforms.assets.wall_seconds()
+
+        if !bypass_cache {
+            if cache_path_opt is .Some(cache_path) {
+                if ns.platforms.assets.read_text_opt(cache_path) is .Some(raw) {
+                    let cached_opt = (try std.json.decode<DoctorCacheEntry>(raw)).ok()
+                    if cached_opt is .Some(entry) {
+                        let age_ok = now_sec == 0 || entry.timestamp_sec == 0 || (now_sec >= entry.timestamp_sec && (now_sec - entry.timestamp_sec) <= DOCTOR_CACHE_TTL_SECONDS)
+                        if entry.cache_key == cache_key && age_ok {
+                            return ns.core.ports.DoctorReport {
+                                host_os: entry.report.host_os,
+                                cli_version: entry.report.cli_version,
+                                checks: entry.report.checks,
+                                cached: true,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let checks: Vec<ns.core.ports.DoctorCheckResult> = []
+        checks.push(check_node())
+        checks.push(check_package_manager(project_dir))
+        checks.push(check_blood_toolchain())
+
+        let run_android = match platform_filter {
+            .None | .Some(.Android) => true
+            _ => false
+        }
+        if run_android {
+            checks.push(check_java())
+            for c in check_android_sdk() {
+                checks.push(c.clone())
+            }
+        }
+
+        let run_apple = match platform_filter {
+            .None => true
+            .Some(p) => p.is_apple()
+        }
+        if run_apple {
+            for c in check_apple_toolchain() {
+                checks.push(c.clone())
+            }
+        }
+
+        let report = ns.core.ports.DoctorReport {
+            host_os: host,
+            cli_version: ns.core.model.CLI_VERSION,
+            checks,
+            cached: false,
+        }
+
+        if cache_path_opt is .Some(cache_path) {
+            let entry = DoctorCacheEntry {
+                cache_key,
+                timestamp_sec: now_sec,
+                report: report.clone(),
+            }
+            let raw_json = std.json.encode(entry)
+            let pretty = std.json.format_pretty(raw_json) ?? raw_json
+            let _ = try {
+                ns.platforms.assets.write_text_ensured(cache_path, pretty)?
+                true
+            } catch {
+                ns.core.error.CliError { .. } => false
+            }
+        }
+
+        report
+    }
+}

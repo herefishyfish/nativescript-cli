@@ -1,0 +1,890 @@
+namespace ns.platforms.android
+
+/// Extracts the `package` attribute from an `AndroidManifest.xml` document using `xml.Scanner`.
+pub fn parse_manifest_package(xml_text: str) -> Option<str> {
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(xml_text))
+    scanner.finish()
+    loop {
+        let step = try {
+            scanner.next()?
+        } catch {
+            xml.Error.Malformed { .. }
+            | xml.Error.Truncated { .. }
+            | xml.Error.TooLarge { .. }
+            | xml.Error.TooManyAttributes { .. }
+            | xml.Error.WrongState { .. } => return .None
+        }
+        match step {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                if token.named(buf, "manifest") {
+                    if token.attr(buf, "package") is .Some(attr) {
+                        let pkg = attr.value(buf)
+                        if !pkg.is_empty() {
+                            return .Some(pkg)
+                        }
+                    }
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+    .None
+}
+
+/// Converts an npm plugin name into a Gradle-safe AAR base name (e.g. `@nativescript/core` -> `nativescript-core`).
+pub fn sanitize_aar_name(pkg_name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_dash = true
+    for i in 0..pkg_name.len() {
+        let c = pkg_name.byte(i)
+        let is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if is_alnum {
+            out.push_byte(c)
+            prev_dash = false
+        } else if c == '_' {
+            out.push_byte('_')
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let s = out.to_str() ?? "plugin"
+    let trimmed = if s.ends_with("-") && s.len() > 1 {
+        let v: view str = s[0..(s.len() - 1)]
+        v.to_owned()
+    } else {
+        s
+    }
+    if trimmed.is_empty() { "plugin" } else { trimmed }
+}
+
+priv fn capitalize_first(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let first = s.byte(0)
+    let out = std.bytes.Bytes.new()
+    if first >= 'a' && first <= 'z' {
+        out.push_byte(first - 32u8)
+    } else {
+        out.push_byte(first)
+    }
+    if s.len() > 1 {
+        let rest: view str = s[1..]
+        out.push_str(rest)
+    }
+    out.to_str() ?? s
+}
+
+/// Resolves the Gradle wrapper or explicit `--gradle-path` executable.
+pub fn resolve_gradle_executable(
+    android_dir: str,
+    gradle_path_override: Option<str>,
+) -> str needs { std.sys.Fs } {
+    if gradle_path_override is .Some(gp) && !gp.trim().is_empty() {
+        return gp.trim()
+    }
+    let wrapper_name = if std.os.target() is .Windows { "gradlew.bat" } else { "gradlew" }
+    let local_wrapper = ns.platforms.assets.join_path(android_dir, wrapper_name)
+    if ns.platforms.assets.path_exists(local_wrapper) {
+        return local_wrapper
+    }
+    if std.os.target() is .Windows { "gradle.bat" } else { "gradle" }
+}
+
+/// Builds the exact Gradle CLI arguments for Android APK/AAB compilation.
+pub fn build_gradle_args(
+    req: ns.core.ports.BuildRequest,
+    cfg: ns.core.config.NativeScriptConfig,
+    facts_file: str,
+    android_dir: str,
+) -> Vec<str> {
+    let args: Vec<str> = []
+    if req.clean {
+        args.push("clean")
+    }
+
+    let task_prefix = if req.aab { "bundle" } else { "assemble" }
+    let flavor_part = match req.gradle_flavor {
+        .Some(fl) if !fl.trim().is_empty() => capitalize_first(fl.trim())
+        _ => ""
+    }
+    let variant = if req.release { "Release" } else { "Debug" }
+    args.push("$task_prefix$flavor_part$variant")
+
+    let app_path_abs = ns.platforms.assets.join_path(req.project_dir, cfg.app_path)
+    let app_res_abs = ns.platforms.assets.join_path(req.project_dir, cfg.app_resources_path)
+    let rel_app = ns.core.gradle_facts.normalize_facts_path(android_dir, app_path_abs)
+    let rel_res = ns.core.gradle_facts.normalize_facts_path(android_dir, app_res_abs)
+    let norm_facts = ns.core.gradle_facts.normalize_facts_path(android_dir, facts_file)
+
+    args.push("-PappPath=$rel_app")
+    args.push("-PappResourcesPath=$rel_res")
+    args.push("-Pnativescript.factsFile=$norm_facts")
+
+    let app_id = ns.core.config.effective_app_id(cfg, .Android)
+    if !app_id.is_empty() {
+        args.push("-PapplicationId=$app_id")
+    }
+
+    if req.compile_sdk is .Some(sdk) {
+        args.push("-PcompileSdk=android-$sdk")
+    }
+
+    if req.release {
+        args.push("-Prelease")
+    }
+
+    if req.key_store_path is .Some(ks) && !ks.trim().is_empty() {
+        args.push("-PksPath=$ks")
+    }
+    if req.key_store_alias is .Some(al) && !al.trim().is_empty() {
+        args.push("-Palias=$al")
+    }
+    if req.key_store_password is .Some(kp) && !kp.trim().is_empty() {
+        args.push("-PksPassword=$kp")
+    }
+    if req.key_store_alias_password is .Some(ap) && !ap.trim().is_empty() {
+        args.push("-Ppassword=$ap")
+    }
+
+    if req.gradle_args is .Some(extra) && !extra.trim().is_empty() {
+        for tok in ns.platforms.assets.split_shell_args(extra) {
+            args.push(tok.clone())
+        }
+    }
+
+    args
+}
+
+priv fn runtime_package_for_android(cfg: ns.core.config.NativeScriptConfig) -> str {
+    match cfg.android.runtime_package_name {
+        .Some(rp) if !rp.trim().is_empty() => rp.trim()
+        _ => "@nativescript/android"
+    }
+}
+
+priv fn interpolate_placeholder_file(path: str, app_id: str, project_name: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if !ns.platforms.assets.is_file(path) {
+        return
+    }
+    let .Some(text) = ns.platforms.assets.read_text_opt(path) else { return }
+    let updated = text.replace("__PACKAGE__", app_id).replace("__NAME__", project_name)
+    if updated != text {
+        ns.platforms.assets.write_text_ensured(path, updated)?
+    }
+}
+
+pub fn add_platform(
+    project_dir: str,
+    version: Option<str>,
+    framework_path: Option<str>,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.PackageManager,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let start_ms = ns.platforms.assets.now_ms()
+    ns.core.progress.ProgressSink.emit(.StageStart {
+        stage: "platform-add",
+        detail: "Adding Android platform",
+    })
+
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv {
+            command: .Some("platform add"),
+            platform: .Some("android"),
+            project_dir: project_dir.clone(),
+        },
+        .None,
+    )?
+
+    let runtime_pkg = runtime_package_for_android(cfg)
+    let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), .None)?
+    let pkg_spec = match framework_path {
+        .Some(fp) if !fp.trim().is_empty() => fp.trim()
+        _ => match version {
+            .Some(v) if !v.trim().is_empty() => "$runtime_pkg@${v.trim()}"
+            _ => runtime_pkg.clone()
+        }
+    }
+
+    ns.core.ports.PackageManager.add_packages(
+        project_dir,
+        pm,
+        [pkg_spec],
+        ns.core.ports.InstallOptions { save_dev: true },
+    )?
+
+    let android_dir = ns.platforms.assets.join_path3(project_dir, cfg.build_path, "android")
+    ns.platforms.assets.ensure_dir(android_dir)?
+
+    let framework_src = ns.platforms.assets.join_path3(project_dir, "node_modules/$runtime_pkg", "framework")
+    if ns.platforms.assets.is_dir(framework_src) {
+        let _ = ns.platforms.assets.copy_dir_recursive(framework_src, android_dir)?
+    }
+
+    let app_id = ns.core.config.effective_app_id(cfg, .Android)
+    let effective_id = if app_id.is_empty() { "org.nativescript.app" } else { app_id }
+    let proj_name = if cfg.project_name.is_empty() {
+        ns.platforms.assets.base_name(project_dir)
+    } else {
+        cfg.project_name.clone()
+    }
+
+    interpolate_placeholder_file(ns.platforms.assets.join_path(android_dir, "settings.gradle"), effective_id, proj_name)?
+    interpolate_placeholder_file(ns.platforms.assets.join_path(android_dir, "app/build.gradle"), effective_id, proj_name)?
+    interpolate_placeholder_file(
+        ns.platforms.assets.join_path(android_dir, "app/src/main/AndroidManifest.xml"),
+        effective_id,
+        proj_name,
+    )?
+
+    let elapsed = ns.platforms.assets.now_ms() - start_ms
+    ns.core.progress.ProgressSink.emit(.StageDone { stage: "platform-add", elapsed_ms: elapsed, ok: true })
+}
+
+pub fn remove_platform(
+    project_dir: str,
+) needs {
+    std.sys.Fs,
+    ns.core.ports.ConfigLoader,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv {
+            command: .Some("platform remove"),
+            platform: .Some("android"),
+            project_dir: project_dir.clone(),
+        },
+        .None,
+    )?
+    let android_dir = ns.platforms.assets.join_path3(project_dir, cfg.build_path, "android")
+    ns.platforms.assets.remove_tree_if_exists(android_dir)?
+    ns.core.progress.ProgressSink.emit(.LogLine {
+        source: "android",
+        level: .Success,
+        text: "Removed Android platform at $android_dir",
+    })
+}
+
+pub fn update_platform(
+    project_dir: str,
+    version: Option<str>,
+    framework_path: Option<str>,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.PackageManager,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    remove_platform(project_dir)?
+    add_platform(project_dir, version, framework_path)?
+}
+
+pub fn clean_platform(
+    project_dir: str,
+    framework_path: Option<str>,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.PackageManager,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    remove_platform(project_dir)?
+    add_platform(project_dir, .None, framework_path)?
+}
+
+priv fn sync_android_app_resources(
+    res_src_dir: str,
+    android_dir: str,
+) -> u64 needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if !ns.platforms.assets.is_dir(res_src_dir) {
+        return 0
+    }
+    let main_dir = ns.platforms.assets.join_path(android_dir, "app/src/main")
+    let res_dst_dir = ns.platforms.assets.join_path(main_dir, "res")
+    ns.platforms.assets.ensure_dir(res_dst_dir)?
+
+    let copied: u64 = 0
+    let modern_src = ns.platforms.assets.join_path(res_src_dir, "src")
+    if ns.platforms.assets.is_dir(modern_src) {
+        copied += ns.platforms.assets.copy_dir_recursive(modern_src, ns.platforms.assets.join_path(android_dir, "app/src"))?
+    } else {
+        let entries = ns.platforms.assets.list_dir_cli(res_src_dir)?
+        for entry in entries {
+            let src_item = ns.platforms.assets.join_path(res_src_dir, entry.name)
+            if entry.kind is .File && entry.name == "AndroidManifest.xml" {
+                ns.platforms.assets.copy_file_ensured(src_item, ns.platforms.assets.join_path(main_dir, "AndroidManifest.xml"))?
+                copied += 1
+            } else if entry.kind is .File && entry.name == "app.gradle" {
+                ns.platforms.assets.copy_file_ensured(src_item, ns.platforms.assets.join_path(android_dir, "app/app.gradle"))?
+                copied += 1
+            } else if entry.kind is .Dir {
+                copied += ns.platforms.assets.copy_dir_recursive(src_item, ns.platforms.assets.join_path(res_dst_dir, entry.name))?
+            } else if entry.kind is .File {
+                ns.platforms.assets.copy_file_ensured(src_item, ns.platforms.assets.join_path(android_dir, entry.name))?
+                copied += 1
+            }
+        }
+    }
+
+    // Always copy app.gradle if placed directly in App_Resources/Android/app.gradle alongside src/.
+    let app_gradle = ns.platforms.assets.join_path(res_src_dir, "app.gradle")
+    if ns.platforms.assets.is_file(app_gradle) {
+        ns.platforms.assets.copy_file_ensured(app_gradle, ns.platforms.assets.join_path(android_dir, "app/app.gradle"))?
+        copied += 1
+    }
+
+    copied
+}
+
+priv fn encode_dependencies_json(plugins: Vec<ns.core.plugins.PluginPackageInfo>, android_dir: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    for i in 0..plugins.len() {
+        if i > 0 { b.push_byte(',') }
+        let p = plugins[i]
+        let rel_dir = ns.core.gradle_facts.normalize_facts_path(android_dir, p.package_dir)
+        b.push_str("{\"name\":")
+        b.push_str(std.json.encode(p.name))
+        b.push_str(",\"directory\":")
+        b.push_str(std.json.encode(rel_dir))
+        b.push_str(",\"depth\":0}")
+    }
+    b.push_byte(']')
+    let raw = b.to_str() ?? "[]"
+    std.json.format_pretty(raw) ?? raw
+}
+
+priv fn plugin_needs_aar_build(native_dir: str) -> bool needs { std.sys.Fs } {
+    ns.platforms.assets.is_dir(ns.platforms.assets.join_path(native_dir, "res"))
+        || ns.platforms.assets.is_dir(ns.platforms.assets.join_path(native_dir, "java"))
+        || ns.platforms.assets.is_file(ns.platforms.assets.join_path(native_dir, "AndroidManifest.xml"))
+}
+
+priv fn stage_plugin_aar_path(
+    plugin: ns.core.plugins.PluginPackageInfo,
+    android_dir: str,
+    build_in_platforms: bool,
+) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ns.core.error.CliError } {
+    let aar_name = sanitize_aar_name(plugin.name)
+    let native_dir = ns.platforms.assets.join_path(plugin.package_dir, "platforms/android")
+    let out_dir = if build_in_platforms {
+        ns.platforms.assets.join_path3(android_dir, "plugins", aar_name)
+    } else {
+        native_dir.clone()
+    }
+    let aar_path = ns.platforms.assets.join_path(out_dir, "$aar_name.aar")
+
+    // If plugin has Android native sources and no prebuilt AAR yet, stage vendor/gradle-plugin metadata if available.
+    if !ns.platforms.assets.is_file(aar_path) && plugin_needs_aar_build(native_dir) {
+        if build_in_platforms {
+            ns.platforms.assets.ensure_dir(out_dir)?
+            if ns.platforms.assets.find_assets_root() is .Some(assets_root) {
+                let gp_dir = ns.platforms.assets.join_path(assets_root, ns.platforms.assets.ASSET_GRADLE_PLUGIN_DIR)
+                if ns.platforms.assets.is_dir(gp_dir) {
+                    let stage_marker = ns.platforms.assets.join_path(out_dir, ".ns-gradle-plugin-dir")
+                    ns.platforms.assets.write_text_ensured(stage_marker, gp_dir)?
+                }
+            }
+        }
+    }
+
+    (aar_name, aar_path)
+}
+
+/// Performs native Android prepare: `.nshashes`, `App_Resources/Android` sync, `dependencies.json` + SHA-256,
+/// `nativescript-gradle.json` schema v1, AAR staging honoring `android.pluginBuildLocation`, and runtime `package.json`.
+pub fn prepare(
+    req: ns.core.ports.PrepareRequest,
+) -> str needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.ProjectScanner,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let start_ms = ns.platforms.assets.now_ms()
+    ns.core.progress.ProgressSink.emit(.StageStart {
+        stage: "prepare-android",
+        detail: "Preparing Android native project",
+    })
+
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        req.project_dir,
+        ns.core.config.ConfigEnv {
+            command: .Some("prepare"),
+            platform: .Some("android"),
+            release: req.release,
+            env: req.env_vars.clone(),
+            project_dir: req.project_dir.clone(),
+        },
+        .None,
+    )?
+
+    let android_dir = ns.platforms.assets.join_path3(req.project_dir, cfg.build_path, "android")
+    if !ns.platforms.assets.is_dir(android_dir) {
+        fail ns.core.error.CliError.new(
+            .PlatformNotInstalled,
+            "NS_ANDROID_NOT_INSTALLED",
+            "Android platform is not installed at $android_dir",
+        ).with_hint("Run `ns platform add android` first.")
+    }
+
+    let app_res_android = ns.platforms.assets.join_path3(req.project_dir, cfg.app_resources_path, "Android")
+
+    // 1. Scan & topologically sort plugins.
+    let scan_report = ns.core.ports.ProjectScanner.scan_plugins(req.project_dir, cfg)?
+    let graph = ns.core.plugins.resolve_plugin_graph(
+        scan_report.included,
+        cfg.native_dependencies,
+        cfg.ignored_native_dependencies,
+    )
+
+    // 2. Compute `.nshashes` across App_Resources/Android to avoid redundant native copies.
+    let hashes_path = ns.platforms.assets.join_path(android_dir, ".nshashes")
+    let prev_hashes = match ns.platforms.assets.read_text_opt(hashes_path) {
+        .Some(txt) => (try ns.core.hashes.decode_nshashes(txt)).ok() ?? ns.core.hashes.HashManifest {}
+        .None => ns.core.hashes.HashManifest {}
+    }
+    let cur_files: Map<str, str> = Map.new()
+    ns.platforms.assets.collect_tree_hashes(app_res_android, "App_Resources/Android", mut cur_files)?
+    let cur_hashes = ns.core.hashes.HashManifest { files: cur_files }
+    let diff = ns.core.hashes.diff_hashes(prev_hashes, cur_hashes)
+
+    if !req.skip_native && (req.force || diff.has_changes() || !ns.platforms.assets.path_exists(hashes_path)) {
+        let copied = sync_android_app_resources(app_res_android, android_dir)?
+        ns.platforms.assets.write_text_ensured(hashes_path, ns.core.hashes.encode_nshashes(cur_hashes))?
+        ns.core.progress.ProgressSink.emit(.LogLine {
+            source: "android",
+            level: .Info,
+            text: "Synced App_Resources/Android ($copied files updated)",
+        })
+    } else {
+        ns.core.progress.ProgressSink.emit(.LogLine {
+            source: "android",
+            level: .Debug,
+            text: "Skipped App_Resources/Android sync (.nshashes unchanged)",
+        })
+    }
+
+    // Inspect AndroidManifest.xml with xml.Scanner if present.
+    let manifest_path = ns.platforms.assets.join_path(android_dir, "app/src/main/AndroidManifest.xml")
+    if ns.platforms.assets.read_text_opt(manifest_path) is .Some(xml_text) {
+        if parse_manifest_package(xml_text) is .Some(pkg) {
+            ns.core.progress.ProgressSink.emit(.LogLine {
+                source: "android",
+                level: .Debug,
+                text: "AndroidManifest.xml package=$pkg",
+            })
+        }
+    }
+
+    // 3. Write dependencies.json and compute its SHA-256.
+    let android_plugins: Vec<ns.core.plugins.PluginPackageInfo> = []
+    for p in graph.ordered {
+        if p.has_android_native || p.is_ns_plugin {
+            android_plugins.push(p.clone())
+        }
+    }
+    let deps_json = encode_dependencies_json(android_plugins, android_dir)
+    let deps_json_path = ns.platforms.assets.join_path(android_dir, "dependencies.json")
+    ns.platforms.assets.write_text_ensured(deps_json_path, deps_json)?
+    let deps_sha256 = ns.core.hashes.sha256_hex(std.bytes.of_str(deps_json))
+
+    // 4. Build GradleFacts (schema v1) honoring `android.pluginBuildLocation`.
+    let build_in_platforms = match cfg.android.plugin_build_location {
+        .Some(loc) => std.text.ascii_lower_str(loc.trim()) == "platforms"
+        .None => false
+    }
+
+    let facts_plugins: Vec<ns.core.gradle_facts.GradleFactsPlugin> = []
+    for p in android_plugins {
+        let native_dir = ns.platforms.assets.join_path(p.package_dir, "platforms/android")
+        let (aar_name, aar_abs) = stage_plugin_aar_path(p, android_dir, build_in_platforms)?
+        facts_plugins.push(ns.core.gradle_facts.GradleFactsPlugin {
+            name: p.name.clone(),
+            package_dir: ns.core.gradle_facts.normalize_facts_path(android_dir, p.package_dir),
+            native_dir: ns.core.gradle_facts.normalize_facts_path(android_dir, native_dir),
+            aar_name,
+            aar: ns.core.gradle_facts.normalize_facts_path(android_dir, aar_abs),
+            dependencies: p.dependencies.clone(),
+            options: p.plugin_variables.clone(),
+        })
+    }
+
+    let runtime_pkg = runtime_package_for_android(cfg)
+    let runtime_pkg_json = ns.platforms.assets.join_path3(req.project_dir, "node_modules/$runtime_pkg", "package.json")
+    let runtime_ver = ns.platforms.assets.read_package_version(runtime_pkg_json) ?? "9.0.0"
+
+    let facts = ns.core.gradle_facts.GradleFacts {
+        schema_version: ns.core.gradle_facts.GRADLE_FACTS_SCHEMA_VERSION,
+        min_reader_schema_version: ns.core.gradle_facts.GRADLE_FACTS_MIN_READER_VERSION,
+        cli: ns.core.gradle_facts.GradleFactsCli { version: ns.core.model.COMPAT_CLI_VERSION },
+        runtime: ns.core.gradle_facts.GradleFactsRuntime { name: runtime_pkg, version: runtime_ver.clone() },
+        dependencies_json: ns.core.gradle_facts.GradleFactsDepsHash { sha256: deps_sha256 },
+        capabilities: ["pluginBuildLocation"],
+        project: ns.core.gradle_facts.GradleFactsProject {
+            root: ns.core.gradle_facts.normalize_facts_path(android_dir, req.project_dir),
+            app_dir: ns.core.gradle_facts.normalize_facts_path(
+                android_dir,
+                ns.platforms.assets.join_path(req.project_dir, cfg.app_path),
+            ),
+            app_resources_dir: ns.core.gradle_facts.normalize_facts_path(
+                android_dir,
+                ns.platforms.assets.join_path(req.project_dir, cfg.app_resources_path),
+            ),
+        },
+        plugins: facts_plugins,
+    }
+    let facts_json = ns.core.gradle_facts.encode_gradle_facts(facts)?
+    let facts_path = ns.platforms.assets.join_path(android_dir, "nativescript-gradle.json")
+    ns.platforms.assets.write_text_ensured(facts_path, facts_json)?
+
+    // 5. Project runtime `app/package.json` into `platforms/android/app/src/main/assets/app/package.json`.
+    let proj_name = if cfg.project_name.is_empty() {
+        ns.platforms.assets.base_name(req.project_dir)
+    } else {
+        cfg.project_name.clone()
+    }
+    let runtime_pkg_content = ns.core.runtime_pkg.project_runtime_package_json(
+        ns.core.runtime_pkg.RuntimeProjectionInput {
+            project_name: proj_name,
+            config: cfg,
+            platform: .Android,
+            runtime_version: runtime_ver,
+            release: req.release,
+        },
+    )?
+    let runtime_app_pkg = ns.platforms.assets.join_path(android_dir, "app/src/main/assets/app/package.json")
+    ns.platforms.assets.write_text_ensured(runtime_app_pkg, runtime_pkg_content)?
+
+    let elapsed = ns.platforms.assets.now_ms() - start_ms
+    ns.core.progress.ProgressSink.emit(.StageDone { stage: "prepare-android", elapsed_ms: elapsed, ok: true })
+    android_dir
+}
+
+priv fn expected_android_artifact_path(
+    android_dir: str,
+    aab: bool,
+    release: bool,
+    flavor: Option<str>,
+) -> str {
+    let variant_dir = if release { "release" } else { "debug" }
+    let flavor_seg = match flavor {
+        .Some(fl) if !fl.trim().is_empty() => "${fl.trim()}/"
+        _ => ""
+    }
+    if aab {
+        ns.platforms.assets.join_path(
+            android_dir,
+            "app/build/outputs/bundle/$flavor_seg$variant_dir/app-$variant_dir.aab",
+        )
+    } else {
+        ns.platforms.assets.join_path(
+            android_dir,
+            "app/build/outputs/apk/$flavor_seg$variant_dir/app-$variant_dir.apk",
+        )
+    }
+}
+
+pub fn build(
+    req: ns.core.ports.BuildRequest,
+) -> ns.core.ports.BuildResult needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.ProcessRunner,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let start_ms = ns.platforms.assets.now_ms()
+    ns.core.progress.ProgressSink.emit(.StageStart {
+        stage: "build-android",
+        detail: if req.aab { "Building Android App Bundle (.aab)" } else { "Building Android APK (.apk)" },
+    })
+
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        req.project_dir,
+        ns.core.config.ConfigEnv {
+            command: .Some("build"),
+            platform: .Some("android"),
+            release: req.release,
+            env: req.env_vars.clone(),
+            project_dir: req.project_dir.clone(),
+        },
+        .None,
+    )?
+
+    let android_dir = ns.platforms.assets.join_path3(req.project_dir, cfg.build_path, "android")
+    if !ns.platforms.assets.is_dir(android_dir) {
+        fail ns.core.error.CliError.new(
+            .PlatformNotInstalled,
+            "NS_ANDROID_NOT_INSTALLED",
+            "Android platform is not installed at $android_dir",
+        ).with_hint("Run `ns platform add android` first.")
+    }
+
+    let facts_file = ns.platforms.assets.join_path(android_dir, "nativescript-gradle.json")
+    let gradle_exe = resolve_gradle_executable(android_dir, req.gradle_path)
+    let gradle_args = build_gradle_args(req, cfg, facts_file, android_dir)
+
+    let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
+        program: gradle_exe.clone(),
+        args: gradle_args,
+        cwd: .Some(android_dir.clone()),
+        stream_tag: .Some("gradle"),
+    })?
+
+    if code != 0 {
+        let elapsed = ns.platforms.assets.now_ms() - start_ms
+        ns.core.progress.ProgressSink.emit(.StageDone { stage: "build-android", elapsed_ms: elapsed, ok: false })
+        fail ns.core.error.CliError.new(
+            .BuildFailed,
+            "NS_GRADLE_FAILED",
+            "Gradle build failed ($gradle_exe) with exit code $code",
+        )
+    }
+
+    let artifact_path = expected_android_artifact_path(android_dir, req.aab, req.release, req.gradle_flavor)
+    let final_artifact = match req.copy_to {
+        .Some(dest) if !dest.trim().is_empty() => {
+            let dest_clean = dest.trim()
+            if ns.platforms.assets.is_file(artifact_path) {
+                ns.platforms.assets.copy_file_ensured(artifact_path, dest_clean)?
+            }
+            dest_clean
+        }
+        _ => artifact_path
+    }
+
+    let mode: ns.core.model.BuildMode = if req.release { .Release } else { .Debug }
+    let elapsed = ns.platforms.assets.now_ms() - start_ms
+    ns.core.progress.ProgressSink.emit(.StageDone { stage: "build-android", elapsed_ms: elapsed, ok: true })
+    ns.core.progress.ProgressSink.emit(.Artifact { platform: "android", path: final_artifact.clone() })
+    ns.core.ports.BuildResult {
+        platform: .Android,
+        artifact_path: final_artifact,
+        build_mode: mode,
+    }
+}
+
+pub fn open_ide(
+    project_dir: str,
+) needs {
+    std.sys.Fs,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.ProcessRunner,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv { command: .Some("open"), platform: .Some("android"), project_dir: project_dir.clone() },
+        .None,
+    )?
+    let android_dir = ns.platforms.assets.join_path3(project_dir, cfg.build_path, "android")
+    if !ns.platforms.assets.is_dir(android_dir) {
+        fail ns.core.error.CliError.new(
+            .PlatformNotInstalled,
+            "NS_ANDROID_NOT_INSTALLED",
+            "Android platform directory not found: $android_dir",
+        )
+    }
+
+    let spec = match std.os.target() {
+        .MacOs => ns.core.ports.ProcessSpec {
+            program: "open",
+            args: ["-a", "Android Studio", android_dir.clone()],
+        }
+        .Windows => {
+            let studio = ns.core.ports.ProcessRunner.which("studio64.exe")
+                ?? ns.core.ports.ProcessRunner.which("studio.bat")
+                ?? "studio64.exe"
+            ns.core.ports.ProcessSpec { program: studio, args: [android_dir.clone()] }
+        }
+        _ => {
+            let studio = ns.core.ports.ProcessRunner.which("studio.sh")
+                ?? ns.core.ports.ProcessRunner.which("android-studio")
+                ?? "studio.sh"
+            ns.core.ports.ProcessSpec { program: studio, args: [android_dir.clone()] }
+        }
+    }
+    let _ = ns.core.ports.ProcessRunner.run(spec)?
+    ns.core.progress.ProgressSink.emit(.LogLine {
+        source: "android",
+        level: .Success,
+        text: "Opened Android Studio for $android_dir",
+    })
+}
+
+pub fn build_plugin_aar(
+    plugin_dir: str,
+    gradle_path: Option<str>,
+    gradle_args: Option<str>,
+) -> str needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    ns.core.ports.ProcessRunner,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let start_ms = ns.platforms.assets.now_ms()
+    ns.core.progress.ProgressSink.emit(.StageStart {
+        stage: "plugin-aar",
+        detail: "Building Android plugin AAR for $plugin_dir",
+    })
+
+    let gp_src = ns.platforms.assets.resolve_asset_path(ns.platforms.assets.ASSET_GRADLE_PLUGIN_DIR)?
+    let android_native_dir = ns.platforms.assets.join_path(plugin_dir, "platforms/android")
+    let work_dir = if ns.platforms.assets.is_dir(android_native_dir) {
+        android_native_dir
+    } else {
+        plugin_dir.clone()
+    }
+    let build_stage = ns.platforms.assets.join_path(work_dir, ".ns-aar-build")
+    let _ = ns.platforms.assets.copy_dir_recursive(gp_src, build_stage)?
+
+    let gradle_exe = resolve_gradle_executable(build_stage, gradle_path)
+    let args: Vec<str> = ["assembleRelease", "-PpluginDir=$work_dir"]
+    if gradle_args is .Some(extra) && !extra.trim().is_empty() {
+        for tok in ns.platforms.assets.split_shell_args(extra) {
+            args.push(tok.clone())
+        }
+    }
+
+    let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
+        program: gradle_exe,
+        args,
+        cwd: .Some(build_stage.clone()),
+        stream_tag: .Some("gradle-plugin"),
+    })?
+    let elapsed = ns.platforms.assets.now_ms() - start_ms
+    ns.core.progress.ProgressSink.emit(.StageDone { stage: "plugin-aar", elapsed_ms: elapsed, ok: code == 0 })
+    if code != 0 {
+        fail ns.core.error.CliError.new(
+            .PluginError,
+            "NS_PLUGIN_AAR_FAILED",
+            "Plugin AAR Gradle build failed with exit code $code",
+        )
+    }
+
+    let pkg_name = ns.platforms.assets.read_package_name(ns.platforms.assets.join_path(plugin_dir, "package.json"))
+        ?? ns.platforms.assets.base_name(plugin_dir)
+    let aar_name = sanitize_aar_name(pkg_name)
+    let built_aar = ns.platforms.assets.join_path(build_stage, "build/outputs/aar/app-release.aar")
+    let dest_aar = ns.platforms.assets.join_path(work_dir, "$aar_name.aar")
+    if ns.platforms.assets.is_file(built_aar) {
+        ns.platforms.assets.copy_file_ensured(built_aar, dest_aar)?
+    }
+    dest_aar
+}
+
+pub fn generate_typings(
+    project_dir: str,
+    format: str,
+    jars: Vec<str>,
+    aars: Vec<str>,
+    copy_to: Option<str>,
+    filter: Option<str>,
+) -> str needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.ProcessRunner,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let start_ms = ns.platforms.assets.now_ms()
+    ns.core.progress.ProgressSink.emit(.StageStart {
+        stage: "typings-android",
+        detail: "Generating Android TypeScript declarations ($format)",
+    })
+
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv { command: .Some("typings"), platform: .Some("android"), project_dir: project_dir.clone() },
+        .None,
+    )?
+    let out_dir = match copy_to {
+        .Some(c) if !c.trim().is_empty() => c.trim()
+        _ => ns.platforms.assets.join_path(project_dir, "typings/android")
+    }
+    ns.platforms.assets.ensure_dir(out_dir)?
+
+    let android_dir = ns.platforms.assets.join_path3(project_dir, cfg.build_path, "android")
+    let dts_jar = ns.platforms.assets.join_path(android_dir, "build-tools/dts-generator.jar")
+
+    let args: Vec<str> = ["-jar", dts_jar, "-output", out_dir.clone()]
+    if !jars.is_empty() || !aars.is_empty() {
+        let inputs: Vec<str> = []
+        for j in jars { inputs.push(j.clone()) }
+        for a in aars { inputs.push(a.clone()) }
+        args.push("-input")
+        args.push(std.text.join(inputs, ","))
+    }
+    if filter is .Some(f) && !f.trim().is_empty() {
+        args.push("-filter")
+        args.push(f.trim())
+    }
+
+    let env: Map<str, str> = Map.new()
+    env.insert("TNS_TYPESCRIPT_DECLARATIONS_PATH", out_dir.clone())
+
+    let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
+        program: "java",
+        args,
+        cwd: .Some(project_dir.clone()),
+        env,
+        stream_tag: .Some("dts-generator"),
+    })?
+    let elapsed = ns.platforms.assets.now_ms() - start_ms
+    ns.core.progress.ProgressSink.emit(.StageDone { stage: "typings-android", elapsed_ms: elapsed, ok: code == 0 })
+    if code != 0 {
+        fail ns.core.error.CliError.new(
+            .BuildFailed,
+            "NS_TYPINGS_FAILED",
+            "Android typings generation failed with exit code $code",
+        )
+    }
+    out_dir
+}
+
+pub fn embed(
+    project_dir: str,
+    host_path: str,
+    host_module: str,
+) needs {
+    std.sys.Fs,
+    ns.core.ports.ConfigLoader,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv { command: .Some("embed"), platform: .Some("android"), project_dir: project_dir.clone() },
+        .None,
+    )?
+    let android_dir = ns.platforms.assets.join_path3(project_dir, cfg.build_path, "android")
+    ns.platforms.assets.ensure_dir(android_dir)?
+
+    let module_name = if host_module.trim().is_empty() { "nativescript" } else { host_module.trim() }
+    let manifest = "{\"platform\":\"android\",\"hostProjectPath\":${std.json.encode(host_path)},\"hostProjectModuleName\":${std.json.encode(module_name)}}"
+    let embed_file = ns.platforms.assets.join_path(android_dir, "embed-config.json")
+    ns.platforms.assets.write_text_ensured(embed_file, std.json.format_pretty(manifest) ?? manifest)?
+
+    ns.core.progress.ProgressSink.emit(.LogLine {
+        source: "android",
+        level: .Success,
+        text: "Configured Android embed target ($host_path / module $module_name)",
+    })
+}

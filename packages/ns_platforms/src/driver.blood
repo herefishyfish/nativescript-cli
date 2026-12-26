@@ -1,0 +1,235 @@
+namespace ns.platforms.driver
+
+priv fn build_hook_suffix(platform: ns.core.model.PlatformKind) -> str {
+    match platform {
+        .Android => "Android"
+        .Ios => "IOS"
+        .VisionOs => "VisionOS"
+        .Tvos => "TvOS"
+        .Custom(name) => name.clone()
+    }
+}
+
+priv fn list_installed_platforms(
+    project_dir: str,
+    cfg: ns.core.config.NativeScriptConfig,
+) -> Vec<ns.core.ports.InstalledPlatformSummary> needs { std.sys.Fs } {
+    let out: Vec<ns.core.ports.InstalledPlatformSummary> = []
+    let build_root = ns.platforms.assets.join_path(project_dir, cfg.build_path)
+    if !ns.platforms.assets.is_dir(build_root) {
+        return out
+    }
+    let entries = (try std.sys.Fs.list(build_root)).ok() ?? []
+    for entry in entries {
+        if !(entry.kind is .Dir) {
+            continue
+        }
+        let platform = ns.core.model.PlatformKind.parse(entry.name)
+        let runtime_pkg: str = match platform {
+            .Android => cfg.android.runtime_package_name.clone() ?? "@nativescript/android"
+            .Ios => cfg.ios.runtime_package_name.clone() ?? "@nativescript/ios"
+            .VisionOs => cfg.visionos.runtime_package_name.clone() ?? "@nativescript/visionos"
+            .Tvos => cfg.tvos.runtime_package_name.clone() ?? "@nativescript/tvos"
+            .Custom(name) => ns.platforms.custom_platform.resolve_custom_runtime_package(cfg, name)
+        }
+        let runtime_ver = ns.platforms.assets.read_package_version(
+            ns.platforms.assets.join_path3(project_dir, "node_modules/$runtime_pkg", "package.json"),
+        )
+        let plat_dir = ns.platforms.assets.join_path(build_root, entry.name)
+        let prepared = match platform {
+            .Android => ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, "nativescript-gradle.json"))
+                || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, ".nshashes"))
+            _ => ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, "app/package.json"))
+                || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, "Podfile"))
+        }
+        out.push(ns.core.ports.InstalledPlatformSummary {
+            platform,
+            runtime_package: runtime_pkg,
+            runtime_version: runtime_ver,
+            prepared,
+            platform_dir: plat_dir,
+        })
+    }
+    out.sort_by { a, b => a.platform.canonical_name().cmp(b.platform.canonical_name()) }
+    out
+}
+
+/// Polymorphic live `PlatformDriver` dispatching cleanly across Android, Apple (iOS/visionOS/tvOS), and Custom platforms.
+pub layer PlatformDriver.Live: ns.core.ports.PlatformDriver
+    needs {
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Clock,
+        ns.core.ports.ConfigLoader,
+        ns.core.ports.PackageManager,
+        ns.core.ports.ProjectScanner,
+        ns.core.ports.ProcessRunner,
+        ns.core.progress.ProgressSink,
+    }
+{
+    fn list_platforms(project_dir: str) -> Vec<ns.core.ports.InstalledPlatformSummary> fails { ns.core.error.CliError } {
+        let cfg = ns.core.ports.ConfigLoader.load_project_config(
+            project_dir,
+            ns.core.config.ConfigEnv { command: .Some("platform list"), project_dir: project_dir.clone() },
+            .None,
+        )?
+        list_installed_platforms(project_dir, cfg)
+    }
+
+    fn add_platform(
+        project_dir: str,
+        platform: ns.core.model.PlatformKind,
+        version: Option<str>,
+        framework_path: Option<str>,
+    ) fails { ns.core.error.CliError } {
+        match platform {
+            .Android => ns.platforms.android.add_platform(project_dir, version, framework_path)?
+            .Ios | .VisionOs | .Tvos => ns.platforms.apple.add_platform(project_dir, platform, version, framework_path)?
+            .Custom(name) => ns.platforms.custom_platform.add_platform(project_dir, name, version, framework_path)?
+        }
+    }
+
+    fn remove_platform(
+        project_dir: str,
+        platform: ns.core.model.PlatformKind,
+    ) fails { ns.core.error.CliError } {
+        match platform {
+            .Android => ns.platforms.android.remove_platform(project_dir)?
+            .Ios | .VisionOs | .Tvos => ns.platforms.apple.remove_platform(project_dir, platform)?
+            .Custom(name) => ns.platforms.custom_platform.remove_platform(project_dir, name)?
+        }
+    }
+
+    fn update_platform(
+        project_dir: str,
+        platform: ns.core.model.PlatformKind,
+        version: Option<str>,
+        framework_path: Option<str>,
+    ) fails { ns.core.error.CliError } {
+        match platform {
+            .Android => ns.platforms.android.update_platform(project_dir, version, framework_path)?
+            .Ios | .VisionOs | .Tvos => ns.platforms.apple.update_platform(project_dir, platform, version, framework_path)?
+            .Custom(name) => {
+                ns.platforms.custom_platform.remove_platform(project_dir, name)?
+                ns.platforms.custom_platform.add_platform(project_dir, name, version, framework_path)?
+            }
+        }
+    }
+
+    fn clean_platform(
+        project_dir: str,
+        platform: ns.core.model.PlatformKind,
+        framework_path: Option<str>,
+    ) fails { ns.core.error.CliError } {
+        match platform {
+            .Android => ns.platforms.android.clean_platform(project_dir, framework_path)?
+            .Ios | .VisionOs | .Tvos => ns.platforms.apple.clean_platform(project_dir, platform, framework_path)?
+            .Custom(name) => {
+                ns.platforms.custom_platform.remove_platform(project_dir, name)?
+                ns.platforms.custom_platform.add_platform(project_dir, name, .None, framework_path)?
+            }
+        }
+    }
+
+    fn prepare(req: ns.core.ports.PrepareRequest) -> str fails { ns.core.error.CliError } {
+        match req.platform {
+            .Android => ns.platforms.android.prepare(req)?
+            .Ios | .VisionOs | .Tvos => ns.platforms.apple.prepare(req)?
+            .Custom(name) => ns.platforms.custom_platform.prepare(req, name)?
+        }
+    }
+
+    fn build(req: ns.core.ports.BuildRequest) -> ns.core.ports.BuildResult fails { ns.core.error.CliError } {
+        match req.platform {
+            .Android => ns.platforms.android.build(req)?
+            .Ios | .VisionOs | .Tvos => ns.platforms.apple.build(req)?
+            .Custom(name) => ns.platforms.custom_platform.build(req, name)?
+        }
+    }
+
+    fn open_ide(project_dir: str, platform: ns.core.model.PlatformKind) fails { ns.core.error.CliError } {
+        match platform {
+            .Android => ns.platforms.android.open_ide(project_dir)?
+            .Ios | .VisionOs | .Tvos => ns.platforms.apple.open_ide(project_dir, platform)?
+            .Custom(name) => fail ns.core.error.CliError.new(
+                .PlatformUnsupported,
+                "NS_OPEN_UNSUPPORTED",
+                "Opening IDE is not configured for custom platform '$name'.",
+            )
+        }
+    }
+
+    fn build_plugin_aar(
+        plugin_dir: str,
+        gradle_path: Option<str>,
+        gradle_args: Option<str>,
+    ) -> str fails { ns.core.error.CliError } {
+        ns.platforms.android.build_plugin_aar(plugin_dir, gradle_path, gradle_args)?
+    }
+
+    fn generate_typings(
+        project_dir: str,
+        platform: ns.core.model.PlatformKind,
+        format: str,
+        jars: Vec<str>,
+        aars: Vec<str>,
+        copy_to: Option<str>,
+        filter: Option<str>,
+    ) -> str fails { ns.core.error.CliError } {
+        match platform {
+            .Android => ns.platforms.android.generate_typings(project_dir, format, jars, aars, copy_to, filter)?
+            .Ios | .VisionOs | .Tvos => ns.platforms.apple.generate_typings(project_dir, platform, copy_to, filter)?
+            .Custom(name) => fail ns.core.error.CliError.new(
+                .PlatformUnsupported,
+                "NS_TYPINGS_UNSUPPORTED",
+                "Typings generation is not supported for custom platform '$name'.",
+            )
+        }
+    }
+
+    fn embed(
+        project_dir: str,
+        platform: ns.core.model.PlatformKind,
+        host_path: str,
+        host_module: str,
+    ) fails { ns.core.error.CliError } {
+        match platform {
+            .Android => ns.platforms.android.embed(project_dir, host_path, host_module)?
+            .Ios | .VisionOs | .Tvos => ns.platforms.apple.embed(project_dir, platform, host_path, host_module)?
+            .Custom(name) => fail ns.core.error.CliError.new(
+                .PlatformUnsupported,
+                "NS_EMBED_UNSUPPORTED",
+                "Native embedding is not supported for custom platform '$name'.",
+            )
+        }
+    }
+}
+
+/// Idiomatic Blood `..` forwarding decorator that automatically executes `before-*` and `after-*`
+/// hooks around `prepare` and `build`, transparently forwarding all other `PlatformDriver` operations.
+pub layer PlatformDriver.WithHooks: ns.core.ports.PlatformDriver
+    needs {
+        ns.core.ports.PlatformDriver,
+        ns.core.ports.HookRunner,
+    }
+{
+    fn prepare(req: ns.core.ports.PrepareRequest) -> str fails { ns.core.error.CliError } {
+        let args_json = std.json.encode(req)
+        ns.core.ports.HookRunner.run_hook(req.project_dir, "before-prepare", args_json)?
+        let prepared_dir = ns.core.ports.PlatformDriver.prepare(req)?
+        ns.core.ports.HookRunner.run_hook(req.project_dir, "after-prepare", args_json)?
+        prepared_dir
+    }
+
+    fn build(req: ns.core.ports.BuildRequest) -> ns.core.ports.BuildResult fails { ns.core.error.CliError } {
+        let suffix = build_hook_suffix(req.platform)
+        let args_json = std.json.encode(req)
+        ns.core.ports.HookRunner.run_hook(req.project_dir, "before-build$suffix", args_json)?
+        let res = ns.core.ports.PlatformDriver.build(req)?
+        ns.core.ports.HookRunner.run_hook(req.project_dir, "after-build$suffix", args_json)?
+        res
+    }
+
+    ..
+}

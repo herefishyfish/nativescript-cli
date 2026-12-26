@@ -1,0 +1,815 @@
+namespace ns.platforms.devices
+
+/// Android LiveSync binary socket protocol operation codes (matching legacy NativeScript runtime).
+pub const LIVESYNC_OP_DELETE: u8 = 7u8
+pub const LIVESYNC_OP_CREATE: u8 = 8u8
+pub const LIVESYNC_OP_DO_SYNC: u8 = 9u8
+
+priv fn push_len_prefixed_field(mut b: std.bytes.Bytes, payload: [u8]) {
+    let len_str = "${payload.len()}"
+    let len_digits_len = len_str.len().to_u8()
+    b.push_byte(len_digits_len)
+    b.push_str(len_str)
+    b.push_bytes(payload)
+}
+
+priv fn append_md5_trailer(mut b: std.bytes.Bytes) {
+    let digest = std.crypto.md5(b.view_of())
+    b.push_bytes(digest)
+}
+
+/// Encodes an Android LiveSync DELETE (op 7) binary TCP frame with 16-byte MD5 trailer.
+pub fn encode_livesync_delete_frame(rel_path: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(LIVESYNC_OP_DELETE)
+    push_len_prefixed_field(mut b, std.bytes.of_str(rel_path))
+    append_md5_trailer(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes an Android LiveSync CREATE/UPDATE (op 8) binary TCP frame with 16-byte MD5 trailer.
+pub fn encode_livesync_create_frame(rel_path: str, content: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(LIVESYNC_OP_CREATE)
+    push_len_prefixed_field(mut b, std.bytes.of_str(rel_path))
+    push_len_prefixed_field(mut b, content)
+    append_md5_trailer(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes an Android LiveSync DO_SYNC (op 9) binary TCP frame with 16-byte MD5 trailer.
+pub fn encode_livesync_sync_frame(operation_uid: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(LIVESYNC_OP_DO_SYNC)
+    b.push_str(operation_uid)
+    append_md5_trailer(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Verifies the trailing 16-byte MD5 digest of an Android LiveSync binary frame.
+pub fn verify_livesync_frame_md5(frame: [u8]) -> bool {
+    if frame.len() < 17 {
+        return false
+    }
+    let body_len = frame.len() - 16
+    let expected = std.crypto.md5(frame[0..body_len])
+    for i in 0..16u64 {
+        if frame[body_len + i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Sends a LiveSync binary frame over TCP loopback to `127.0.0.1:<port>` and reads the device response.
+pub fn send_livesync_frame(port: u16, frame: [u8]) -> Vec<u8> needs { std.sys.Net } fails { ns.core.error.CliError } {
+    let sock = try {
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
+            .DeviceActionFailed,
+            "NS_LIVESYNC_CONNECT",
+            "Failed to connect to Android LiveSync socket on localhost:$port: $kind",
+        )
+    }
+    defer std.sys.Net.close_quiet(move sock)
+
+    try {
+        std.sys.Net.send(sock, frame)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
+            .DeviceActionFailed,
+            "NS_LIVESYNC_SEND",
+            "Failed to send LiveSync frame on localhost:$port: $kind",
+        )
+    }
+
+    let resp = std.bytes.Bytes.new()
+    let _ = try {
+        std.sys.Net.recv(sock, mut resp)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
+            .DeviceActionFailed,
+            "NS_LIVESYNC_RECV",
+            "Failed to read LiveSync response on localhost:$port: $kind",
+        )
+    }
+    std.bytes.Bytes.into_vec(move resp)
+}
+
+/// Parses `adb devices -l` stdout into `Vec<DeviceInfo>`.
+pub fn parse_adb_devices(output: str) -> Vec<ns.core.ports.DeviceInfo> {
+    let devices: Vec<ns.core.ports.DeviceInfo> = []
+    for raw_line in output.lines() {
+        let line = raw_line.trim()
+        if line.is_empty()
+            || line.starts_with("List of devices")
+            || line.starts_with("* daemon")
+        {
+            continue
+        }
+        let tokens = ns.platforms.assets.split_shell_args(line)
+        if tokens.len() < 2 {
+            continue
+        }
+        let serial = tokens[0].clone()
+        let raw_state = tokens[1].clone()
+        let is_emu = serial.starts_with("emulator-")
+        let state: ns.core.ports.DeviceState = match raw_state {
+            "device" => if is_emu { .EmulatorRunning } else { .Connected }
+            "offline" => .Offline
+            "unauthorized" => .Unauthorized
+            _ => .Offline
+        }
+
+        let name = serial.clone()
+        for i in 2..tokens.len() {
+            let tok = tokens[i]
+            if tok.starts_with("model:") {
+                let m: view str = tok[6..]
+                name = m.to_owned().replace("_", " ")
+            } else if name == serial && tok.starts_with("device:") {
+                let d: view str = tok[7..]
+                name = d.to_owned()
+            }
+        }
+
+        devices.push(ns.core.ports.DeviceInfo {
+            id: serial,
+            name,
+            platform: .Android,
+            os_version: "",
+            is_emulator: is_emu,
+            state,
+        })
+    }
+    devices
+}
+
+/// Parses an `~/.android/avd/<name>.ini` file into an available Android emulator `DeviceInfo`.
+pub fn parse_avd_ini(avd_name: str, ini_content: str) -> ns.core.ports.DeviceInfo {
+    let os_ver: str = ""
+    for raw_line in ini_content.lines() {
+        let line = raw_line.trim()
+        if line.starts_with("target=") {
+            let v: view str = line[7..]
+            os_ver = v.to_owned().trim()
+        }
+    }
+    ns.core.ports.DeviceInfo {
+        id: avd_name.clone(),
+        name: avd_name.replace("_", " "),
+        platform: .Android,
+        os_version: os_ver,
+        is_emulator: true,
+        state: .EmulatorAvailable,
+    }
+}
+
+priv fn parse_simctl_runtime_key(runtime_key: str) -> (ns.core.model.PlatformKind, str) {
+    let prefix = "com.apple.CoreSimulator.SimRuntime."
+    let rest = if runtime_key.starts_with(prefix) {
+        let v: view str = runtime_key[prefix.len()..]
+        v.to_owned()
+    } else {
+        runtime_key.clone()
+    }
+
+    let low = std.text.ascii_lower_str(rest)
+    if low.starts_with("ios-") {
+        let ver: view str = rest[4..]
+        return (.Ios, ver.to_owned().replace("-", "."))
+    }
+    if low.starts_with("xros-") {
+        let ver: view str = rest[5..]
+        return (.VisionOs, ver.to_owned().replace("-", "."))
+    }
+    if low.starts_with("visionos-") {
+        let ver: view str = rest[9..]
+        return (.VisionOs, ver.to_owned().replace("-", "."))
+    }
+    if low.starts_with("tvos-") {
+        let ver: view str = rest[5..]
+        return (.Tvos, ver.to_owned().replace("-", "."))
+    }
+    (.Ios, rest)
+}
+
+/// Parses `xcrun simctl list --json devices` stdout into `Vec<DeviceInfo>`.
+pub fn parse_simctl_devices_json(json_str: str) -> Vec<ns.core.ports.DeviceInfo> fails { ns.core.error.CliError } {
+    let out: Vec<ns.core.ports.DeviceInfo> = []
+    let root = try {
+        std.json.Value.parse(json_str)?
+    } catch {
+        std.json.Bad { .. } => fail ns.core.error.json_parse("simctl devices", "invalid JSON")
+    }
+    let .Some(devs_view) = root.get_view("devices") else { return out }
+    let devs_obj = devs_view.to_owned()
+    match devs_obj {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let runtime_key = std.buf.get(keys, i)
+                let (platform, os_ver) = parse_simctl_runtime_key(runtime_key)
+                let list_val = std.buf.get(values, i)
+                match list_val {
+                    .List { items } => {
+                        for j in 0..items.len() {
+                            let item = std.buf.get(items, j)
+                            let available = match item.get_view("isAvailable") {
+                                .Some(av) => av.to_owned().as_bool() ?? true
+                                .None => true
+                            }
+                            if !available {
+                                continue
+                            }
+                            let udid = match item.get_view("udid") {
+                                .Some(u) => u.to_owned().as_str() ?? ""
+                                .None => ""
+                            }
+                            let name = match item.get_view("name") {
+                                .Some(n) => n.to_owned().as_str() ?? udid.clone()
+                                .None => udid.clone()
+                            }
+                            let state_str = match item.get_view("state") {
+                                .Some(s) => s.to_owned().as_str() ?? "Shutdown"
+                                .None => "Shutdown"
+                            }
+                            if udid.is_empty() {
+                                continue
+                            }
+                            let st: ns.core.ports.DeviceState = if state_str == "Booted" {
+                                .EmulatorRunning
+                            } else {
+                                .EmulatorAvailable
+                            }
+                            out.push(ns.core.ports.DeviceInfo {
+                                id: udid,
+                                name,
+                                platform: platform.clone(),
+                                os_version: os_ver.clone(),
+                                is_emulator: true,
+                                state: st,
+                            })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Parses `xcrun devicectl list devices --json-output` into physical Apple `Vec<DeviceInfo>`.
+pub fn parse_devicectl_devices_json(json_str: str) -> Vec<ns.core.ports.DeviceInfo> fails { ns.core.error.CliError } {
+    let out: Vec<ns.core.ports.DeviceInfo> = []
+    let root = try {
+        std.json.Value.parse(json_str)?
+    } catch {
+        std.json.Bad { .. } => fail ns.core.error.json_parse("devicectl devices", "invalid JSON")
+    }
+    let .Some(res_v) = root.get_view("result") else { return out }
+    let res_obj = res_v.to_owned()
+    let .Some(devs_v) = res_obj.get_view("devices") else { return out }
+    match devs_v.to_owned() {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = std.buf.get(items, i)
+                let id = match item.get_view("identifier") {
+                    .Some(v) => v.to_owned().as_str() ?? ""
+                    .None => ""
+                }
+                if id.is_empty() {
+                    continue
+                }
+                let name = id.clone()
+                let os_ver = ""
+                if item.get_view("deviceProperties") is .Some(dp_v) {
+                    let dp = dp_v.to_owned()
+                    if dp.get_view("name") is .Some(nv) {
+                        name = nv.to_owned().as_str() ?? name
+                    }
+                    if dp.get_view("osVersionNumber") is .Some(ov) {
+                        os_ver = ov.to_owned().as_str() ?? ""
+                    }
+                }
+                let plat: ns.core.model.PlatformKind = .Ios
+                if item.get_view("hardwareProperties") is .Some(hp_v) {
+                    let hp = hp_v.to_owned()
+                    if hp.get_view("platform") is .Some(pv) {
+                        if pv.to_owned().as_str() is .Some(ps) {
+                            plat = ns.core.model.PlatformKind.parse(ps)
+                        }
+                    }
+                }
+                let state: ns.core.ports.DeviceState = .Connected
+                if item.get_view("connectionProperties") is .Some(cp_v) {
+                    let cp = cp_v.to_owned()
+                    if cp.get_view("tunnelState") is .Some(tv) {
+                        if tv.to_owned().as_str() is .Some(ts) {
+                            if std.text.ascii_lower_str(ts) == "unavailable" {
+                                state = .Offline
+                            }
+                        }
+                    }
+                }
+                out.push(ns.core.ports.DeviceInfo {
+                    id,
+                    name,
+                    platform: plat,
+                    os_version: os_ver,
+                    is_emulator: false,
+                    state,
+                })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn adb_program() -> str needs { ns.core.ports.ProcessRunner } {
+    ns.core.ports.ProcessRunner.which("adb") ?? "adb"
+}
+
+priv fn avd_home_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("ANDROID_AVD_HOME") is .Some(dir) && !dir.trim().is_empty() {
+        return .Some(dir.trim())
+    }
+    if std.sys.Env.var("ANDROID_SDK_HOME") is .Some(sdk_home) && !sdk_home.trim().is_empty() {
+        return .Some(ns.platforms.assets.join_path(sdk_home.trim(), ".android/avd"))
+    }
+    let home: Option<str> = match std.sys.Env.var("HOME") {
+        .Some(h) if !h.trim().is_empty() => .Some(h)
+        _ => std.sys.Env.var("USERPROFILE")
+    }
+    match home {
+        .Some(h) if !h.trim().is_empty() => .Some(ns.platforms.assets.join_path(h.trim(), ".android/avd"))
+        _ => .None
+    }
+}
+
+priv fn scan_available_avds() -> Vec<ns.core.ports.DeviceInfo> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<ns.core.ports.DeviceInfo> = []
+    let .Some(avd_dir) = avd_home_dir() else { return out }
+    if !ns.platforms.assets.is_dir(avd_dir) {
+        return out
+    }
+    let entries = (try std.sys.Fs.list(avd_dir)).ok() ?? []
+    for entry in entries {
+        if entry.kind is .File && entry.name.ends_with(".ini") {
+            let stem_len = entry.name.len() - 4
+            let stem_v: view str = entry.name[0..stem_len]
+            let avd_name = stem_v.to_owned()
+            let ini_path = ns.platforms.assets.join_path(avd_dir, entry.name)
+            let content = ns.platforms.assets.read_text_opt(ini_path) ?? ""
+            out.push(parse_avd_ini(avd_name, content))
+        }
+    }
+    out
+}
+
+priv fn platform_matches_filter(
+    p: ns.core.model.PlatformKind,
+    filter: Option<ns.core.model.PlatformKind>,
+) -> bool {
+    match filter {
+        .None => true
+        .Some(f) => f == p
+    }
+}
+
+pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
+    needs {
+        std.sys.Fs,
+        std.sys.Env,
+        ns.core.ports.ProcessRunner,
+        ns.core.progress.ProgressSink,
+    }
+{
+    fn list_devices(
+        platform_filter: Option<ns.core.model.PlatformKind>,
+        include_available_emulators: bool,
+    ) -> Vec<ns.core.ports.DeviceInfo> fails { ns.core.error.CliError } {
+        let result: Vec<ns.core.ports.DeviceInfo> = []
+
+        // 1. Android devices & AVDs
+        let want_android = match platform_filter {
+            .None | .Some(.Android) => true
+            _ => false
+        }
+        if want_android {
+            let adb = adb_program()
+            let out_opt = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+                program: adb,
+                args: ["devices", "-l"],
+            })).ok()
+            if out_opt is .Some(out) && out.exit_code == 0 {
+                for d in parse_adb_devices(out.stdout) {
+                    result.push(d.clone())
+                }
+            }
+            if include_available_emulators {
+                for avd in scan_available_avds() {
+                    result.push(avd.clone())
+                }
+            }
+        }
+
+        // 2. Apple simulators & devices on macOS
+        let want_apple = match platform_filter {
+            .None => true
+            .Some(p) => p.is_apple()
+        }
+        if want_apple && std.os.target() is .MacOs {
+            let sim_opt = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+                program: "xcrun",
+                args: ["simctl", "list", "--json", "devices"],
+            })).ok()
+            if sim_opt is .Some(out) && out.exit_code == 0 {
+                let parsed = (try parse_simctl_devices_json(out.stdout)).ok() ?? []
+                for d in parsed {
+                    if !platform_matches_filter(d.platform, platform_filter) {
+                        continue
+                    }
+                    if !include_available_emulators && d.state is .EmulatorAvailable {
+                        continue
+                    }
+                    result.push(d.clone())
+                }
+            }
+        }
+
+        result
+    }
+
+    fn install_app(
+        device_id: str,
+        platform: ns.core.model.PlatformKind,
+        artifact_path: str,
+    ) fails { ns.core.error.CliError } {
+        ns.core.progress.ProgressSink.emit(.StageStart {
+            stage: "install",
+            detail: "Installing $artifact_path onto $device_id",
+        })
+        match platform {
+            .Android => {
+                let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    program: adb_program(),
+                    args: ["-s", device_id.clone(), "install", "-r", artifact_path.clone()],
+                })?
+            }
+            .Ios | .VisionOs | .Tvos => {
+                ns.platforms.apple.ensure_macos("Installing Apple app")?
+                let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    program: "xcrun",
+                    args: ["simctl", "install", device_id.clone(), artifact_path.clone()],
+                })?
+            }
+            .Custom(name) => fail ns.core.error.CliError.new(
+                .PlatformUnsupported,
+                "NS_DEVICE_UNSUPPORTED",
+                "Device install is not implemented for custom platform '$name'.",
+            )
+        }
+        ns.core.progress.ProgressSink.emit(.StageDone { stage: "install", elapsed_ms: 0, ok: true })
+    }
+
+    fn run_app(
+        device_id: str,
+        platform: ns.core.model.PlatformKind,
+        app_id: str,
+        just_launch: bool,
+    ) fails { ns.core.error.CliError } {
+        match platform {
+            .Android => {
+                let args: Vec<str> = if just_launch {
+                    ["-s", device_id.clone(), "shell", "monkey", "-p", app_id.clone(), "-c", "android.intent.category.LAUNCHER", "1"]
+                } else {
+                    ["-s", device_id.clone(), "shell", "am", "start", "-n", "$app_id/com.tns.NativeScriptActivity"]
+                }
+                let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    program: adb_program(),
+                    args,
+                })?
+            }
+            .Ios | .VisionOs | .Tvos => {
+                ns.platforms.apple.ensure_macos("Launching Apple app")?
+                let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    program: "xcrun",
+                    args: ["simctl", "launch", device_id.clone(), app_id.clone()],
+                })?
+            }
+            .Custom(name) => fail ns.core.error.CliError.new(
+                .PlatformUnsupported,
+                "NS_DEVICE_UNSUPPORTED",
+                "Device launch is not implemented for custom platform '$name'.",
+            )
+        }
+        ns.core.progress.ProgressSink.emit(.LogLine {
+            source: "device",
+            level: .Success,
+            text: "Launched $app_id on $device_id",
+        })
+    }
+
+    fn stop_app(
+        device_id: str,
+        platform: ns.core.model.PlatformKind,
+        app_id: str,
+    ) fails { ns.core.error.CliError } {
+        match platform {
+            .Android => {
+                let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    program: adb_program(),
+                    args: ["-s", device_id.clone(), "shell", "am", "force-stop", app_id.clone()],
+                })?
+            }
+            .Ios | .VisionOs | .Tvos => {
+                ns.platforms.apple.ensure_macos("Stopping Apple app")?
+                let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    program: "xcrun",
+                    args: ["simctl", "terminate", device_id.clone(), app_id.clone()],
+                })?
+            }
+            .Custom(name) => fail ns.core.error.CliError.new(
+                .PlatformUnsupported,
+                "NS_DEVICE_UNSUPPORTED",
+                "Device stop is not implemented for custom platform '$name'.",
+            )
+        }
+    }
+
+    fn uninstall_app(
+        device_id: str,
+        platform: ns.core.model.PlatformKind,
+        app_id: str,
+    ) fails { ns.core.error.CliError } {
+        match platform {
+            .Android => {
+                let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    program: adb_program(),
+                    args: ["-s", device_id.clone(), "uninstall", app_id.clone()],
+                })?
+            }
+            .Ios | .VisionOs | .Tvos => {
+                ns.platforms.apple.ensure_macos("Uninstalling Apple app")?
+                let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    program: "xcrun",
+                    args: ["simctl", "uninstall", device_id.clone(), app_id.clone()],
+                })?
+            }
+            .Custom(name) => fail ns.core.error.CliError.new(
+                .PlatformUnsupported,
+                "NS_DEVICE_UNSUPPORTED",
+                "Device uninstall is not implemented for custom platform '$name'.",
+            )
+        }
+    }
+
+    fn list_applications(
+        device_id: str,
+        platform: ns.core.model.PlatformKind,
+    ) -> Vec<str> fails { ns.core.error.CliError } {
+        let apps: Vec<str> = []
+        match platform {
+            .Android => {
+                let out = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    program: adb_program(),
+                    args: ["-s", device_id.clone(), "shell", "pm", "list", "packages", "-3"],
+                })?
+                for line in out.stdout.lines() {
+                    let trimmed = line.trim()
+                    if trimmed.starts_with("package:") {
+                        let pkg: view str = trimmed[8..]
+                        apps.push(pkg.to_owned())
+                    }
+                }
+            }
+            .Ios | .VisionOs | .Tvos => {
+                ns.platforms.apple.ensure_macos("Listing Apple simulator apps")?
+                let out = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    program: "xcrun",
+                    args: ["simctl", "listapps", device_id.clone()],
+                })?
+                for line in out.stdout.lines() {
+                    let trimmed = line.trim()
+                    if trimmed.contains("CFBundleIdentifier") {
+                        apps.push(trimmed)
+                    }
+                }
+            }
+            .Custom(name) => fail ns.core.error.CliError.new(
+                .PlatformUnsupported,
+                "NS_DEVICE_UNSUPPORTED",
+                "Listing applications is not implemented for custom platform '$name'.",
+            )
+        }
+        apps
+    }
+
+    fn list_files(
+        device_id: str,
+        platform: ns.core.model.PlatformKind,
+        app_id: str,
+        remote_path: str,
+    ) -> Vec<str> fails { ns.core.error.CliError } {
+        let files: Vec<str> = []
+        match platform {
+            .Android => {
+                let target = if remote_path.trim().is_empty() { "." } else { remote_path.trim() }
+                let out = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    program: adb_program(),
+                    args: ["-s", device_id.clone(), "shell", "run-as", app_id.clone(), "ls", "-1", target],
+                })?
+                for line in out.stdout.lines() {
+                    let trimmed = line.trim()
+                    if !trimmed.is_empty() {
+                        files.push(trimmed)
+                    }
+                }
+            }
+            .Ios | .VisionOs | .Tvos => {
+                ns.platforms.apple.ensure_macos("Listing Apple app files")?
+                let out = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    program: "xcrun",
+                    args: ["simctl", "get_app_container", device_id.clone(), app_id.clone(), "data"],
+                })?
+                let container = out.stdout.trim()
+                let dir = if remote_path.trim().is_empty() {
+                    container
+                } else {
+                    ns.platforms.assets.join_path(container, remote_path.trim())
+                }
+                let entries = ns.platforms.assets.list_dir_cli(dir)?
+                for e in entries {
+                    files.push(e.name.clone())
+                }
+            }
+            .Custom(name) => fail ns.core.error.CliError.new(
+                .PlatformUnsupported,
+                "NS_DEVICE_UNSUPPORTED",
+                "Listing device files is not implemented for custom platform '$name'.",
+            )
+        }
+        files
+    }
+
+    fn get_file(
+        device_id: str,
+        platform: ns.core.model.PlatformKind,
+        app_id: str,
+        remote_path: str,
+        local_dest: str,
+    ) fails { ns.core.error.CliError } {
+        match platform {
+            .Android => {
+                let _ = app_id
+                let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    program: adb_program(),
+                    args: ["-s", device_id.clone(), "pull", remote_path.clone(), local_dest.clone()],
+                })?
+            }
+            .Ios | .VisionOs | .Tvos => {
+                ns.platforms.apple.ensure_macos("Pulling file from Apple simulator")?
+                let out = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    program: "xcrun",
+                    args: ["simctl", "get_app_container", device_id.clone(), app_id.clone(), "data"],
+                })?
+                let src = ns.platforms.assets.join_path(out.stdout.trim(), remote_path)
+                ns.platforms.assets.copy_file_ensured(src, local_dest)?
+            }
+            .Custom(name) => fail ns.core.error.CliError.new(
+                .PlatformUnsupported,
+                "NS_DEVICE_UNSUPPORTED",
+                "Getting files is not implemented for custom platform '$name'.",
+            )
+        }
+    }
+
+    fn put_file(
+        device_id: str,
+        platform: ns.core.model.PlatformKind,
+        app_id: str,
+        local_src: str,
+        remote_path: str,
+    ) fails { ns.core.error.CliError } {
+        match platform {
+            .Android => {
+                let _ = app_id
+                let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    program: adb_program(),
+                    args: ["-s", device_id.clone(), "push", local_src.clone(), remote_path.clone()],
+                })?
+            }
+            .Ios | .VisionOs | .Tvos => {
+                ns.platforms.apple.ensure_macos("Pushing file to Apple simulator")?
+                let out = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    program: "xcrun",
+                    args: ["simctl", "get_app_container", device_id.clone(), app_id.clone(), "data"],
+                })?
+                let dst = ns.platforms.assets.join_path(out.stdout.trim(), remote_path)
+                ns.platforms.assets.copy_file_ensured(local_src, dst)?
+            }
+            .Custom(name) => fail ns.core.error.CliError.new(
+                .PlatformUnsupported,
+                "NS_DEVICE_UNSUPPORTED",
+                "Putting files is not implemented for custom platform '$name'.",
+            )
+        }
+    }
+
+    fn stream_logs(
+        device_id: str,
+        platform: ns.core.model.PlatformKind,
+        app_id: Option<str>,
+    ) fails { ns.core.error.CliError } {
+        match platform {
+            .Android => {
+                let args: Vec<str> = ["-s", device_id.clone(), "logcat", "-v", "time", "JS:V", "TNS.Native:V", "*:S"]
+                let _ = app_id
+                let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
+                    program: adb_program(),
+                    args,
+                    stream_tag: .Some("logcat"),
+                })?
+                if code != 0 {
+                    fail ns.core.error.process_failed("adb logcat", code, "logcat stream exited abnormally")
+                }
+            }
+            .Ios | .VisionOs | .Tvos => {
+                ns.platforms.apple.ensure_macos("Streaming Apple simulator logs")?
+                let args: Vec<str> = ["simctl", "spawn", device_id.clone(), "log", "stream", "--style", "compact"]
+                if app_id is .Some(aid) && !aid.trim().is_empty() {
+                    args.push("--predicate")
+                    args.push("subsystem == '${aid.trim()}'")
+                }
+                let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
+                    program: "xcrun",
+                    args,
+                    stream_tag: .Some("simctl-log"),
+                })?
+                if code != 0 {
+                    fail ns.core.error.process_failed("xcrun simctl", code, "simulator log stream exited abnormally")
+                }
+            }
+            .Custom(name) => fail ns.core.error.CliError.new(
+                .PlatformUnsupported,
+                "NS_DEVICE_UNSUPPORTED",
+                "Log streaming is not implemented for custom platform '$name'.",
+            )
+        }
+    }
+
+    fn start_debug(
+        device_id: str,
+        platform: ns.core.model.PlatformKind,
+        app_id: str,
+        port: u16,
+        brk: bool,
+        inspector: bool,
+    ) -> str fails { ns.core.error.CliError } {
+        match platform {
+            .Android => {
+                let adb = adb_program()
+                let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    program: adb.clone(),
+                    args: ["-s", device_id.clone(), "forward", "tcp:$port", "localabstract:$app_id-inspectorServer"],
+                })?
+                if brk {
+                    let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                        program: adb,
+                        args: ["-s", device_id.clone(), "shell", "am", "broadcast", "-a", "$app_id-debug", "--ez", "debugBrk", "true"],
+                    })?
+                }
+                let url = if inspector {
+                    "devtools://devtools/bundled/inspector.html?ws=localhost:$port"
+                } else {
+                    "ws://localhost:$port"
+                }
+                ns.core.progress.ProgressSink.emit(.LogLine {
+                    source: "debug",
+                    level: .Info,
+                    text: "Android debugger listening: $url",
+                })
+                url
+            }
+            .Ios | .VisionOs | .Tvos => {
+                ns.platforms.apple.ensure_macos("Debugging Apple application")?
+                let url = "devtools://devtools/bundled/inspector.html?ws=localhost:$port"
+                ns.core.progress.ProgressSink.emit(.LogLine {
+                    source: "debug",
+                    level: .Info,
+                    text: "Apple inspector target for $app_id on $device_id: $url",
+                })
+                url
+            }
+            .Custom(name) => fail ns.core.error.CliError.new(
+                .PlatformUnsupported,
+                "NS_DEVICE_UNSUPPORTED",
+                "Debugging is not implemented for custom platform '$name'.",
+            )
+        }
+    }
+}

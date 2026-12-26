@@ -1,0 +1,264 @@
+namespace ns.platforms.scaffold
+
+priv struct MockDoctorProc {
+    pub call_count: u64 = 0
+    pub node_ver: str = "v22.12.0"
+}
+
+priv layer DoctorProcMock(state: std.sync.Shared<std.sync.Mutex<MockDoctorProc>>): ns.core.ports.ProcessRunner {
+    fn run(_spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "", stderr: "" }
+    }
+
+    fn run_status(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.call_count += 1 }
+        let out: str = match spec.program {
+            "node" => state.with_mutex { mut s => s.node_ver.clone() }
+            "npm" => "10.9.0"
+            "blood" => "blood 0.0.23"
+            "javac" => "javac 21.0.5"
+            "adb" => "Android Debug Bridge version 1.0.41"
+            "xcodebuild" => "Xcode 16.0"
+            "pod" => "1.15.2"
+            _ => ""
+        }
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: out, stderr: "" }
+    }
+
+    fn run_streaming(_spec: ns.core.ports.ProcessSpec) -> i32 fails { ns.core.error.CliError } {
+        0
+    }
+
+    fn which(program: str) -> Option<str> {
+        .Some(program.clone())
+    }
+}
+
+priv layer MockSettings(profile: str): ns.core.ports.SettingsStore {
+    fn profile_dir() -> str fails { ns.core.error.CliError } { profile.clone() }
+    fn get_setting(_key: str) -> Option<str> fails { ns.core.error.CliError } { .None }
+    fn set_setting(_key: str, _value: str) fails { ns.core.error.CliError } {}
+    fn delete_setting(_key: str) fails { ns.core.error.CliError } {}
+    fn get_package_manager() -> Option<ns.core.model.PackageManagerKind> fails { ns.core.error.CliError } { .Some(.Npm) }
+    fn set_package_manager(_pm: ns.core.model.PackageManagerKind) fails { ns.core.error.CliError } {}
+    fn get_proxy() -> Option<ns.core.ports.ProxySettings> fails { ns.core.error.CliError } { .None }
+    fn set_proxy(_proxy: ns.core.ports.ProxySettings) fails { ns.core.error.CliError } {}
+    fn clear_proxy() fails { ns.core.error.CliError } {}
+}
+
+priv struct RecordedPkgs {
+    pub dev: Vec<str> = []
+    pub prod: Vec<str> = []
+}
+
+priv layer RecordingPm(state: std.sync.Shared<std.sync.Mutex<RecordedPkgs>>): ns.core.ports.PackageManager {
+    fn resolve_kind(
+        _project_dir: Option<str>,
+        cli_override: Option<ns.core.model.PackageManagerKind>,
+    ) -> ns.core.model.PackageManagerKind fails { ns.core.error.CliError } {
+        cli_override ?? .Npm
+    }
+
+    fn install_all(
+        _project_dir: str,
+        _pm: ns.core.model.PackageManagerKind,
+        _opts: ns.core.ports.InstallOptions,
+    ) fails { ns.core.error.CliError } {}
+
+    fn add_packages(
+        _project_dir: str,
+        _pm: ns.core.model.PackageManagerKind,
+        packages: Vec<str>,
+        opts: ns.core.ports.InstallOptions,
+    ) fails { ns.core.error.CliError } {
+        state.with_mutex { mut s =>
+            for p in packages {
+                if opts.save_dev {
+                    s.dev.push(p.clone())
+                } else {
+                    s.prod.push(p.clone())
+                }
+            }
+        }
+    }
+
+    fn remove_packages(_project_dir: str, _pm: ns.core.model.PackageManagerKind, _packages: Vec<str>) fails { ns.core.error.CliError } {}
+    fn view_latest_version(_pm: ns.core.model.PackageManagerKind, _pkg_name: str) -> Option<str> fails { ns.core.error.CliError } { .None }
+}
+
+priv layer StaticScaffoldConfig(cfg: ns.core.config.NativeScriptConfig): ns.core.ports.ConfigLoader {
+    fn load_project_config(
+        _project_dir: str,
+        _env: ns.core.config.ConfigEnv,
+        _config_override: Option<str>,
+    ) -> ns.core.config.NativeScriptConfig fails { ns.core.error.CliError } {
+        cfg.clone()
+    }
+
+    fn set_config_value(_project_dir: str, _key: str, _value: str, _config_override: Option<str>) fails { ns.core.error.CliError } {}
+}
+
+test "doctor_live_runs_checks_and_uses_md5_cache" {
+    let proc_state = std.sync.Shared.new_mutex(MockDoctorProc {})
+    defer std.sync.Shared.release_mutex(move proc_state)
+    let pm_state = std.sync.Shared.new_mutex(RecordedPkgs {})
+    defer std.sync.Shared.release_mutex(move pm_state)
+
+    let env_map = std.sys.EnvMap.empty()
+        .set("ANDROID_HOME", "/sdk")?
+        .set("JAVA_HOME", "/jdk21")?
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move env_map),
+        std.sys.Clock.Fixed,
+        DoctorProcMock(proc_state),
+        MockSettings("/profile"),
+        RecordingPm(pm_state),
+        ns.platforms.doctor.DoctorService.Live,
+    } {
+        std.sys.Fs.make_dir_all("/sdk/build-tools")?
+        std.sys.Fs.make_dir_all("/sdk/platforms")?
+
+        let r1 = ns.core.ports.DoctorService.run_checks(.None, .None, false)?
+        assert !r1.cached
+        assert r1.checks.len() >= 5
+        assert std.sys.Fs.exists("/profile/doctor-cache.json")?
+
+        let calls_after_first = proc_state.with_mutex { mut s => s.call_count }
+        assert calls_after_first >= 4
+
+        // Second call hits MD5 cache with zero extra process spawns!
+        let r2 = ns.core.ports.DoctorService.run_checks(.None, .None, false)?
+        assert r2.cached
+        assert proc_state.with_mutex { mut s => s.call_count } == calls_after_first
+
+        // Bypass cache re-runs checks.
+        let r3 = ns.core.ports.DoctorService.run_checks(.None, .None, true)?
+        assert !r3.cached
+        assert proc_state.with_mutex { mut s => s.call_count } > calls_after_first
+    }
+}
+
+test "scaffold_reserved_templates_and_native_files" {
+    assert resolve_template_package("blank-ts") == "@nativescript/template-blank-ts"
+    assert resolve_template_package("ng") == "@nativescript/template-hello-world-ng"
+    assert resolve_template_package("vue") == "@nativescript/template-blank-vue"
+    assert resolve_template_package("vision-ts") == "@nativescript/template-blank-vision-ts"
+    assert resolve_template_package("my-custom-tpl") == "my-custom-tpl"
+
+    let cfg = ns.core.config.NativeScriptConfig {
+        id: "com.acme.demo",
+        app_path: "src",
+        app_resources_path: "App_Resources",
+    }
+    let proc_state = std.sync.Shared.new_mutex(MockDoctorProc {})
+    defer std.sync.Shared.release_mutex(move proc_state)
+    let pm_state = std.sync.Shared.new_mutex(RecordedPkgs {})
+    defer std.sync.Shared.release_mutex(move pm_state)
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Empty,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        ns.core.progress.ProgressSink.Null,
+        StaticScaffoldConfig(cfg),
+        RecordingPm(pm_state),
+        DoctorProcMock(proc_state),
+        ScaffoldService.Live,
+    } {
+        let java_files = ns.core.ports.ScaffoldService.add_native_file("/app", "java", "Greeter")?
+        assert java_files.len() == 1
+        assert java_files[0] == "/app/App_Resources/Android/src/main/java/com/acme/demo/Greeter.java"
+        let java_src = std.sys.Fs.read_text(java_files[0])?
+        assert java_src.contains("package com.acme.demo;")
+
+        let kt_files = ns.core.ports.ScaffoldService.add_native_file("/app", "kotlin", "Helper")?
+        assert kt_files[0] == "/app/App_Resources/Android/src/main/java/com/acme/demo/Helper.kt"
+
+        let swift_files = ns.core.ports.ScaffoldService.add_native_file("/app", "swift", "Bridge")?
+        assert swift_files[0] == "/app/App_Resources/iOS/src/Bridge.swift"
+
+        let objc_files = ns.core.ports.ScaffoldService.add_native_file("/app", "objective-c", "NativeUtil")?
+        assert objc_files.len() == 2
+        assert objc_files[0] == "/app/App_Resources/iOS/src/NativeUtil.h"
+        assert objc_files[1] == "/app/App_Resources/iOS/src/NativeUtil.m"
+
+        let widget_dir = ns.core.ports.ScaffoldService.add_ios_widget("/app", ["WeatherWidget"])?
+        assert std.sys.Fs.exists("$widget_dir/WeatherWidget.swift")?
+        assert std.sys.Fs.exists("$widget_dir/Info.plist")?
+    }
+}
+
+test "scaffold_generate_resources_update_android_and_init_tests" {
+    let cfg = ns.core.config.NativeScriptConfig {
+        id: "com.acme.demo",
+        app_path: "src",
+        app_resources_path: "App_Resources",
+    }
+    let proc_state = std.sync.Shared.new_mutex(MockDoctorProc {})
+    defer std.sync.Shared.release_mutex(move proc_state)
+    let pm_state = std.sync.Shared.new_mutex(RecordedPkgs {})
+    defer std.sync.Shared.release_mutex(move pm_state)
+
+    let env_map = std.sys.EnvMap.empty()
+        .set("NS_CLI_ASSETS_DIR", "/cli-assets")?
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move env_map),
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        ns.core.progress.ProgressSink.Null,
+        StaticScaffoldConfig(cfg),
+        RecordingPm(pm_state),
+        DoctorProcMock(proc_state),
+        ScaffoldService.Live,
+    } {
+        // Seed preserved asset files into MemFs.
+        std.sys.Fs.make_dir_all("/cli-assets/resources/assets")?
+        std.sys.write_text(
+            "/cli-assets/resources/assets/image-definitions.json",
+            "{\"android\":{\"icons\":[{\"directory\":\"values\",\"filename\":\"ic_launcher_background.xml\",\"operation\":\"writeXMLColor\",\"data\":{\"colorName\":\"ic_launcher_background\",\"default\":\"#FFFFFF\"}},{\"directory\":\"mipmap-hdpi\",\"filename\":\"ic_launcher.png\",\"width\":72,\"height\":72}]},\"ios\":{\"icons\":[{\"directory\":\"Assets.xcassets/AppIcon.appiconset\",\"filename\":\"icon-60.png\",\"width\":60,\"height\":60}]}}",
+        )?
+        std.sys.Fs.make_dir_all("/cli-assets/resources/test")?
+        std.sys.write_text("/cli-assets/resources/test/example.vitest.ts", "import { describe, it, expect } from 'vitest';")?
+        std.sys.write_text("/cli-assets/resources/test/vitest.config.mts", "export default {};")?
+        std.sys.write_text("/cli-assets/resources/test/test-main.vitest.ts", "// test-main")?
+        std.sys.write_text("/cli-assets/resources/test/tsconfig.spec.json", "{}")?
+        std.sys.Fs.make_dir_all("/cli-assets/config")?
+        std.sys.write_text(
+            "/cli-assets/config/test-dependencies.json",
+            "[{\"name\":\"vitest\",\"framework\":\"vitest\",\"version\":\"~4.1.10\"},{\"name\":\"@valor/nativescript-websockets\",\"framework\":\"vitest\",\"version\":\"^2.0.3\",\"saveInDependencies\":true}]",
+        )?
+
+        // 1. generate_resources
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/logo.png", "PNGDATA")?
+        let generated = ns.core.ports.ScaffoldService.generate_resources("/app", "icons", "/app/logo.png", .Some("#1E90FF"))?
+        assert generated.len() == 3
+        let color_xml = std.sys.Fs.read_text("/app/App_Resources/Android/src/main/res/values/ic_launcher_background.xml")?
+        assert color_xml.contains("#1E90FF")
+        assert std.sys.Fs.exists("/app/App_Resources/Android/src/main/res/mipmap-hdpi/ic_launcher.png")?
+        assert std.sys.Fs.exists("/app/App_Resources/iOS/Assets.xcassets/AppIcon.appiconset/icon-60.png")?
+
+        // 2. update_android_resources (legacy layout -> src/main/res)
+        std.sys.Fs.make_dir_all("/legacy/App_Resources/Android/drawable-hdpi")?
+        std.sys.write_text("/legacy/App_Resources/Android/drawable-hdpi/icon.png", "IMG")?
+        std.sys.write_text("/legacy/App_Resources/Android/AndroidManifest.xml", "<manifest/>")?
+        let moved = ns.core.ports.ScaffoldService.update_android_resources("/legacy")?
+        assert moved.len() == 2
+        assert std.sys.Fs.exists("/legacy/App_Resources/Android/src/main/res/drawable-hdpi/icon.png")?
+        assert std.sys.Fs.exists("/legacy/App_Resources/Android/src/main/AndroidManifest.xml")?
+
+        // 3. init_tests (vitest + TS)
+        std.sys.write_text("/app/tsconfig.json", "{}")?
+        let test_files = ns.core.ports.ScaffoldService.init_tests("/app", "vitest", false)?
+        assert test_files.len() == 4
+        assert std.sys.Fs.exists("/app/vitest.config.mts")?
+        assert std.sys.Fs.exists("/app/src/tests/example.ts")?
+        assert pm_state.with_mutex { mut s => s.dev.contains("vitest@~4.1.10") }
+        assert pm_state.with_mutex { mut s => s.prod.contains("@valor/nativescript-websockets@^2.0.3") }
+    }
+}

@@ -1,0 +1,133 @@
+namespace ns.platforms.appstore
+
+priv fn require_macos(action: str) fails { ns.core.error.CliError } {
+    if !(std.os.target() is .MacOs) {
+        fail ns.core.error.unsupported_on_host_os(action, "macOS")
+    }
+}
+
+/// Parses app names/bundle IDs from `xcrun altool` or App Store Connect tool output.
+pub fn parse_appstore_apps_output(output: str) -> Vec<str> {
+    let apps: Vec<str> = []
+    for line in output.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        apps.push(trimmed)
+    }
+    apps
+}
+
+pub layer AppStoreService.Live: ns.core.ports.AppStoreService
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        ns.core.ports.ProcessRunner,
+        ns.core.progress.ProgressSink,
+    }
+{
+    fn apple_login(
+        apple_id: Option<str>,
+        password: Option<str>,
+    ) -> str fails { ns.core.error.CliError } {
+        require_macos("Apple App Store login")?
+        let .Some(user) = apple_id else {
+            fail ns.core.error.usage("Apple ID is required for App Store login.")
+        }
+        let .Some(pass) = password else {
+            fail ns.core.error.usage("App-specific password is required for App Store login.")
+        }
+        if user.trim().is_empty() || pass.trim().is_empty() {
+            fail ns.core.error.usage("Apple ID and app-specific password must not be empty.")
+        }
+
+        let out = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+            program: "xcrun",
+            args: ["altool", "--list-providers", "-u", user.clone(), "-p", pass.clone()],
+        })?
+        let summary = out.stdout.trim()
+        if summary.is_empty() {
+            "Authenticated as $user"
+        } else {
+            summary
+        }
+    }
+
+    fn list_apps(
+        apple_id: Option<str>,
+        password: Option<str>,
+        session_b64: Option<str>,
+    ) -> Vec<str> fails { ns.core.error.CliError } {
+        require_macos("Listing App Store applications")?
+        let args: Vec<str> = ["altool", "--list-apps", "--output-format", "normal"]
+        if apple_id is .Some(u) && !u.trim().is_empty() {
+            args.push("-u")
+            args.push(u.clone())
+        }
+        if password is .Some(p) && !p.trim().is_empty() {
+            args.push("-p")
+            args.push(p.clone())
+        }
+        if session_b64 is .Some(s) && !s.trim().is_empty() {
+            args.push("--session-token")
+            args.push(s.clone())
+        }
+        let out = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+            program: "xcrun",
+            args,
+        })?
+        parse_appstore_apps_output(out.stdout)
+    }
+
+    fn upload_ipa(
+        ipa_path: str,
+        apple_id: Option<str>,
+        app_specific_password: Option<str>,
+        session_b64: Option<str>,
+    ) fails { ns.core.error.CliError } {
+        require_macos("Uploading IPA to App Store Connect")?
+        if ipa_path.trim().is_empty() || !ns.platforms.assets.is_file(ipa_path) {
+            fail ns.core.error.CliError.new(
+                .Io,
+                "NS_IPA_MISSING",
+                "IPA file not found: $ipa_path",
+            )
+        }
+
+        let start_ms = ns.platforms.assets.now_ms()
+        ns.core.progress.ProgressSink.emit(.StageStart {
+            stage: "appstore-upload",
+            detail: "Uploading $ipa_path via xcrun altool",
+        })
+
+        let args: Vec<str> = ["altool", "--upload-app", "-f", ipa_path.clone(), "-t", "ios"]
+        if apple_id is .Some(u) && !u.trim().is_empty() {
+            args.push("-u")
+            args.push(u.clone())
+        }
+        if app_specific_password is .Some(p) && !p.trim().is_empty() {
+            args.push("-p")
+            args.push(p.clone())
+        }
+        if session_b64 is .Some(s) && !s.trim().is_empty() {
+            args.push("--session-token")
+            args.push(s.clone())
+        }
+
+        let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
+            program: "xcrun",
+            args,
+            stream_tag: .Some("altool"),
+        })?
+        let elapsed = ns.platforms.assets.now_ms() - start_ms
+        ns.core.progress.ProgressSink.emit(.StageDone {
+            stage: "appstore-upload",
+            elapsed_ms: elapsed,
+            ok: code == 0,
+        })
+        if code != 0 {
+            fail ns.core.error.process_failed("xcrun altool", code, "Failed to upload IPA $ipa_path")
+        }
+    }
+}

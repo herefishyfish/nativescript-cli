@@ -1,0 +1,465 @@
+namespace ns.platforms.assets
+
+/// Joins two path segments cleanly using forward slashes or native separators without duplicate slashes.
+pub fn join_path(base: str, child: str) -> str {
+    if base.is_empty() {
+        return child.clone()
+    }
+    if child.is_empty() {
+        return base.clone()
+    }
+    let clean_base = strip_trailing_seps(base)
+    let clean_child = strip_leading_seps(child)
+    if clean_base.is_empty() {
+        return "/$clean_child"
+    }
+    "$clean_base/$clean_child"
+}
+
+pub fn join_path3(a: str, b: str, c: str) -> str {
+    join_path(join_path(a, b), c)
+}
+
+pub fn strip_trailing_seps(p: str) -> str {
+    let end = p.len()
+    while end > 1 {
+        let b = p.byte(end - 1)
+        if b == '/' || b == '\\' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    let v: view str = p[0..end]
+    v.to_owned()
+}
+
+pub fn strip_leading_seps(p: str) -> str {
+    let start: u64 = 0
+    while start < p.len() {
+        let b = p.byte(start)
+        if b == '/' || b == '\\' {
+            start += 1
+        } else {
+            break
+        }
+    }
+    let v: view str = p[start..]
+    v.to_owned()
+}
+
+pub fn parent_dir(p: str) -> Option<str> {
+    let clean = strip_trailing_seps(p)
+    if clean.is_empty() {
+        return .None
+    }
+    let idx = clean.len()
+    while idx > 0 {
+        idx -= 1
+        let c = clean.byte(idx)
+        if c == '/' || c == '\\' {
+            if idx == 0 {
+                return .Some("/")
+            }
+            // Keep Windows drive root like C:/
+            if idx == 2 && clean.byte(1) == ':' {
+                let root_v: view str = clean[0..3]
+                return .Some(root_v.to_owned())
+            }
+            let par: view str = clean[0..idx]
+            return .Some(par.to_owned())
+        }
+    }
+    .None
+}
+
+pub fn base_name(p: str) -> str {
+    let clean = strip_trailing_seps(p)
+    let idx = clean.len()
+    while idx > 0 {
+        idx -= 1
+        let c = clean.byte(idx)
+        if c == '/' || c == '\\' {
+            let v: view str = clean[(idx + 1)..]
+            return v.to_owned()
+        }
+    }
+    clean
+}
+
+pub fn to_cli_io_err(path: str, detail: str) -> ns.core.error.CliError {
+    ns.core.error.io_err(path, detail)
+}
+
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+pub fn read_text_cli(path: str) -> str needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail ns.core.error.io_err(p, "$kind")
+        std.Malformed { .. } => fail ns.core.error.io_err(path, "file is not valid UTF-8")
+    }
+}
+
+pub fn read_bytes_cli(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail ns.core.error.io_err(p, "$kind")
+    }
+}
+
+pub fn ensure_dir(dir: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if dir.is_empty() {
+        return
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail ns.core.error.io_err(p, "$kind")
+    }
+}
+
+pub fn ensure_parent_dir(file_path: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if parent_dir(file_path) is .Some(par) {
+        ensure_dir(par)?
+    }
+}
+
+pub fn write_text_ensured(path: str, text: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    ensure_parent_dir(path)?
+    try {
+        std.sys.write_text(path, text)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail ns.core.error.io_err(p, "$kind")
+    }
+}
+
+pub fn write_bytes_ensured(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    ensure_parent_dir(path)?
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail ns.core.error.io_err(p, "$kind")
+    }
+}
+
+pub fn copy_file_ensured(from: str, to: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    ensure_parent_dir(to)?
+    let data = read_bytes_cli(from)?
+    write_bytes_ensured(to, data)?
+}
+
+pub fn remove_tree_if_exists(path: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if !path_exists(path) {
+        return
+    }
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail ns.core.error.io_err(p, "$kind")
+    }
+}
+
+pub fn remove_file_if_exists(path: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if !path_exists(path) {
+        return
+    }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail ns.core.error.io_err(p, "$kind")
+    }
+}
+
+pub fn list_dir_cli(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail ns.core.error.io_err(p, "$kind")
+    }
+}
+
+/// Recursively copies `src_dir` into `dst_dir` using an explicit work stack.
+pub fn copy_dir_recursive(src_dir: str, dst_dir: str) -> u64 needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if !is_dir(src_dir) {
+        return 0
+    }
+    ensure_dir(dst_dir)?
+    let copied: u64 = 0
+    let stack: Vec<(str, str)> = [(src_dir.clone(), dst_dir.clone())]
+    while (try stack.pop()).ok() is .Some(pair) {
+        let cur_src = pair.0
+        let cur_dst = pair.1
+        ensure_dir(cur_dst)?
+        let entries = list_dir_cli(cur_src)?
+        for entry in entries {
+            let s_child = join_path(cur_src, entry.name)
+            let d_child = join_path(cur_dst, entry.name)
+            if entry.kind is .Dir {
+                stack.push((s_child, d_child))
+            } else if entry.kind is .File {
+                copy_file_ensured(s_child, d_child)?
+                copied += 1
+            }
+        }
+    }
+    copied
+}
+
+/// Computes SHA-256 hex hashes for every file under `root_dir`, keyed by relative forward-slash path prefixed by `key_prefix`.
+pub fn collect_tree_hashes(
+    root_dir: str,
+    key_prefix: str,
+    mut out: Map<str, str>,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if !is_dir(root_dir) {
+        return
+    }
+    let stack: Vec<(str, str)> = [(root_dir.clone(), "")]
+    while (try stack.pop()).ok() is .Some(frame) {
+        let cur_dir = frame.0
+        let rel_dir = frame.1
+        let entries = list_dir_cli(cur_dir)?
+        for entry in entries {
+            let full = join_path(cur_dir, entry.name)
+            let rel = if rel_dir.is_empty() {
+                entry.name.clone()
+            } else {
+                "$rel_dir/${entry.name}"
+            }
+            if entry.kind is .Dir {
+                stack.push((full, rel))
+            } else if entry.kind is .File {
+                let bytes = read_bytes_cli(full)?
+                let digest = ns.core.hashes.sha256_hex(bytes)
+                let map_key = if key_prefix.is_empty() {
+                    rel
+                } else {
+                    "$key_prefix/$rel"
+                }
+                out.insert(map_key, digest)
+            }
+        }
+    }
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+pub fn wall_seconds() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0 {
+        0
+    } else {
+        (ts.ns / 1_000_000_000).to_u64()
+    }
+}
+
+/// Well-known preserved runtime asset relative paths inside the NativeScript CLI install/repo root.
+pub const ASSET_GRADLE_PLUGIN_DIR: str = "vendor/gradle-plugin"
+pub const ASSET_IMAGE_DEFINITIONS: str = "resources/assets/image-definitions.json"
+pub const ASSET_TEST_RESOURCES_DIR: str = "resources/test"
+pub const ASSET_TEST_DEPENDENCIES: str = "config/test-dependencies.json"
+pub const ASSET_MAC_SETUP_SCRIPT: str = "setup/mac-startup-shell-script.sh"
+pub const ASSET_MAN_PAGES_DIR: str = "docs/man_pages"
+
+priv fn has_asset_marker(dir: str, rel_path: str) -> bool needs { std.sys.Fs } {
+    path_exists(join_path(dir, rel_path))
+}
+
+priv fn walk_up_for_asset(start_dir: str, rel_path: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = start_dir.clone()
+    let depth: u64 = 0
+    while depth < 12 {
+        if has_asset_marker(cur, rel_path) {
+            return .Some(cur)
+        }
+        match parent_dir(cur) {
+            .Some(next) if next != cur => {
+                cur = next
+                depth += 1
+            }
+            _ => break
+        }
+    }
+    .None
+}
+
+/// Locates the root directory containing preserved CLI runtime assets.
+/// Resolution order:
+/// 1. `NS_CLI_ASSETS_DIR` environment variable override
+/// 2. Walking upward from `std.sys.Process.self_path()`
+/// 3. Walking upward from current working directory (`.`)
+pub fn find_assets_root() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("NS_CLI_ASSETS_DIR") is .Some(override_dir) {
+        let trimmed = override_dir.trim()
+        if !trimmed.is_empty() && path_exists(trimmed) {
+            return .Some(trimmed)
+        }
+    }
+
+    let self_opt: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+
+    if self_opt is .Some(exe_path) {
+        let start = parent_dir(exe_path) ?? exe_path
+        if walk_up_for_asset(start, ASSET_IMAGE_DEFINITIONS) is .Some(found) {
+            return .Some(found)
+        }
+        if walk_up_for_asset(start, ASSET_GRADLE_PLUGIN_DIR) is .Some(found) {
+            return .Some(found)
+        }
+    }
+
+    if has_asset_marker(".", ASSET_IMAGE_DEFINITIONS) || has_asset_marker(".", ASSET_GRADLE_PLUGIN_DIR) {
+        return .Some(".")
+    }
+
+    if std.sys.Env.var("PWD") is .Some(pwd) {
+        if walk_up_for_asset(pwd, ASSET_IMAGE_DEFINITIONS) is .Some(found) {
+            return .Some(found)
+        }
+    }
+
+    .None
+}
+
+/// Resolves a specific preserved runtime asset path (e.g. `ASSET_GRADLE_PLUGIN_DIR`).
+pub fn resolve_asset_path(rel_path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ns.core.error.CliError } {
+    if std.sys.Env.var("NS_CLI_ASSETS_DIR") is .Some(override_dir) {
+        let trimmed = override_dir.trim()
+        if !trimmed.is_empty() {
+            let candidate = join_path(trimmed, rel_path)
+            if path_exists(candidate) {
+                return candidate
+            }
+        }
+    }
+
+    if find_assets_root() is .Some(root) {
+        let candidate = join_path(root, rel_path)
+        if path_exists(candidate) {
+            return candidate
+        }
+    }
+
+    if path_exists(rel_path) {
+        return rel_path.clone()
+    }
+
+    fail ns.core.error.CliError.new(
+        .Io,
+        "NS_ASSET_MISSING",
+        "Required NativeScript CLI runtime asset not found: $rel_path",
+    ).with_hint("Set NS_CLI_ASSETS_DIR to the NativeScript CLI assets directory.")
+}
+
+/// Reads the `version` field from a `package.json` file if present.
+pub fn read_package_version(pkg_json_path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(text) = read_text_opt(pkg_json_path) else { return .None }
+    let parsed = (try std.json.Value.parse(text)).ok()
+    let .Some(val) = parsed else { return .None }
+    match val.get_view("version") {
+        .Some(v) => v.to_owned().as_str()
+        .None => .None
+    }
+}
+
+/// Reads the `name` field from a `package.json` file if present.
+pub fn read_package_name(pkg_json_path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(text) = read_text_opt(pkg_json_path) else { return .None }
+    let parsed = (try std.json.Value.parse(text)).ok()
+    let .Some(val) = parsed else { return .None }
+    match val.get_view("name") {
+        .Some(v) => v.to_owned().as_str()
+        .None => .None
+    }
+}
+
+/// Splits a whitespace-separated argument string into tokens, respecting double and single quotes.
+pub fn split_shell_args(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_single = false
+    let in_double = false
+    let has_token = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if in_single {
+            if c == '\'' {
+                in_single = false
+            } else {
+                cur.push_byte(c)
+            }
+        } else if in_double {
+            if c == '"' {
+                in_double = false
+            } else if c == '\\' && i + 1 < raw.len() {
+                i += 1
+                cur.push_byte(raw.byte(i))
+            } else {
+                cur.push_byte(c)
+            }
+        } else if c == '\'' {
+            in_single = true
+            has_token = true
+        } else if c == '"' {
+            in_double = true
+            has_token = true
+        } else if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            if has_token {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+                has_token = false
+            }
+        } else {
+            cur.push_byte(c)
+            has_token = true
+        }
+        i += 1
+    }
+    if has_token {
+        out.push(cur.to_str() ?? "")
+    }
+    out
+}

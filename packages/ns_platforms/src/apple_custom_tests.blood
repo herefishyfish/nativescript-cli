@@ -1,0 +1,133 @@
+namespace ns.platforms.apple
+
+test "apple_target_spec_table_ios_visionos_tvos" {
+    let ios = target_spec(.Ios)?
+    assert ios.device_sdk == "iphoneos"
+    assert ios.simulator_sdk == "iphonesimulator"
+    assert ios.app_resources_subdir == "iOS"
+    assert ios.default_runtime_pkg == "@nativescript/ios"
+
+    let vision = target_spec(.VisionOs)?
+    assert vision.device_sdk == "xros"
+    assert vision.simulator_sdk == "xrsimulator"
+    assert vision.app_resources_subdir == "visionOS"
+    assert vision.default_runtime_pkg == "@nativescript/visionos"
+
+    let tv = target_spec(.Tvos)?
+    assert tv.device_sdk == "appletvos"
+    assert tv.simulator_sdk == "appletvsimulator"
+    assert tv.app_resources_subdir == "tvOS"
+    assert tv.default_runtime_pkg == "@nativescript/tvos"
+}
+
+test "apple_podfile_and_xcodebuild_args" {
+    let spec = target_spec(.Ios)?
+    let podfile = render_podfile(spec, "DemoApp", ["pod 'AFNetworking', '~> 4.0'"], true)
+    assert podfile.contains("target 'DemoApp' do")
+    assert podfile.contains("platform :ios, '13.0'")
+    assert podfile.contains("pod 'AFNetworking'")
+    assert podfile.contains("overridePods enabled")
+
+    let args = build_xcodebuild_args(
+        ns.core.ports.BuildRequest {
+            project_dir: "/proj",
+            platform: .Ios,
+            release: true,
+            for_appstore: true,
+            team_id: .Some("TEAM123"),
+            provision: .Some("DistProfile"),
+        },
+        spec,
+        "DemoApp",
+        "/proj/platforms/ios",
+        true,
+    )
+    assert args.contains("-workspace")
+    assert args.contains("-sdk")
+    assert args.contains("iphoneos")
+    assert args.contains("Release")
+    assert args.contains("DEVELOPMENT_TEAM=TEAM123")
+    assert args.contains("PROVISIONING_PROFILE_SPECIFIER=DistProfile")
+    assert args.contains("archive")
+}
+
+test "apple_guard_returns_unsupported_on_non_macos" {
+    let res = try ensure_macos("Building iOS app")
+    if std.os.target() is .MacOs {
+        assert res.is_ok()
+    } else {
+        assert res.is_err()
+        match res {
+            .Err(err) => {
+                assert err.kind == .UnsupportedOnHostOs
+                assert err.code == "NS_UNSUPPORTED_HOST_OS"
+            }
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "custom_platform_runtime_resolution" {
+    let blocks: Map<str, str> = Map.new()
+    blocks.insert("windows", "{\"runtimePackageName\":\"@myorg/ns-windows\"}")
+    let cfg = ns.core.config.NativeScriptConfig { custom_blocks_raw_json: blocks }
+    assert ns.platforms.custom_platform.resolve_custom_runtime_package(cfg, "windows") == "@myorg/ns-windows"
+    assert ns.platforms.custom_platform.resolve_custom_runtime_package(cfg, "linux") == "@nativescript/linux"
+}
+
+test "assets_resolution_and_shell_arg_splitting" {
+    let toks = ns.platforms.assets.split_shell_args("--stacktrace -Pmsg=\"hello world\" 'single arg'")
+    assert toks.len() == 3
+    assert toks[0] == "--stacktrace"
+    assert toks[1] == "-Pmsg=hello world"
+    assert toks[2] == "single arg"
+
+    let env_map = std.sys.EnvMap.empty()
+        .set("NS_CLI_ASSETS_DIR", "/override-assets")?
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move env_map),
+        std.sys.Process.Test,
+    } {
+        std.sys.Fs.make_dir_all("/override-assets/vendor/gradle-plugin")?
+        let found = ns.platforms.assets.resolve_asset_path(ns.platforms.assets.ASSET_GRADLE_PLUGIN_DIR)?
+        assert found == "/override-assets/vendor/gradle-plugin"
+    }
+}
+
+priv layer DummyAppStoreProc: ns.core.ports.ProcessRunner {
+    fn run(_spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "com.acme.app1\ncom.acme.app2\n", stderr: "" }
+    }
+    fn run_status(_spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "", stderr: "" }
+    }
+    fn run_streaming(_spec: ns.core.ports.ProcessSpec) -> i32 fails { ns.core.error.CliError } { 0 }
+    fn which(program: str) -> Option<str> { .Some(program.clone()) }
+}
+
+test "appstore_parse_and_host_guard" {
+    let parsed = ns.platforms.appstore.parse_appstore_apps_output("# header\ncom.acme.one\n\ncom.acme.two\n")
+    assert parsed.len() == 2
+    assert parsed[0] == "com.acme.one"
+    assert parsed[1] == "com.acme.two"
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        ns.core.progress.ProgressSink.Null,
+        DummyAppStoreProc,
+        ns.platforms.appstore.AppStoreService.Live,
+    } {
+        let login_res = try ns.core.ports.AppStoreService.apple_login(.Some("dev@example.com"), .Some("app-pass"))
+        if std.os.target() is .MacOs {
+            assert login_res.is_ok()
+        } else {
+            assert login_res.is_err()
+            match login_res {
+                .Err(e) => assert e.kind == .UnsupportedOnHostOs
+                .Ok(_) => assert false
+            }
+        }
+    }
+}

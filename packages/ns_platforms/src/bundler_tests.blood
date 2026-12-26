@@ -1,0 +1,137 @@
+namespace ns.platforms.bundler
+
+priv struct RecordedBundleCalls {
+    pub specs: Vec<ns.core.ports.ProcessSpec> = []
+}
+
+priv layer RecordingProcessRunner(state: std.sync.Shared<std.sync.Mutex<RecordedBundleCalls>>): ns.core.ports.ProcessRunner {
+    fn run(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.specs.push(spec.clone()) }
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "", stderr: "" }
+    }
+
+    fn run_status(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.specs.push(spec.clone()) }
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "", stderr: "" }
+    }
+
+    fn run_streaming(spec: ns.core.ports.ProcessSpec) -> i32 fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.specs.push(spec.clone()) }
+        0
+    }
+
+    fn which(program: str) -> Option<str> {
+        .Some(program.clone())
+    }
+}
+
+priv layer StaticConfigLoader(cfg: ns.core.config.NativeScriptConfig): ns.core.ports.ConfigLoader {
+    fn load_project_config(
+        _project_dir: str,
+        _env: ns.core.config.ConfigEnv,
+        _config_override: Option<str>,
+    ) -> ns.core.config.NativeScriptConfig fails { ns.core.error.CliError } {
+        cfg.clone()
+    }
+
+    fn set_config_value(
+        _project_dir: str,
+        _key: str,
+        _value: str,
+        _config_override: Option<str>,
+    ) fails { ns.core.error.CliError } {}
+}
+
+test "bundler_detect_webpack_rspack_vite_and_custom" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p-vite")?
+        std.sys.write_text("/p-vite/vite.config.ts", "export default {}")?
+        let b_vite = detect_project_bundler("/p-vite", ns.core.config.NativeScriptConfig {})
+        assert b_vite == .Vite
+
+        std.sys.Fs.make_dir_all("/p-rspack")?
+        std.sys.write_text("/p-rspack/package.json", "{\"devDependencies\":{\"@nativescript/rspack\":\"^1.0.0\"}}")?
+        let b_rspack = detect_project_bundler("/p-rspack", ns.core.config.NativeScriptConfig {})
+        assert b_rspack == .Rspack
+
+        let b_custom = detect_project_bundler("/p-vite", ns.core.config.NativeScriptConfig { bundler: "esbuild" })
+        assert b_custom == .Custom("esbuild")
+
+        std.sys.Fs.make_dir_all("/p-wp")?
+        std.sys.write_text("/p-wp/webpack.config.js", "module.exports = {}")?
+        let b_wp = detect_project_bundler("/p-wp", ns.core.config.NativeScriptConfig {})
+        assert b_wp == .Webpack
+    }
+}
+
+test "bundler_webpack_spec_sets_env_and_max_old_space" {
+    let cfg = ns.core.config.NativeScriptConfig {
+        webpack_package_name: .Some("@custom/webpack"),
+        webpack_config_path: .Some("custom.webpack.js"),
+    }
+    let req = ns.core.ports.BundleRequest {
+        project_dir: "/proj",
+        platform: .Android,
+        bundler: .Webpack,
+        release: true,
+        hmr: true,
+    }
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Env.Empty } {
+        let spec = build_webpack_process_spec(req, cfg)
+        assert spec.args.contains("--config")
+        assert spec.args.contains("custom.webpack.js")
+        assert spec.args.contains("android")
+        assert spec.args.contains("production")
+        assert spec.env.contains("NATIVESCRIPT_WEBPACK_ENV")
+        assert spec.env.contains("NATIVESCRIPT_BUNDLER_ENV")
+        assert spec.env.get_view("NATIVESCRIPT_WEBPACK_PACKAGE").map { move v => v.to_owned() } == .Some("@custom/webpack")
+        let node_opts = spec.env.get_view("NODE_OPTIONS").map { move v => v.to_owned() } ?? ""
+        assert node_opts.contains("max_old_space_size=4096")
+    }
+}
+
+test "bundler_vite_live_allocates_hmr_port_token_and_copies_staged_output" {
+    let state = std.sync.Shared.new_mutex(RecordedBundleCalls {})
+    defer std.sync.Shared.release_mutex(move state)
+
+    let cfg = ns.core.config.NativeScriptConfig {
+        project_name: "demo",
+        build_path: "platforms",
+        bundler: "vite",
+    }
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Empty,
+        std.sys.Net.Live,
+        std.sys.Clock.Fixed,
+        ns.core.progress.ProgressSink.Null,
+        RecordingProcessRunner(state),
+        StaticConfigLoader(cfg),
+        Bundler.Live,
+    } {
+        std.sys.Fs.make_dir_all("/proj/.ns-vite-build/android")?
+        std.sys.write_text("/proj/.ns-vite-build/android/bundle.mjs", "console.log('hi')")?
+
+        let res = ns.core.ports.Bundler.compile(ns.core.ports.BundleRequest {
+            project_dir: "/proj",
+            platform: .Android,
+            bundler: .Vite,
+            hmr: true,
+        })?
+
+        assert res.bundler == .Vite
+        assert res.hmr_port.is_some()
+        let port = res.hmr_port ?? 0u16
+        assert port > 0u16
+        assert res.hmr_token.is_some()
+        let tok = res.hmr_token ?? ""
+        assert tok.len() == 32
+        assert std.sys.Fs.exists("/proj/platforms/android/app/src/main/assets/app/bundle.mjs")?
+    }
+
+    let specs = state.with_mutex { mut s => s.specs.clone() }
+    assert specs.len() == 1
+    assert specs[0].env.contains("NS_HMR_PORT")
+    assert specs[0].env.contains("NS_HMR_TOKEN")
+}
