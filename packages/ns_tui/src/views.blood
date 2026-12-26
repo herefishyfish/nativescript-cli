@@ -197,12 +197,9 @@ priv fn render_palette_overlay(state: ns.tui.state.TuiState, mut v: tui.View<ns.
 }
 
 /// Top-level Elm view rendering header, tabs, active workspace panel, footer, and optional `Ctrl+P` palette.
-pub fn render_root(mut state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.state.TuiMsg>) {
+/// Pure read-only view over `TuiState`; viewport height updates happen exclusively in `handle_event(.Resize)`.
+pub fn render_root(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.state.TuiMsg>) {
     let theme = v.theme()
-    let vh = v.height()
-    if vh > 10 {
-        state.log_viewport_h = (vh - 10).to_i64()
-    }
 
     v.col(tui.Box {
         width: .Fill,

@@ -1,24 +1,5 @@
 namespace ns.tui.views
 
-priv fn device_state_label(st: ns.core.ports.DeviceState) -> str {
-    match st {
-        .Connected => "Connected"
-        .EmulatorRunning => "EmulatorRunning"
-        .EmulatorAvailable => "EmulatorAvailable"
-        .Offline => "Offline"
-        .Unauthorized => "Unauthorized"
-    }
-}
-
-priv fn check_status_label(st: ns.core.ports.CheckStatus) -> str {
-    match st {
-        .Pass => "PASS"
-        .Warn => "WARN"
-        .Fail => "FAIL"
-        .Skipped => "SKIP"
-    }
-}
-
 priv fn level_tag(lvl: ns.core.progress.ProgressLevel) -> str {
     match lvl {
         .Debug => "DBG"
@@ -27,15 +8,6 @@ priv fn level_tag(lvl: ns.core.progress.ProgressLevel) -> str {
         .Error => "ERR"
         .Success => "OK "
     }
-}
-
-priv fn plugin_native_tags(p: ns.core.plugins.PluginPackageInfo) -> str {
-    let tags: Vec<str> = []
-    if p.has_android_native { tags.push("Android") }
-    if p.has_ios_native { tags.push("iOS") }
-    if p.has_visionos_native { tags.push("visionOS") }
-    if p.has_tvos_native { tags.push("tvOS") }
-    if tags.is_empty() { "JS" } else { std.text.join(tags, ",") }
 }
 
 priv fn render_overview_tab(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.state.TuiMsg>) {
@@ -215,7 +187,11 @@ priv fn render_devices_tab(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.
             v.row(tui.Box { gap: 1 }) { v =>
                 v.button("dev-refresh", "Refresh", .RefreshDevices)
                 v.button("dev-run-and", "Run Android", .RunCommand { command_id: "run|android", args: [] })
-                v.button("dev-logs", "Device Logs", .RunCommand { command_id: "device|log", args: [] })
+                let dev_log_args: Vec<str> = match state.devices.get_view(state.selected_row()) {
+                    .Some(d) => ["--device", d.id.clone()]
+                    .None => []
+                }
+                v.button("dev-logs", "Device Logs", .RunCommand { command_id: "device|log", args: move dev_log_args })
             }
         }
 
@@ -248,7 +224,7 @@ priv fn render_devices_tab(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.
                         v.text_untrusted("$prefix${d.name}", tui.TextOptions { bold: is_sel })
                         v.text_untrusted("(${d.id})", tui.TextOptions { foreground: theme.quiet.foreground })
                         v.text("${d.platform.canonical_name()}/${d.os_version} [$kind_tag]", tui.TextOptions { foreground: theme.quiet.foreground })
-                        v.badge(device_state_label(d.state), tui.Style { foreground: badge_fg, bold: true })
+                        v.badge(d.state.label(), tui.Style { foreground: badge_fg, bold: true })
                     }
                 }
             }
@@ -258,6 +234,23 @@ priv fn render_devices_tab(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.
 
 priv fn render_plugins_hooks_tab(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.state.TuiMsg>) {
     let theme = v.theme()
+    let sel = state.selected_row()
+    let inc_len: u64 = match state.plugins {
+        .Some(rep) => rep.included.len()
+        .None => 0
+    }
+    let exc_len: u64 = match state.plugins {
+        .Some(rep) => rep.excluded_by_config.len()
+        .None => 0
+    }
+    let nat_len: u64 = match state.plugins {
+        .Some(rep) => rep.native_capable_not_included.len()
+        .None => 0
+    }
+    let exc_base = inc_len
+    let nat_base = inc_len + exc_len
+    let hooks_base = inc_len + exc_len + nat_len
+
     v.row(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { v =>
         // Plugins pane
         v.col(tui.Box {
@@ -278,24 +271,43 @@ priv fn render_plugins_hooks_tab(state: ns.tui.state.TuiState, mut v: tui.View<n
                         "Included: ${rep.included.len()}  Excluded: ${rep.excluded_by_config.len()}  Unincluded Native: ${rep.native_capable_not_included.len()}",
                         tui.TextOptions { foreground: theme.quiet.foreground },
                     )
-                    let sel = state.selected_row()
                     for i in 0..rep.included.len() {
                         let p = rep.included[i]
                         let is_sel = i == sel
                         let prefix = if is_sel { "> " } else { "  " }
                         v.text_untrusted(
-                            "$prefix${p.name}@${p.version} [${plugin_native_tags(p)}]",
+                            "$prefix${p.name}@${p.version} [${p.native_tags()}]",
                             tui.TextOptions {
                                 background: if is_sel { theme.selected } else { tui.Color.default() },
                                 bold: is_sel,
                             },
                         )
                     }
-                    for p in rep.excluded_by_config {
-                        v.text_untrusted("  (excluded) ${p.name}@${p.version}", tui.TextOptions { foreground: theme.faint.foreground })
+                    for i in 0..rep.excluded_by_config.len() {
+                        let p = rep.excluded_by_config[i]
+                        let is_sel = (exc_base + i) == sel
+                        let prefix = if is_sel { "> " } else { "  " }
+                        v.text_untrusted(
+                            "$prefix(excluded) ${p.name}@${p.version}",
+                            tui.TextOptions {
+                                foreground: if is_sel { theme.title.foreground } else { theme.faint.foreground },
+                                background: if is_sel { theme.selected } else { tui.Color.default() },
+                                bold: is_sel,
+                            },
+                        )
                     }
-                    for p in rep.native_capable_not_included {
-                        v.text_untrusted("  (native-not-included) ${p.name}@${p.version}", tui.TextOptions { foreground: theme.warn.foreground })
+                    for i in 0..rep.native_capable_not_included.len() {
+                        let p = rep.native_capable_not_included[i]
+                        let is_sel = (nat_base + i) == sel
+                        let prefix = if is_sel { "> " } else { "  " }
+                        v.text_untrusted(
+                            "$prefix(native-not-included) ${p.name}@${p.version}",
+                            tui.TextOptions {
+                                foreground: theme.warn.foreground,
+                                background: if is_sel { theme.selected } else { tui.Color.default() },
+                                bold: is_sel,
+                            },
+                        )
                     }
                 }
                 .None => {
@@ -334,14 +346,18 @@ priv fn render_plugins_hooks_tab(state: ns.tui.state.TuiState, mut v: tui.View<n
             if state.hooks.is_empty() {
                 v.text("No project hooks discovered.", tui.TextOptions { foreground: theme.quiet.foreground })
             } else {
-                for h in state.hooks {
-                    let short_hash = if h.sha256.len() > 12 {
-                        let sv: view str = h.sha256[0..12]
-                        sv.to_owned()
-                    } else {
-                        h.sha256.clone()
-                    }
-                    v.text_untrusted("  [${h.hook_type}] ${h.name} ($short_hash)")
+                for i in 0..state.hooks.len() {
+                    let h = state.hooks[i]
+                    let is_sel = (hooks_base + i) == sel
+                    let prefix = if is_sel { "> " } else { "  " }
+                    let short = ns.core.short_hash(h.sha256)
+                    v.text_untrusted(
+                        "$prefix[${h.hook_type}] ${h.name} ($short)",
+                        tui.TextOptions {
+                            background: if is_sel { theme.selected } else { tui.Color.default() },
+                            bold: is_sel,
+                        },
+                    )
                 }
             }
         }
@@ -416,7 +432,7 @@ priv fn render_config_fonts_tab(state: ns.tui.state.TuiState, mut v: tui.View<ns
                     let is_sel = i == sel
                     let prefix = if is_sel { "> " } else { "  " }
                     v.text_untrusted(
-                        "$prefix${f.file_name}  font-family: '${f.font_family}'; font-weight: ${f.css_weight}; (${f.format})",
+                        "$prefix${f.file_name} (${f.format.label()})  font-family: '${f.font_family}'; font-weight: ${f.css_weight};",
                         tui.TextOptions {
                             background: if is_sel { theme.selected } else { tui.Color.default() },
                             bold: is_sel,
@@ -493,7 +509,7 @@ priv fn render_doctor_tab(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.s
                                 gap: 1,
                             }) { v =>
                                 v.text(prefix, tui.TextOptions { bold: is_sel })
-                                v.badge(check_status_label(chk.status), tui.Style { foreground: badge_fg, bold: true })
+                                v.badge(chk.status.label(), tui.Style { foreground: badge_fg, bold: true })
                                 v.text_untrusted("[${chk.category}] ${chk.title}: ${chk.detail}", tui.TextOptions { bold: is_sel })
                             }
                             if chk.remediation is .Some(rem) {

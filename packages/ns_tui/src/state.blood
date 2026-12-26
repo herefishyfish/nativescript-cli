@@ -65,8 +65,12 @@ pub enum PendingAction {
     RefreshAll
     RefreshDevices
     RefreshDoctor
+    LoadDoctorCached
     RefreshPluginsHooks
 }
+
+pub const LOG_MAX_LINES: u64 = 4096
+pub const LOG_TRIM_BATCH: u64 = 256
 
 @derive(Eq, Show)
 pub enum TuiMsg {
@@ -128,6 +132,8 @@ pub struct TuiState {
     pub last_exit_code: Option<u8> = .None
     pub toast: Option<str> = .None
     pub pending_actions: Vec<PendingAction> = []
+    pub devices_loaded: bool = false
+    pub doctor_loaded: bool = false
     pub user_quit: bool = false
 }
 
@@ -180,7 +186,7 @@ pub fn TuiState.new(project_dir: Option<str>, initial_tab: TuiTab) -> TuiState {
     for i in 0..specs.len() {
         all_idx.push(i)
     }
-    let vl = tui.VList.new(2048)
+    let vl = tui.VList.new(LOG_MAX_LINES + LOG_TRIM_BATCH)
     vl.set_follow_tail(true, 16)
     let s = TuiState {
         active_tab: initial_tab,
@@ -196,15 +202,22 @@ pub fn TuiState.new(project_dir: Option<str>, initial_tab: TuiTab) -> TuiState {
 
 pub fn TuiState.push_log(mut s: TuiState, source: str, level: ns.core.progress.ProgressLevel, text: str) {
     let sanitized = strip_ansi_str(text)
-    if s.logs.len() >= 2048 {
+    if s.logs.len() >= LOG_MAX_LINES + LOG_TRIM_BATCH {
+        let drop_n = LOG_TRIM_BATCH
         let kept: Vec<LogEntry> = []
-        for i in 512..s.logs.len() {
+        for i in drop_n..s.logs.len() {
             kept.push(s.logs[i].clone())
         }
         s.logs = move kept
-        s.log_vlist.clear()
-        for _ in 0..s.logs.len() {
-            let _ = s.log_vlist.push(1)
+        let prev_off = s.log_vlist.offset()
+        s.log_vlist.truncate(s.logs.len())
+        if !s.follow_tail {
+            let next_off = if prev_off > drop_n.to_i64() {
+                prev_off - drop_n.to_i64()
+            } else {
+                0i64
+            }
+            s.log_vlist.scroll_to(next_off, s.log_viewport_h)
         }
     }
     s.logs.push(LogEntry {
@@ -244,8 +257,8 @@ pub fn TuiState.set_selected_row(mut s: TuiState, row: u64) {
     s.selected_by_tab[idx] = row
 }
 
-pub fn TuiState.current_list_len(s: TuiState) -> u64 {
-    match s.active_tab {
+pub fn TuiState.tab_list_len(s: TuiState, tab: TuiTab) -> u64 {
+    match tab {
         .Overview => match s.project {
             .Some(ref_p) => ref_p.platforms.len()
             .None => 0
@@ -265,6 +278,10 @@ pub fn TuiState.current_list_len(s: TuiState) -> u64 {
             .None => 0
         }
     }
+}
+
+pub fn TuiState.current_list_len(s: TuiState) -> u64 {
+    s.tab_list_len(s.active_tab)
 }
 
 pub fn TuiState.drain_pending_actions(mut s: TuiState) -> Vec<PendingAction> {

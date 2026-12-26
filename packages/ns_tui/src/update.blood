@@ -61,12 +61,53 @@ priv fn apply_progress_event(mut state: ns.tui.state.TuiState, ev: ns.core.progr
     }
 }
 
+priv fn clamp_tab_selection(mut state: ns.tui.state.TuiState, tab: ns.tui.state.TuiTab) {
+    let idx = tab.index()
+    let len = state.tab_list_len(tab)
+    if len == 0 {
+        state.selected_by_tab[idx] = 0
+    } else if state.selected_by_tab[idx] >= len {
+        state.selected_by_tab[idx] = len - 1
+    }
+}
+
+priv fn is_unbounded_streaming_command(command_id: str) -> bool {
+    command_id == "device|log"
+}
+
+priv fn resolve_device_log_target(state: ns.tui.state.TuiState, args: Vec<str>) -> str {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == "--device" && !args[i + 1].trim().is_empty() {
+            return args[i + 1].trim()
+        }
+        i += 1
+    }
+    let dev_idx = state.selected_by_tab[ns.tui.state.TuiTab.Devices.index()]
+    if state.devices.get_view(dev_idx) is .Some(d) {
+        return d.id.clone()
+    }
+    if !state.devices.is_empty() {
+        return state.devices[0].id.clone()
+    }
+    "<device-id>"
+}
+
 /// Pure deterministic Elm state transition. Never performs I/O; queues side effects in `state.pending_actions`.
 pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -> tui.Action {
     match msg {
         .SwitchTab(tab) => {
             state.active_tab = tab
             state.toast = .None
+            if tab == .Devices && !state.devices_loaded {
+                state.devices_loaded = true
+                state.toast = .Some("Loading devices...")
+                state.pending_actions.push(.RefreshDevices)
+            } else if tab == .Doctor && !state.doctor_loaded {
+                state.doctor_loaded = true
+                state.toast = .Some("Loading doctor diagnostics...")
+                state.pending_actions.push(.LoadDoctorCached)
+            }
             .Redraw
         }
         .TogglePalette => {
@@ -147,6 +188,19 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
             .Redraw
         }
         .RunCommand { command_id, args } => {
+            if is_unbounded_streaming_command(command_id) {
+                let dev_hint = resolve_device_log_target(state, args)
+                let cmd_hint = "ns device log --device $dev_hint"
+                state.active_tab = .Runner
+                state.active_command = .None
+                state.push_log(
+                    "device",
+                    .Warn,
+                    "Streaming device logs requires an interactive terminal (synchronous TUI pump cannot cancel infinite streams). Run: $cmd_hint",
+                )
+                state.toast = .Some("Run in terminal: $cmd_hint")
+                return .Redraw
+            }
             state.active_tab = .Runner
             state.active_command = .Some(command_id.clone())
             state.active_stage = "starting"
@@ -189,18 +243,23 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
         .ProjectLoaded(snap) => {
             state.project_dir = .Some(snap.project_dir.clone())
             state.project = .Some(snap.clone())
+            clamp_tab_selection(mut state, .Overview)
             .Redraw
         }
         .DevicesLoaded(devs) => {
+            state.devices_loaded = true
             state.devices = devs.clone()
+            clamp_tab_selection(mut state, .Devices)
             .Redraw
         }
         .PluginsLoaded(rep) => {
             state.plugins = .Some(rep.clone())
+            clamp_tab_selection(mut state, .PluginsHooks)
             .Redraw
         }
         .HooksLoaded(hs) => {
             state.hooks = hs.clone()
+            clamp_tab_selection(mut state, .PluginsHooks)
             .Redraw
         }
         .HookVerifyLoaded(res) => {
@@ -209,10 +268,13 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
         }
         .FontsLoaded(fs) => {
             state.fonts = fs.clone()
+            clamp_tab_selection(mut state, .ConfigFonts)
             .Redraw
         }
         .DoctorLoaded(rep) => {
+            state.doctor_loaded = true
             state.doctor = .Some(rep.clone())
+            clamp_tab_selection(mut state, .Doctor)
             .Redraw
         }
         .RefreshAll => {

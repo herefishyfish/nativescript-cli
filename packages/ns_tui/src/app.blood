@@ -1,18 +1,100 @@
 namespace ns.tui.app
 
-priv fn release_tui_sink(move sink: std.sync.Sink<ns.tui.state.TuiMsg>) {
-    std.sync.Sink.release(move sink)
+/// Maximum number of `ProgressEvent`s retained per command run before the ring drops earliest head entries.
+pub const PROGRESS_BUFFER_CAP: u64 = 4096
+
+/// Bounded O(1) circular buffer for `ProgressEvent`s.
+/// Retains the newest `cap` tail events in chronological order and counts any dropped earliest head events
+/// so large Gradle/Webpack/Xcode runs never silently drop output after 256 events.
+pub struct ProgressBuffer {
+    pub cap: u64 = PROGRESS_BUFFER_CAP
+    pub items: Vec<ns.core.progress.ProgressEvent> = []
+    pub head: u64 = 0
+    pub dropped: u64 = 0
 }
 
-/// Reusable `ProgressSink` layer that forwards live `ProgressEvent`s into a TUI message channel.
-pub layer ChannelProgressSink(move sink: std.sync.Sink<ns.tui.state.TuiMsg>): ns.core.progress.ProgressSink {
-    defer release_tui_sink(move sink)
+pub fn ProgressBuffer.new(cap: u64) -> ProgressBuffer {
+    ProgressBuffer {
+        cap: if cap == 0 { 1 } else { cap },
+    }
+}
+
+pub fn ProgressBuffer.push(mut b: ProgressBuffer, move ev: ns.core.progress.ProgressEvent) {
+    let limit = if b.cap == 0 { 1 } else { b.cap }
+    if b.items.len() < limit {
+        b.items.push(move ev)
+    } else {
+        b.items[b.head] = move ev
+        b.head = (b.head + 1) % limit
+        b.dropped += 1
+    }
+}
+
+pub fn ProgressBuffer.drain(mut b: ProgressBuffer) -> (Vec<ns.core.progress.ProgressEvent>, u64) {
+    let n = b.items.len()
+    let out: Vec<ns.core.progress.ProgressEvent> = if n == 0 {
+        []
+    } else if b.head == 0 {
+        std.mem.replace(mut b.items, [])
+    } else {
+        let ordered: Vec<ns.core.progress.ProgressEvent> = []
+        for i in b.head..n {
+            ordered.push(b.items[i].clone())
+        }
+        for i in 0..b.head {
+            ordered.push(b.items[i].clone())
+        }
+        b.items = []
+        b.head = 0
+        ordered
+    }
+    let dropped = b.dropped
+    b.dropped = 0
+    (out, dropped)
+}
+
+priv fn release_progress_buf(move buf: std.sync.Shared<std.sync.Mutex<ProgressBuffer>>) {
+    std.sync.Shared.release_mutex(move buf)
+}
+
+/// Lossless bounded-ring `ProgressSink` layer backed by `Shared<Mutex<ProgressBuffer>>`.
+///
+/// Concurrency note (Blood 0.0.23): `std.tasks.PoolTasks` / `fork` requires `.Scheduler` and restricts
+/// worker tasks to `shareable service`s, whereas `ns.core.ports.{CommandExecutor, ProjectScanner,
+/// DeviceBridge, HookRunner, DoctorService}` are non-shareable ports. Commands therefore execute on the
+/// synchronous TUI action pump while streaming into this lossless ring buffer, slow `devices`/`doctor`
+/// refreshes are deferred until visited or refreshed, and unbounded streams (`device|log`) are guarded.
+pub layer BufferedProgressSink(
+    move buf: std.sync.Shared<std.sync.Mutex<ProgressBuffer>>,
+): ns.core.progress.ProgressSink {
+    defer release_progress_buf(move buf)
     fn emit(ev: ns.core.progress.ProgressEvent) {
-        match std.sync.Sink.try_send(sink, .LogEvent(ev.clone())) {
-            .Ok(_) => {}
-            .Err(_) => {}
+        std.sync.Shared.with_mutex(buf) { mut q =>
+            q.push(ev.clone())
         }
     }
+}
+
+/// Drains buffered progress events into `state`, logging a transparent warning if earliest head events were omitted.
+pub fn drain_progress_buffer(
+    mut state: ns.tui.state.TuiState,
+    buf: view std.sync.Shared<std.sync.Mutex<ProgressBuffer>>,
+) -> u64 {
+    let (events, dropped) = std.sync.Shared.with_mutex(buf) { mut q =>
+        q.drain()
+    }
+    if dropped > 0 {
+        state.push_log(
+            "tui",
+            .Warn,
+            "Output buffer reached cap; omitted $dropped earliest event(s) (showing newest tail).",
+        )
+    }
+    let count = events.len()
+    for ev in events {
+        let _ = ns.tui.update.update(mut state, .LogEvent(ev.clone()))
+    }
+    count
 }
 
 priv fn load_project_and_related(
@@ -74,6 +156,7 @@ priv fn load_project_and_related(
 }
 
 priv fn load_devices_snapshot(mut state: ns.tui.state.TuiState) needs { ns.core.ports.DeviceBridge } {
+    state.devices_loaded = true
     match try ns.core.ports.DeviceBridge.list_devices(.None, true) {
         .Ok(devs) => {
             let _ = ns.tui.update.update(mut state, .DevicesLoaded(move devs))
@@ -83,6 +166,7 @@ priv fn load_devices_snapshot(mut state: ns.tui.state.TuiState) needs { ns.core.
 }
 
 priv fn load_doctor_snapshot(mut state: ns.tui.state.TuiState, bypass_cache: bool) needs { ns.core.ports.DoctorService } {
+    state.doctor_loaded = true
     match try ns.core.ports.DoctorService.run_checks(state.project_dir, .None, bypass_cache) {
         .Ok(rep) => {
             let _ = ns.tui.update.update(mut state, .DoctorLoaded(move rep))
@@ -91,20 +175,9 @@ priv fn load_doctor_snapshot(mut state: ns.tui.state.TuiState, bypass_cache: boo
     }
 }
 
-priv fn drain_channel_msgs(mut state: ns.tui.state.TuiState, rx: std.sync.Channel<ns.tui.state.TuiMsg>) {
-    loop {
-        match rx.try_recv() {
-            .Ok(m) => {
-                let _ = ns.tui.update.update(mut state, move m)
-            }
-            .Err(_) => break
-        }
-    }
-}
-
 priv fn execute_pending_actions(
     mut state: ns.tui.state.TuiState,
-    rx: std.sync.Channel<ns.tui.state.TuiMsg>,
+    progress_buf: view std.sync.Shared<std.sync.Mutex<ProgressBuffer>>,
 ) needs {
     ns.core.ports.ProjectScanner,
     ns.core.ports.DeviceBridge,
@@ -129,11 +202,25 @@ priv fn execute_pending_actions(
                 load_doctor_snapshot(mut state, true)
                 state.toast = .Some("Doctor checks updated")
             }
+            .LoadDoctorCached => {
+                load_doctor_snapshot(mut state, false)
+                state.toast = .None
+            }
             .RefreshPluginsHooks => {
                 load_project_and_related(mut state, state.project_dir.clone())
                 state.toast = .Some("Plugins & hooks refreshed")
             }
             .RunCommand { command_id, args } => {
+                if command_id == "device|log" {
+                    state.active_command = .None
+                    state.push_log(
+                        "device",
+                        .Warn,
+                        "Streaming device logs requires an interactive terminal. Run: ns device log --device <id>",
+                    )
+                    state.toast = .Some("Run in terminal: ns device log --device <id>")
+                    continue
+                }
                 let req = ns.core.ports.CommandRequest {
                     command_id: command_id.clone(),
                     args: args.clone(),
@@ -142,11 +229,11 @@ priv fn execute_pending_actions(
                         no_tui: true,
                     },
                 }
-                let sink = rx.sink()
-                provide { ChannelProgressSink(move sink) } {
+                let sink_buf = std.sync.Shared.share(progress_buf)
+                provide { BufferedProgressSink(move sink_buf) } {
                     match try ns.core.ports.CommandExecutor.execute(req) {
                         .Ok(outcome) => {
-                            drain_channel_msgs(mut state, rx)
+                            let _ = drain_progress_buffer(mut state, progress_buf)
                             let _ = ns.tui.update.update(mut state, .CommandFinished {
                                 command_id: command_id.clone(),
                                 exit_code: outcome.exit_code,
@@ -154,7 +241,7 @@ priv fn execute_pending_actions(
                             })
                         }
                         .Err(e) => {
-                            drain_channel_msgs(mut state, rx)
+                            let _ = drain_progress_buffer(mut state, progress_buf)
                             state.push_log("error", .Error, e.message)
                             let _ = ns.tui.update.update(mut state, .CommandFinished {
                                 command_id: command_id.clone(),
@@ -167,6 +254,10 @@ priv fn execute_pending_actions(
             }
         }
     }
+}
+
+priv fn draw_pump(mut s: ns.tui.state.TuiState, mut v: tui.View<ns.tui.state.TuiMsg>) {
+    ns.tui.views.render_root(s, mut v)
 }
 
 priv fn on_msg_pump(mut s: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -> tui.Action {
@@ -203,9 +294,9 @@ pub fn run_tui(
     ns.core.ports.CommandExecutor,
 } {
     let state = ns.tui.state.TuiState.new(project_dir, initial_tab)
+    // Load fast local project metadata for frame 1; defer slow external `devices` and `doctor` probes
+    // until those tabs are visited or the user triggers Refresh (`r`).
     load_project_and_related(mut state, project_dir)
-    load_devices_snapshot(mut state)
-    load_doctor_snapshot(mut state, false)
 
     let caps = terminal.caps_from_env()
     let cfg = tui.RunConfig {
@@ -214,23 +305,25 @@ pub fn run_tui(
     }
     let rt = tui.Runtime.new<ns.tui.state.TuiMsg>(120u16, 40u16, .Dark, caps, cfg)
     let wch = terminal.WakeChannel.open()
-    let rx: std.sync.Channel<ns.tui.state.TuiMsg> = std.sync.Channel.new(256)
+    let rx: std.sync.Channel<ns.tui.state.TuiMsg> = std.sync.Channel.new(64)
+    let progress_buf = std.sync.Shared.new_mutex(ProgressBuffer.new(PROGRESS_BUFFER_CAP))
 
     let exit_code: u8 = 0u8
     loop {
-        let rc = tui.run(mut rt, mut state, cfg, wch, rx, ns.tui.views.render_root, on_msg_pump, on_event_pump)
+        let rc = tui.run(mut rt, mut state, cfg, wch, rx, draw_pump, on_msg_pump, on_event_pump)
         if state.user_quit {
             exit_code = if rc == 0 { 0u8 } else { 1u8 }
             break
         }
         if !state.pending_actions.is_empty() {
-            execute_pending_actions(mut state, rx)
+            execute_pending_actions(mut state, progress_buf)
             continue
         }
         exit_code = if rc == 0 { 0u8 } else { 1u8 }
         break
     }
 
+    std.sync.Shared.release_mutex(move progress_buf)
     terminal.WakeChannel.close(move wch)
     std.sync.Channel.release(move rx)
     exit_code

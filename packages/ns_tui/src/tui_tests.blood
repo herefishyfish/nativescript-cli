@@ -79,6 +79,15 @@ priv fn sample_state() -> ns.tui.state.TuiState {
                 is_ns_plugin: true,
             },
         ],
+        native_capable_not_included: [
+            ns.core.plugins.PluginPackageInfo {
+                name: "@nativescript/camera",
+                version: "5.1.0",
+                package_dir: "node_modules/@nativescript/camera",
+                is_ns_plugin: true,
+                has_android_native: true,
+            },
+        ],
     }))
 
     let _ = ns.tui.update.update(mut s, .HooksLoaded([
@@ -138,64 +147,65 @@ test "tui renders all 6 tabs at 120x40 and 80x24" {
     let app_sm = tui.TestApp.new<ns.tui.state.TuiMsg>(80u16, 24u16)
 
     // 1. Overview
-    let _ = app_lg.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    let _ = app_lg.draw { v => ns.tui.views.render_root(state, mut v) }
     assert app_lg.contains("NativeScript")
     assert app_lg.contains("demo-app")
     assert app_lg.contains("org.nativescript.demo")
     assert app_lg.contains("Angular")
     assert app_lg.contains("@nativescript/android")
-    let _ = app_sm.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    let _ = app_sm.draw { v => ns.tui.views.render_root(state, mut v) }
     assert app_sm.contains("demo-app")
 
     // 2. Runner
     let _ = ns.tui.update.handle_event(mut state, .Key { code: '2', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     assert state.active_tab == .Runner
-    let _ = app_lg.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    let _ = app_lg.draw { v => ns.tui.views.render_root(state, mut v) }
     assert app_lg.contains("Follow: ON")
-    let _ = app_sm.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    let _ = app_sm.draw { v => ns.tui.views.render_root(state, mut v) }
     assert app_sm.contains("Clear Logs")
 
     // 3. Devices
     let _ = ns.tui.update.handle_event(mut state, .Key { code: '3', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     assert state.active_tab == .Devices
-    let _ = app_lg.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    let _ = app_lg.draw { v => ns.tui.views.render_root(state, mut v) }
     assert app_lg.contains("Pixel_8_API_35")
     assert app_lg.contains("EmulatorRunning")
     assert app_lg.contains("Galaxy S24")
-    let _ = app_sm.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    let _ = app_sm.draw { v => ns.tui.views.render_root(state, mut v) }
     assert app_sm.contains("Devices")
 
     // 4. Plugins & Hooks
     let _ = ns.tui.update.handle_event(mut state, .Key { code: '4', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     assert state.active_tab == .PluginsHooks
-    let _ = app_lg.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    let _ = app_lg.draw { v => ns.tui.views.render_root(state, mut v) }
     assert app_lg.contains("@nativescript/core")
     assert app_lg.contains("check-env.js")
     assert app_lg.contains("Verified OK")
-    let _ = app_sm.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    let _ = app_sm.draw { v => ns.tui.views.render_root(state, mut v) }
     assert app_sm.contains("Plugins")
 
     // 5. Config & Fonts
     let _ = ns.tui.update.handle_event(mut state, .Key { code: '5', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     assert state.active_tab == .ConfigFonts
-    let _ = app_lg.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    let _ = app_lg.draw { v => ns.tui.views.render_root(state, mut v) }
     assert app_lg.contains("nativescript.config")
     assert app_lg.contains("--expose_gc")
     assert app_lg.contains("windows:")
     assert app_lg.contains("Inter-Bold.ttf")
     assert app_lg.contains("font-family: 'Inter'")
-    let _ = app_sm.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    assert app_lg.contains("(ttf)")
+    let _ = app_sm.draw { v => ns.tui.views.render_root(state, mut v) }
     assert app_sm.contains("Fonts")
 
     // 6. Doctor
     let _ = ns.tui.update.handle_event(mut state, .Key { code: '6', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     assert state.active_tab == .Doctor
-    let _ = app_lg.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    let _ = app_lg.draw { v => ns.tui.views.render_root(state, mut v) }
     assert app_lg.contains("Node.js")
     assert app_lg.contains("PASS")
     assert app_lg.contains("Android SDK")
     assert app_lg.contains("Install Android SDK Build-Tools 35")
-    let _ = app_sm.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    let _ = app_sm.draw { v => ns.tui.views.render_root(state, mut v) }
     assert app_sm.contains("Doctor")
 }
 
@@ -226,7 +236,7 @@ test "ctrl+p command palette fuzzy filters all 110 commands and executes selecti
 
     // Render palette overlay
     let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 40u16)
-    let _ = app.draw { v => ns.tui.views.render_root(mut state, mut v) }
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
     assert app.contains("Command Palette")
     assert app.contains("build android")
 
@@ -302,7 +312,7 @@ test "keyboard navigation tab cycle, list selection, refresh, and quit" {
     assert state.user_quit
 }
 
-test "palette backspace, esc, resize, toast dismiss, and ChannelProgressSink bridge" {
+test "palette backspace, esc, resize, toast dismiss, and BufferedProgressSink lossless 500 events" {
     let state = sample_state()
 
     // Open palette, type "xy", backspace to "x", then Esc closes without queuing command
@@ -326,24 +336,153 @@ test "palette backspace, esc, resize, toast dismiss, and ChannelProgressSink bri
     let _ = ns.tui.update.handle_event(mut state, .Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     assert state.toast is .None
 
-    // ChannelProgressSink forwards ProgressEvent into Channel<TuiMsg>
-    let ch: std.sync.Channel<ns.tui.state.TuiMsg> = std.sync.Channel.new(16)
-    let sink = ch.sink()
-    provide { ns.tui.app.ChannelProgressSink(move sink) } {
+    // BufferedProgressSink retains all 500 LogLine events without dropping after 256
+    let _ = ns.tui.update.update(mut state, .ClearLogs)
+    let buf = std.sync.Shared.new_mutex(ns.tui.app.ProgressBuffer.new(ns.tui.app.PROGRESS_BUFFER_CAP))
+    let sink_buf = std.sync.Shared.share(buf)
+    provide { ns.tui.app.BufferedProgressSink(move sink_buf) } {
         ns.core.progress.ProgressSink.emit(.StageStart { stage: "prepare", detail: "android" })
+        for i in 0..500u64 {
+            ns.core.progress.ProgressSink.emit(.LogLine {
+                source: "gradle",
+                level: .Info,
+                text: "build-line-$i",
+            })
+        }
         ns.core.progress.ProgressSink.emit(.Artifact { platform: "android", path: "app-debug.apk" })
     }
-    let received: u64 = 0
-    loop {
-        match ch.try_recv() {
-            .Ok(m) => {
-                received += 1
-                let _ = ns.tui.update.update(mut state, move m)
-            }
-            .Err(_) => break
+    let drained = ns.tui.app.drain_progress_buffer(mut state, buf)
+    std.sync.Shared.release_mutex(move buf)
+    assert drained == 502
+    assert state.active_stage == "prepare"
+    assert state.logs.len() == 502
+    assert state.logs[1].text == "build-line-0"
+    assert state.logs[257].text == "build-line-256"
+    assert state.logs[500].text == "build-line-499"
+    assert state.logs[501].text == "[android] app-debug.apk"
+
+    // Bounded ring retains newest tail + transparently reports omitted head count when over cap
+    let _ = ns.tui.update.update(mut state, .ClearLogs)
+    let small_buf = std.sync.Shared.new_mutex(ns.tui.app.ProgressBuffer.new(32))
+    let small_sink = std.sync.Shared.share(small_buf)
+    provide { ns.tui.app.BufferedProgressSink(move small_sink) } {
+        for i in 0..50u64 {
+            ns.core.progress.ProgressSink.emit(.LogLine {
+                source: "xcode",
+                level: .Info,
+                text: "tail-$i",
+            })
         }
     }
-    std.sync.Channel.release(move ch)
-    assert received == 2
-    assert state.active_stage == "prepare"
+    let tail_n = ns.tui.app.drain_progress_buffer(mut state, small_buf)
+    std.sync.Shared.release_mutex(move small_buf)
+    assert tail_n == 32
+    assert state.logs.len() == 33
+    assert state.logs[0].level == .Warn
+    assert state.logs[0].text.contains("omitted 18 earliest")
+    assert state.logs[1].text == "tail-18"
+    assert state.logs[32].text == "tail-49"
+}
+
+test "PluginsHooks navigation highlights included, excluded, native-not-included, and hooks" {
+    let state = sample_state()
+    let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 40u16)
+
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: '4', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.active_tab == .PluginsHooks
+    assert state.current_list_len() == 4
+    assert state.selected_row() == 0
+
+    // Index 0: included plugin
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("> @nativescript/core@9.0.1 [Android,iOS]")
+
+    // Index 1: excluded_by_config plugin
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'j', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.selected_row() == 1
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("> (excluded) @nativescript/unused@1.0.0")
+
+    // Index 2: native_capable_not_included plugin
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'j', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.selected_row() == 2
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("> (native-not-included) @nativescript/camera@5.1.0")
+
+    // Index 3: hook row with core short_hash
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'j', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.selected_row() == 3
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("> [before-prepare] check-env.js (abcdef012345)")
+
+    // Clamped at end, then 'k' navigates back to native-not-included
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'j', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.selected_row() == 3
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'k', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.selected_row() == 2
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("> (native-not-included) @nativescript/camera@5.1.0")
+}
+
+test "render_root is pure and never mutates state.log_viewport_h" {
+    let state = sample_state()
+    state.log_viewport_h = 12i64
+
+    let app_lg = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 40u16)
+    let app_sm = tui.TestApp.new<ns.tui.state.TuiMsg>(80u16, 24u16)
+
+    let _ = app_lg.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert state.log_viewport_h == 12i64
+    let _ = app_sm.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert state.log_viewport_h == 12i64
+
+    // Resize updates log_viewport_h, and subsequent renders preserve it untouched
+    let _ = ns.tui.update.handle_event(mut state, .Resize { cols: 120u32, rows: 35u32, width: 0u32, height: 0u32, inband: false }, b"")
+    assert state.log_viewport_h == 25i64
+    let _ = app_lg.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert state.log_viewport_h == 25i64
+}
+
+test "Device Logs action instructs terminal invocation and never queues blocking stream" {
+    let state = sample_state()
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: '3', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    // Select second device ("R3CW10ABC")
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'j', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.selected_row() == 1
+
+    // Dispatch Device Logs button action
+    let act = ns.tui.update.update(mut state, .RunCommand { command_id: "device|log", args: ["--device", "R3CW10ABC"] })
+    assert act is .Redraw
+    assert state.drain_pending_actions().is_empty()
+    assert state.active_command is .None
+    assert state.active_tab == .Runner
+    let toast_txt = state.toast ?? ""
+    assert toast_txt.contains("ns device log --device R3CW10ABC")
+    let last_log = state.logs[state.logs.len() - 1].text
+    assert last_log.contains("ns device log --device R3CW10ABC")
+
+    // Also guard `device log` triggered via Command Palette with empty args (falls back to selected device)
+    let _ = ns.tui.update.update(mut state, .RunCommand { command_id: "device|log", args: [] })
+    assert state.drain_pending_actions().is_empty()
+    assert state.active_command is .None
+    let last_log2 = state.logs[state.logs.len() - 1].text
+    assert last_log2.contains("ns device log --device R3CW10ABC")
+}
+
+test "push_log batch trims only past LOG_MAX_LINES + LOG_TRIM_BATCH" {
+    let state = ns.tui.state.TuiState.new(.None, .Runner)
+    let _ = ns.tui.update.update(mut state, .ClearLogs)
+    let cap_before_trim = ns.tui.state.LOG_MAX_LINES + ns.tui.state.LOG_TRIM_BATCH
+    for i in 0..cap_before_trim {
+        state.push_log("test", .Info, "line-$i")
+    }
+    assert state.logs.len() == cap_before_trim
+    assert state.log_vlist.len() == cap_before_trim
+
+    // One more push triggers a single batch trim dropping LOG_TRIM_BATCH oldest entries
+    state.push_log("test", .Info, "line-trigger")
+    assert state.logs.len() == ns.tui.state.LOG_MAX_LINES + 1
+    assert state.log_vlist.len() == ns.tui.state.LOG_MAX_LINES + 1
+    assert state.logs[0].text == "line-${ns.tui.state.LOG_TRIM_BATCH}"
+    assert state.logs[state.logs.len() - 1].text == "line-trigger"
 }
