@@ -1,0 +1,47 @@
+namespace ns.core.gradle_facts
+
+test "normalize_facts_path_relative_and_cross_drive" {
+    let rel = normalize_facts_path("D:\\Code\\app\\platforms\\android", "D:\\Code\\app\\App_Resources")
+    assert rel == "../../App_Resources"
+
+    let same = normalize_facts_path("/work/app/platforms/android", "/work/app/platforms/android")
+    assert same == "."
+
+    let cross = normalize_facts_path("D:\\Code\\app\\platforms\\android", "C:\\cache\\plugin\\a.aar")
+    assert cross == "C:/cache/plugin/a.aar"
+    assert !cross.contains("\\")
+}
+
+test "encode_gradle_facts_matches_schema_v1_keys" {
+    let facts = GradleFacts {
+        cli: GradleFactsCli { version: ns.core.model.COMPAT_CLI_VERSION },
+        runtime: GradleFactsRuntime { name: "@nativescript/android", version: "9.0.0" },
+        dependencies_json: GradleFactsDepsHash {
+            sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        },
+        capabilities: ["pluginBuildLocation"],
+        project: GradleFactsProject {
+            root: "../..",
+            app_dir: "../../src",
+            app_resources_dir: "../../App_Resources",
+        },
+        plugins: [
+            GradleFactsPlugin {
+                name: "@nativescript/core",
+                package_dir: "../../node_modules/@nativescript/core",
+                native_dir: "../../node_modules/@nativescript/core/platforms/android",
+                aar_name: "nativescript-core",
+                aar: "../../node_modules/@nativescript/core/platforms/android/nativescript-core.aar",
+                dependencies: [],
+            },
+        ],
+    }
+    let json = encode_gradle_facts(facts)?
+    assert json.contains("\"schemaVersion\": 1")
+    assert json.contains("\"minReaderSchemaVersion\": 1")
+    assert json.contains("\"dependenciesJson\"")
+    assert json.contains("\"appResourcesDir\": \"../../App_Resources\"")
+    assert json.contains("\"aarName\": \"nativescript-core\"")
+    assert json.contains("\"packageDir\": \"../../node_modules/@nativescript/core\"")
+    assert !json.contains("\\")
+}

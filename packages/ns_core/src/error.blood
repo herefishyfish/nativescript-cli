@@ -1,0 +1,133 @@
+namespace ns.core.error
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ErrorKind {
+    Usage
+    UnknownCommand
+    NotInProject
+    ConfigInvalid
+    ConfigDynamicRequired
+    Io
+    JsonParse
+    ProcessFailed
+    ToolMissing
+    PlatformUnsupported
+    PlatformNotInstalled
+    BundlerFailed
+    BuildFailed
+    DeviceNotFound
+    DeviceActionFailed
+    PluginError
+    HookFailed
+    HookVerifyFailed
+    ExtensionError
+    DoctorFailed
+    Cancelled
+    UnsupportedOnHostOs
+    Internal
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CliError {
+    pub kind: ErrorKind
+    pub code: str
+    pub message: str
+    pub hint: Option<str> = .None
+    pub exit_code: u8 = 1
+}
+
+pub fn CliError.new(kind: ErrorKind, code: str, message: str) -> CliError {
+    CliError { kind, code: code.clone(), message: message.clone() }
+}
+
+pub fn CliError.with_hint(move e: CliError, hint: str) -> CliError {
+    CliError { hint: .Some(hint.clone()), ..e }
+}
+
+pub fn CliError.with_exit(move e: CliError, exit_code: u8) -> CliError {
+    CliError { exit_code, ..e }
+}
+
+pub fn usage(message: str) -> CliError {
+    CliError { kind: .Usage, code: "NS_USAGE", message: message.clone(), exit_code: 2 }
+}
+
+pub fn unknown_command(attempted: str, suggestion: Option<str>) -> CliError {
+    let hint: Option<str> = match suggestion {
+        .Some(s) => .Some("Did you mean `ns $s`? Run `ns --help` for all commands.")
+        .None => .Some("Run `ns --help` to list available commands.")
+    }
+    CliError {
+        kind: .UnknownCommand,
+        code: "NS_UNKNOWN_COMMAND",
+        message: "Unknown command: $attempted",
+        hint,
+        exit_code: 2,
+    }
+}
+
+pub fn not_in_project(dir: str) -> CliError {
+    CliError {
+        kind: .NotInProject,
+        code: "NS_NOT_IN_PROJECT",
+        message: "No NativeScript project found at or above $dir",
+        hint: .Some("Run inside a NativeScript project or pass --path <dir>."),
+        exit_code: 1,
+    }
+}
+
+pub fn config_invalid(path: str, detail: str) -> CliError {
+    CliError {
+        kind: .ConfigInvalid,
+        code: "NS_CONFIG_INVALID",
+        message: "Invalid configuration in $path: $detail",
+        exit_code: 1,
+    }
+}
+
+pub fn io_err(path: str, detail: str) -> CliError {
+    CliError {
+        kind: .Io,
+        code: "NS_IO",
+        message: "$path: $detail",
+        exit_code: 1,
+    }
+}
+
+pub fn json_parse(context: str, detail: str) -> CliError {
+    CliError {
+        kind: .JsonParse,
+        code: "NS_JSON_PARSE",
+        message: "Failed to parse JSON ($context): $detail",
+        exit_code: 1,
+    }
+}
+
+pub fn process_failed(prog: str, status: i32, detail: str) -> CliError {
+    CliError {
+        kind: .ProcessFailed,
+        code: "NS_PROCESS_FAILED",
+        message: "$prog exited with status $status: $detail",
+        exit_code: 1,
+    }
+}
+
+pub fn tool_missing(tool: str, hint: str) -> CliError {
+    CliError {
+        kind: .ToolMissing,
+        code: "NS_TOOL_MISSING",
+        message: "Required external tool not found: $tool",
+        hint: .Some(hint.clone()),
+        exit_code: 1,
+    }
+}
+
+pub fn unsupported_on_host_os(action: str, required_os: str) -> CliError {
+    CliError {
+        kind: .UnsupportedOnHostOs,
+        code: "NS_UNSUPPORTED_HOST_OS",
+        message: "$action requires $required_os",
+        hint: .Some("Run this command on a $required_os host."),
+        exit_code: 1,
+    }
+}

@@ -1,0 +1,439 @@
+namespace ns.core.ports
+
+// =========================================================================
+// 1. Subprocess Execution Port
+// =========================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct ProcessSpec {
+    pub program: str
+    pub args: Vec<str> = []
+    pub cwd: Option<str> = .None
+    pub env: Map<str, str> = Map.new()
+    pub timeout_ms: Option<u64> = .None
+    pub inherit_stdio: bool = false
+    pub stream_tag: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProcessOutput {
+    pub exit_code: i32
+    pub stdout: str
+    pub stderr: str
+}
+
+pub service ProcessRunner {
+    /// Runs command and fails with `CliError(.ProcessFailed)` on non-zero exit.
+    fn run(spec: ProcessSpec) -> ProcessOutput fails { ns.core.error.CliError }
+    /// Runs command and returns exit code + captured stdout/stderr without failing on non-zero exit.
+    fn run_status(spec: ProcessSpec) -> ProcessOutput fails { ns.core.error.CliError }
+    /// Runs command streaming stdout/stderr lines into `ProgressSink` in real time.
+    fn run_streaming(spec: ProcessSpec) -> i32 fails { ns.core.error.CliError }
+    /// Resolves an executable on PATH (checking .exe/.cmd/.bat on Windows).
+    fn which(program: str) -> Option<str>
+}
+
+// =========================================================================
+// 2. Config Loader Port
+// =========================================================================
+
+pub service ConfigLoader {
+    fn load_project_config(
+        project_dir: str,
+        env: ns.core.config.ConfigEnv,
+        config_override: Option<str>,
+    ) -> ns.core.config.NativeScriptConfig fails { ns.core.error.CliError }
+
+    fn set_config_value(
+        project_dir: str,
+        key: str,
+        value: str,
+        config_override: Option<str>,
+    ) fails { ns.core.error.CliError }
+}
+
+// =========================================================================
+// 3. Profile & User Settings Store Port
+// =========================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct ProxySettings {
+    pub url: str
+    pub username: Option<str> = .None
+    pub password: Option<str> = .None
+    pub insecure: bool = false
+}
+
+pub service SettingsStore {
+    fn profile_dir() -> str fails { ns.core.error.CliError }
+    fn get_setting(key: str) -> Option<str> fails { ns.core.error.CliError }
+    fn set_setting(key: str, value: str) fails { ns.core.error.CliError }
+    fn delete_setting(key: str) fails { ns.core.error.CliError }
+    fn get_package_manager() -> Option<ns.core.model.PackageManagerKind> fails { ns.core.error.CliError }
+    fn set_package_manager(pm: ns.core.model.PackageManagerKind) fails { ns.core.error.CliError }
+    fn get_proxy() -> Option<ProxySettings> fails { ns.core.error.CliError }
+    fn set_proxy(proxy: ProxySettings) fails { ns.core.error.CliError }
+    fn clear_proxy() fails { ns.core.error.CliError }
+}
+
+// =========================================================================
+// 4. Package Manager Port
+// =========================================================================
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct InstallOptions {
+    pub save_dev: bool = false
+    pub ignore_scripts: bool = false
+    pub link: bool = false
+    pub dry_run: bool = false
+}
+
+pub service PackageManager {
+    fn resolve_kind(
+        project_dir: Option<str>,
+        cli_override: Option<ns.core.model.PackageManagerKind>,
+    ) -> ns.core.model.PackageManagerKind fails { ns.core.error.CliError }
+
+    fn install_all(
+        project_dir: str,
+        pm: ns.core.model.PackageManagerKind,
+        opts: InstallOptions,
+    ) fails { ns.core.error.CliError }
+
+    fn add_packages(
+        project_dir: str,
+        pm: ns.core.model.PackageManagerKind,
+        packages: Vec<str>,
+        opts: InstallOptions,
+    ) fails { ns.core.error.CliError }
+
+    fn remove_packages(
+        project_dir: str,
+        pm: ns.core.model.PackageManagerKind,
+        packages: Vec<str>,
+    ) fails { ns.core.error.CliError }
+
+    fn view_latest_version(
+        pm: ns.core.model.PackageManagerKind,
+        pkg_name: str,
+    ) -> Option<str> fails { ns.core.error.CliError }
+}
+
+// =========================================================================
+// 5. Hooks Port
+// =========================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct DiscoveredHook {
+    pub hook_type: str
+    pub name: str
+    pub full_path: str
+    pub source: str
+    pub sha256: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HookVerifyResult {
+    pub ok: bool
+    pub matched: u64
+    pub mismatched: Vec<str> = []
+    pub missing: Vec<str> = []
+    pub unlocked: Vec<str> = []
+}
+
+pub service HookRunner {
+    fn list_hooks(project_dir: str) -> Vec<DiscoveredHook> fails { ns.core.error.CliError }
+    fn run_hook(project_dir: str, hook_name: str, hook_args_json: str) fails { ns.core.error.CliError }
+    fn install_plugin_hooks(project_dir: str) fails { ns.core.error.CliError }
+    fn lock_hooks(project_dir: str) -> u64 fails { ns.core.error.CliError }
+    fn verify_hooks(project_dir: str) -> HookVerifyResult fails { ns.core.error.CliError }
+}
+
+// =========================================================================
+// 6. CLI Extension Host Port
+// =========================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct ExtensionInfo {
+    pub name: str
+    pub version: str
+    pub kind: str
+    pub commands: Vec<str> = []
+    pub install_dir: str
+}
+
+pub service ExtensionHost {
+    fn list_extensions() -> Vec<ExtensionInfo> fails { ns.core.error.CliError }
+    fn install_extension(name: str) fails { ns.core.error.CliError }
+    fn uninstall_extension(name: str) fails { ns.core.error.CliError }
+    fn dispatch_extension(
+        command_id: str,
+        args: Vec<str>,
+        project_dir: Option<str>,
+    ) -> Option<u8> fails { ns.core.error.CliError }
+}
+
+// =========================================================================
+// 7. Project & Font Scanner Port
+// =========================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct FontEntry {
+    pub file_name: str
+    pub full_path: str
+    pub font_family: str
+    pub font_subfamily: str
+    pub css_weight: u32
+    pub format: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InstalledPlatformSummary {
+    pub platform: ns.core.model.PlatformKind
+    pub runtime_package: str
+    pub runtime_version: Option<str> = .None
+    pub prepared: bool = false
+    pub platform_dir: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectSnapshot {
+    pub project_dir: str
+    pub name: str
+    pub version: str
+    pub framework: ns.core.model.ProjectFramework
+    pub config: ns.core.config.NativeScriptConfig
+    pub core_version: Option<str> = .None
+    pub bundler_version: Option<str> = .None
+    pub local_cli_version: Option<str> = .None
+    pub platforms: Vec<InstalledPlatformSummary> = []
+    pub dependencies: Map<str, str> = Map.new()
+    pub dev_dependencies: Map<str, str> = Map.new()
+}
+
+pub service ProjectScanner {
+    fn find_project_root(start_dir: str) -> Option<str> fails { ns.core.error.CliError }
+    fn inspect_project(project_dir: str, config_override: Option<str>) -> ProjectSnapshot fails { ns.core.error.CliError }
+    fn scan_fonts(project_dir: str, app_path: str) -> Vec<FontEntry> fails { ns.core.error.CliError }
+    fn scan_plugins(project_dir: str, cfg: ns.core.config.NativeScriptConfig) -> ns.core.plugins.PluginScanReport fails { ns.core.error.CliError }
+    fn clean_targets(project_dir: str, cfg: ns.core.config.NativeScriptConfig) -> Vec<str> fails { ns.core.error.CliError }
+}
+
+// =========================================================================
+// 8. Bundler Port
+// =========================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct BundleRequest {
+    pub project_dir: str
+    pub platform: ns.core.model.PlatformKind
+    pub bundler: ns.core.model.BundlerKind
+    pub config_path: Option<str> = .None
+    pub release: bool = false
+    pub watch: bool = false
+    pub hmr: bool = false
+    pub unit_testing: bool = false
+    pub env_vars: Map<str, str> = Map.new()
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BundleResult {
+    pub bundler: ns.core.model.BundlerKind
+    pub output_dir: str
+    pub entry_main: Option<str> = .None
+    pub hmr_port: Option<u16> = .None
+    pub hmr_token: Option<str> = .None
+}
+
+pub service Bundler {
+    fn detect_bundler(project_dir: str, cfg: ns.core.config.NativeScriptConfig) -> ns.core.model.BundlerKind fails { ns.core.error.CliError }
+    fn compile(req: BundleRequest) -> BundleResult fails { ns.core.error.CliError }
+}
+
+// =========================================================================
+// 9. Platform Driver Port
+// =========================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct PrepareRequest {
+    pub project_dir: str
+    pub platform: ns.core.model.PlatformKind
+    pub release: bool = false
+    pub watch: bool = false
+    pub hmr: bool = false
+    pub skip_native: bool = false
+    pub force: bool = false
+    pub env_vars: Map<str, str> = Map.new()
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BuildRequest {
+    pub project_dir: str
+    pub platform: ns.core.model.PlatformKind
+    pub release: bool = false
+    pub aab: bool = false
+    pub for_device: bool = false
+    pub for_appstore: bool = false
+    pub clean: bool = false
+    pub copy_to: Option<str> = .None
+    pub gradle_flavor: Option<str> = .None
+    pub gradle_path: Option<str> = .None
+    pub gradle_args: Option<str> = .None
+    pub compile_sdk: Option<u32> = .None
+    pub key_store_path: Option<str> = .None
+    pub key_store_password: Option<str> = .None
+    pub key_store_alias: Option<str> = .None
+    pub key_store_alias_password: Option<str> = .None
+    pub provision: Option<str> = .None
+    pub team_id: Option<str> = .None
+    pub env_vars: Map<str, str> = Map.new()
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BuildResult {
+    pub platform: ns.core.model.PlatformKind
+    pub artifact_path: str
+    pub build_mode: ns.core.model.BuildMode
+}
+
+pub service PlatformDriver {
+    fn list_platforms(project_dir: str) -> Vec<InstalledPlatformSummary> fails { ns.core.error.CliError }
+    fn add_platform(project_dir: str, platform: ns.core.model.PlatformKind, version: Option<str>, framework_path: Option<str>) fails { ns.core.error.CliError }
+    fn remove_platform(project_dir: str, platform: ns.core.model.PlatformKind) fails { ns.core.error.CliError }
+    fn update_platform(project_dir: str, platform: ns.core.model.PlatformKind, version: Option<str>, framework_path: Option<str>) fails { ns.core.error.CliError }
+    fn clean_platform(project_dir: str, platform: ns.core.model.PlatformKind, framework_path: Option<str>) fails { ns.core.error.CliError }
+    fn prepare(req: PrepareRequest) -> str fails { ns.core.error.CliError }
+    fn build(req: BuildRequest) -> BuildResult fails { ns.core.error.CliError }
+    fn open_ide(project_dir: str, platform: ns.core.model.PlatformKind) fails { ns.core.error.CliError }
+    fn build_plugin_aar(plugin_dir: str, gradle_path: Option<str>, gradle_args: Option<str>) -> str fails { ns.core.error.CliError }
+    fn generate_typings(project_dir: str, platform: ns.core.model.PlatformKind, format: str, jars: Vec<str>, aars: Vec<str>, copy_to: Option<str>, filter: Option<str>) -> str fails { ns.core.error.CliError }
+    fn embed(project_dir: str, platform: ns.core.model.PlatformKind, host_path: str, host_module: str) fails { ns.core.error.CliError }
+}
+
+// =========================================================================
+// 10. Device Bridge Port
+// =========================================================================
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DeviceState {
+    Connected
+    EmulatorRunning
+    EmulatorAvailable
+    Offline
+    Unauthorized
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeviceInfo {
+    pub id: str
+    pub name: str
+    pub platform: ns.core.model.PlatformKind
+    pub os_version: str
+    pub is_emulator: bool
+    pub state: DeviceState
+}
+
+pub service DeviceBridge {
+    fn list_devices(platform_filter: Option<ns.core.model.PlatformKind>, include_available_emulators: bool) -> Vec<DeviceInfo> fails { ns.core.error.CliError }
+    fn install_app(device_id: str, platform: ns.core.model.PlatformKind, artifact_path: str) fails { ns.core.error.CliError }
+    fn run_app(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, just_launch: bool) fails { ns.core.error.CliError }
+    fn stop_app(device_id: str, platform: ns.core.model.PlatformKind, app_id: str) fails { ns.core.error.CliError }
+    fn uninstall_app(device_id: str, platform: ns.core.model.PlatformKind, app_id: str) fails { ns.core.error.CliError }
+    fn list_applications(device_id: str, platform: ns.core.model.PlatformKind) -> Vec<str> fails { ns.core.error.CliError }
+    fn list_files(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, remote_path: str) -> Vec<str> fails { ns.core.error.CliError }
+    fn get_file(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, remote_path: str, local_dest: str) fails { ns.core.error.CliError }
+    fn put_file(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, local_src: str, remote_path: str) fails { ns.core.error.CliError }
+    fn stream_logs(device_id: str, platform: ns.core.model.PlatformKind, app_id: Option<str>) fails { ns.core.error.CliError }
+    fn start_debug(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, port: u16, brk: bool, inspector: bool) -> str fails { ns.core.error.CliError }
+}
+
+// =========================================================================
+// 11. Doctor Diagnostics Port
+// =========================================================================
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CheckStatus {
+    Pass
+    Warn
+    Fail
+    Skipped
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DoctorCheckResult {
+    pub id: str
+    pub category: str
+    pub title: str
+    pub status: CheckStatus
+    pub detail: str
+    pub remediation: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DoctorReport {
+    pub host_os: ns.core.model.HostOs
+    pub cli_version: str
+    pub checks: Vec<DoctorCheckResult> = []
+    pub cached: bool = false
+}
+
+pub service DoctorService {
+    fn run_checks(project_dir: Option<str>, platform_filter: Option<ns.core.model.PlatformKind>, bypass_cache: bool) -> DoctorReport fails { ns.core.error.CliError }
+}
+
+// =========================================================================
+// 12. Scaffolding & Assets Port
+// =========================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct CreateProjectRequest {
+    pub name: str
+    pub target_dir: str
+    pub template: str
+    pub app_id: Option<str> = .None
+    pub force: bool = false
+    pub ignore_scripts: bool = false
+    pub init_git: bool = true
+}
+
+pub service ScaffoldService {
+    fn create_project(req: CreateProjectRequest) -> str fails { ns.core.error.CliError }
+    fn create_plugin(name: str, target_dir: str, template: Option<str>) -> str fails { ns.core.error.CliError }
+    fn add_native_file(project_dir: str, language: str, class_name: str) -> Vec<str> fails { ns.core.error.CliError }
+    fn add_ios_widget(project_dir: str, args: Vec<str>) -> str fails { ns.core.error.CliError }
+    fn generate_resources(project_dir: str, kind: str, source_image: str, background: Option<str>) -> Vec<str> fails { ns.core.error.CliError }
+    fn update_android_resources(project_dir: str) -> Vec<str> fails { ns.core.error.CliError }
+    fn init_tests(project_dir: str, framework: str, disable_install: bool) -> Vec<str> fails { ns.core.error.CliError }
+}
+
+// =========================================================================
+// 13. App Store Portal Port
+// =========================================================================
+
+pub service AppStoreService {
+    fn apple_login(apple_id: Option<str>, password: Option<str>) -> str fails { ns.core.error.CliError }
+    fn list_apps(apple_id: Option<str>, password: Option<str>, session_b64: Option<str>) -> Vec<str> fails { ns.core.error.CliError }
+    fn upload_ipa(ipa_path: str, apple_id: Option<str>, app_specific_password: Option<str>, session_b64: Option<str>) fails { ns.core.error.CliError }
+}
+
+// =========================================================================
+// 14. In-Process Command Execution Port
+// =========================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct CommandRequest {
+    pub command_id: str
+    pub args: Vec<str> = []
+    pub global: ns.core.model.GlobalOptions = ns.core.model.GlobalOptions {}
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CommandOutcome {
+    pub exit_code: u8 = 0
+    pub summary: str = ""
+    pub data_json: Option<str> = .None
+}
+
+pub service CommandExecutor {
+    fn execute(req: CommandRequest) -> CommandOutcome fails { ns.core.error.CliError }
+}

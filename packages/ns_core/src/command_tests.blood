@@ -1,0 +1,109 @@
+namespace ns.core.command
+
+test "default_registry_has_all_109_legacy_plus_tui_commands" {
+    let reg = default_registry()
+    assert reg.commands.len() == 110
+    assert find_spec_by_id(reg, "build|android").is_some()
+    assert find_spec_by_id(reg, "run|*all").is_some()
+    assert find_spec_by_id(reg, "device|*list").is_some()
+    assert find_spec_by_id(reg, "devices|*list").is_some()
+    assert find_spec_by_id(reg, "native|add|kotlin").is_some()
+    assert find_spec_by_id(reg, "resources|generate|icons").is_some()
+    assert find_spec_by_id(reg, "hooks|verify").is_some()
+    assert find_spec_by_id(reg, "doctor|*all").is_some()
+    assert find_spec_by_id(reg, "tui").is_some()
+}
+
+test "route_args_hierarchy_defaults_aliases_and_tty_tui" {
+    let reg = default_registry()
+
+    let non_tty = RouteContext { is_tty: false, no_tui: false }
+    let tty_on = RouteContext { is_tty: true, no_tui: false }
+    let tty_no_tui = RouteContext { is_tty: true, no_tui: true }
+
+    // Default subcommand: `ns platform` -> `platform|*list`
+    match route_args(reg, ["platform", "--json"], non_tty) {
+        .Matched { command_id, remaining_args } => {
+            assert command_id == "platform|*list"
+            assert remaining_args.len() == 1 && remaining_args[0] == "--json"
+        }
+        _ => assert false
+    }
+
+    // 3-word command: `ns resources generate icons icon.png`
+    match route_args(reg, ["resources", "generate", "icons", "icon.png"], non_tty) {
+        .Matched { command_id, remaining_args } => {
+            assert command_id == "resources|generate|icons"
+            assert remaining_args.len() == 1 && remaining_args[0] == "icon.png"
+        }
+        _ => assert false
+    }
+
+    // Plural alias: `ns devices log --device emu` -> `device|log`
+    match route_args(reg, ["devices", "log", "--device", "emu"], non_tty) {
+        .Matched { command_id, remaining_args } => {
+            assert command_id == "device|log"
+            assert remaining_args.len() == 2
+        }
+        _ => assert false
+    }
+
+    // Bare interactive TTY -> LaunchTui; non-TTY -> HelpRequested
+    assert route_args(reg, [], tty_on) is .LaunchTui
+    assert route_args(reg, [], tty_no_tui) is .HelpRequested { command_id: .None }
+    assert route_args(reg, [], non_tty) is .HelpRequested { command_id: .None }
+    assert route_args(reg, ["--version"], non_tty) is .VersionRequested
+
+    // `ns help build android` -> HelpRequested(Some("build|android"))
+    match route_args(reg, ["help", "build", "android"], non_tty) {
+        .HelpRequested { command_id } => assert command_id == .Some("build|android")
+        _ => assert false
+    }
+}
+
+test "route_args_fuzzy_suggestions" {
+    let reg = default_registry()
+    match route_args(reg, ["bild", "androd"], RouteContext {}) {
+        .Unknown { suggestions, .. } => {
+            assert !suggestions.is_empty()
+            assert suggestions[0] == "build android"
+        }
+        _ => assert false
+    }
+}
+
+test "parse_command_args_camel_kebab_negation_env_and_var" {
+    let parsed = parse_command_args([
+        "android",
+        "--forDevice",
+        "--no-hmr",
+        "--copyTo", "out.apk",
+        "--env.production=true",
+        "--env.sourceMap",
+        "--var.APP_KEY=secret",
+        "-r",
+        "--",
+        "--raw-pass",
+    ])
+    assert parsed.positional(0) == .Some("android")
+    assert parsed.positional(1) == .Some("--raw-pass")
+    assert parsed.flag_bool("for-device", false)
+    assert !parsed.flag_bool("hmr", true)
+    assert parsed.flag_bool("release", false)
+    assert parsed.flag_str("copy-to") == .Some("out.apk")
+    assert parsed.env_vars.get_view("production").is_some()
+    assert parsed.env_vars.get_view("sourceMap").is_some()
+    assert parsed.plugin_vars.get_view("APP_KEY").is_some()
+}
+
+test "generate_completion_scripts_all_shells" {
+    let reg = default_registry()
+    let bash = generate_completion_script(reg, .Bash)
+    let zsh = generate_completion_script(reg, .Zsh)
+    let fish = generate_completion_script(reg, .Fish)
+    let ps = generate_completion_script(reg, .PowerShell)
+    assert bash.contains("complete -F _ns_completions")
+    assert zsh.contains("#compdef ns")
+    assert fish.contains("complete -c ns")
+    assert ps.contains("Register-ArgumentCompleter")
+}

@@ -1,0 +1,28 @@
+namespace ns.core.progress
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ProgressLevel {
+    Debug
+    Info
+    Warn
+    Error
+    Success
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ProgressEvent {
+    StageStart { stage: str, detail: str }
+    StageDone { stage: str, elapsed_ms: u64, ok: bool }
+    LogLine { source: str, level: ProgressLevel, text: str }
+    Percent { stage: str, current: u64, total: u64 }
+    Artifact { platform: str, path: str }
+}
+
+/// Structured output/event sink: CLI prints formatted lines or JSONL; TUI forwards to `Channel<TuiMsg>`; tests record in memory.
+pub service ProgressSink {
+    fn emit(ev: ProgressEvent)
+}
+
+pub layer ProgressSink.Null: ProgressSink {
+    fn emit(_ev: ProgressEvent) {}
+}

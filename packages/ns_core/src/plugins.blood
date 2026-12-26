@@ -1,0 +1,165 @@
+namespace ns.core.plugins
+
+@derive(Eq, Show, std.Json)
+pub struct PluginPackageInfo {
+    pub name: str
+    pub version: str
+    pub package_dir: str
+    pub is_ns_plugin: bool = false
+    pub has_android_native: bool = false
+    pub has_ios_native: bool = false
+    pub has_visionos_native: bool = false
+    pub has_tvos_native: bool = false
+    pub has_bundler_config: bool = false
+    pub has_hooks: bool = false
+    pub dependencies: Vec<str> = []
+    pub plugin_variables: Map<str, str> = Map.new()
+}
+
+pub fn PluginPackageInfo.has_any_native(p: PluginPackageInfo) -> bool {
+    p.has_android_native || p.has_ios_native || p.has_visionos_native || p.has_tvos_native
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ResolvedPluginGraph {
+    /// Topologically sorted plugins (`@nativescript/core` closure first).
+    pub ordered: Vec<PluginPackageInfo> = []
+    pub ignored: Vec<str> = []
+    pub cycles: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginScanReport {
+    pub included: Vec<PluginPackageInfo> = []
+    pub excluded_by_config: Vec<PluginPackageInfo> = []
+    pub native_capable_not_included: Vec<PluginPackageInfo> = []
+    pub warnings: Vec<str> = []
+}
+
+priv fn is_in_list(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+priv fn collect_core_closure(
+    by_name: Map<str, u64>,
+    items: Vec<PluginPackageInfo>,
+    root_name: str,
+    mut closure: Set<str>,
+) {
+    let stack: Vec<str> = []
+    if by_name.contains(root_name) {
+        stack.push(root_name.clone())
+    }
+    while (try stack.pop()).ok() is .Some(cur) {
+        if closure.contains(cur) { continue }
+        let _ = closure.insert(cur.clone())
+        if by_name.lookup(cur) is .Some(idx) {
+            let info = items[idx]
+            for dep in info.dependencies {
+                if by_name.contains(dep) && !closure.contains(dep) {
+                    stack.push(dep.clone())
+                }
+            }
+        }
+    }
+}
+
+/// Pure topological sort & filtering honoring `nativeDependencies` and `ignoredNativeDependencies`.
+/// Dependencies appear before dependents; `@nativescript/core` (and legacy `tns-core-modules`) closure is ordered first.
+pub fn resolve_plugin_graph(
+    discovered: Vec<PluginPackageInfo>,
+    explicit_native_deps: Option<Vec<str>>,
+    ignored_deps: Vec<str>,
+) -> ResolvedPluginGraph {
+    let active: Vec<PluginPackageInfo> = []
+    let ignored: Vec<str> = []
+
+    for pkg in discovered {
+        if is_in_list(ignored_deps, pkg.name) {
+            ignored.push(pkg.name.clone())
+            continue
+        }
+        let keep = match explicit_native_deps {
+            .Some(allow) => is_in_list(allow, pkg.name)
+            .None => pkg.is_ns_plugin || pkg.has_any_native()
+        }
+        if keep {
+            active.push(pkg.clone())
+        }
+    }
+
+    // Sort active deterministically by name before topo-sort so independent peers have stable order.
+    active.sort_by { a, b => a.name.cmp(b.name) }
+
+    let by_name: Map<str, u64> = Map.new()
+    for i in 0..active.len() {
+        by_name.insert(active[i].name.clone(), i)
+    }
+
+    let core_closure: Set<str> = Set.new()
+    collect_core_closure(by_name, active, "@nativescript/core", mut core_closure)
+    collect_core_closure(by_name, active, "tns-core-modules", mut core_closure)
+
+    // Visit states: 0 = unvisited, 1 = visiting, 2 = visited
+    let state: Vec<u8> = Vec.filled(active.len(), 0u8)
+    let ordered: Vec<PluginPackageInfo> = []
+    let cycles: Vec<str> = []
+
+    // Build visit order: @nativescript/core closure first, then all remaining plugins.
+    let seed_indices: Vec<u64> = []
+    for i in 0..active.len() {
+        if core_closure.contains(active[i].name) {
+            seed_indices.push(i)
+        }
+    }
+    for i in 0..active.len() {
+        if !core_closure.contains(active[i].name) {
+            seed_indices.push(i)
+        }
+    }
+
+    // Iterative DFS post-order (bounded stack, no recursion overflow).
+    // Stack entries: (index, expanded)
+    let dfs: Vec<(u64, bool)> = []
+    for start_idx in seed_indices {
+        if state[start_idx] != 0u8 { continue }
+        dfs.push((start_idx, false))
+        while (try dfs.pop()).ok() is .Some(frame) {
+            let idx = frame.0
+            let expanded = frame.1
+            if expanded {
+                if state[idx] != 2u8 {
+                    state[idx] = 2u8
+                    ordered.push(active[idx].clone())
+                }
+                continue
+            }
+            if state[idx] == 2u8 { continue }
+            state[idx] = 1u8
+            dfs.push((idx, true))
+            let deps = active[idx].dependencies
+            // Push dependencies in reverse so deterministic forward order is visited first.
+            let d_idx = deps.len()
+            while d_idx > 0 {
+                d_idx -= 1
+                let dep_name = deps[d_idx]
+                if by_name.lookup(dep_name) is .Some(target) {
+                    if state[target] == 0u8 {
+                        dfs.push((target, false))
+                    } else if state[target] == 1u8 {
+                        let edge = "${active[idx].name} -> $dep_name"
+                        if !is_in_list(cycles, edge) {
+                            cycles.push(move edge)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ignored.sort()
+    ResolvedPluginGraph { ordered, ignored, cycles }
+}

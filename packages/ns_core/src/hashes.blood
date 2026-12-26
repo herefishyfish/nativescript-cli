@@ -1,0 +1,113 @@
+namespace ns.core.hashes
+
+@derive(Eq, Show, std.Json)
+pub struct HashManifest {
+    pub files: Map<str, str> = Map.new()
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HashDiff {
+    pub added: Vec<str> = []
+    pub modified: Vec<str> = []
+    pub removed: Vec<str> = []
+    pub unchanged_count: u64 = 0
+}
+
+pub fn HashDiff.has_changes(d: HashDiff) -> bool {
+    !d.added.is_empty() || !d.modified.is_empty() || !d.removed.is_empty()
+}
+
+/// Pure lowercase hex SHA-256 over `std.crypto.sha256` (zero caps).
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}
+
+/// Pure lowercase hex MD5 over `std.crypto.md5` (zero caps; for Android LiveSync & doctor cache).
+pub fn md5_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.md5(bytes)
+    std.enc.hex_str(digest)
+}
+
+/// Pure diff between previous `.nshashes` manifest and current scanned hashes.
+pub fn diff_hashes(previous: HashManifest, current: HashManifest) -> HashDiff {
+    let added: Vec<str> = []
+    let modified: Vec<str> = []
+    let removed: Vec<str> = []
+    let unchanged: u64 = 0
+
+    current.files.for_each { k, cur_hash =>
+        match previous.files.get_view(k) {
+            .None => added.push(k.clone())
+            .Some(prev_hash) => {
+                if prev_hash.to_owned() == cur_hash {
+                    unchanged += 1
+                } else {
+                    modified.push(k.clone())
+                }
+            }
+        }
+    }
+
+    previous.files.for_each { k, _prev_hash =>
+        if !current.files.contains(k) {
+            removed.push(k.clone())
+        }
+    }
+
+    added.sort()
+    modified.sort()
+    removed.sort()
+    HashDiff { added, modified, removed, unchanged_count: unchanged }
+}
+
+/// Encodes `.nshashes` as deterministic JSON object (`{"path": "hash"}`), matching legacy CLI format.
+pub fn encode_nshashes(m: HashManifest) -> str {
+    let keys: Vec<str> = []
+    m.files.for_each { k, _v => keys.push(k.clone()) }
+    keys.sort()
+    let b = std.bytes.Bytes.new()
+    b.push_str("{")
+    for i in 0..keys.len() {
+        if i > 0 { b.push_str(",") }
+        let k = keys[i]
+        let v = match m.files.get_view(k) {
+            .Some(hv) => hv.to_owned()
+            .None => ""
+        }
+        b.push_str(std.json.encode(k))
+        b.push_str(":")
+        b.push_str(std.json.encode(v))
+    }
+    b.push_str("}")
+    let raw = b.to_str() ?? "{}"
+    std.json.format_pretty(raw) ?? raw
+}
+
+/// Decodes `.nshashes` from JSON object (`{"path": "hash"}`).
+pub fn decode_nshashes(text: str) -> HashManifest fails { ns.core.error.CliError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return HashManifest {}
+    }
+    let val = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => fail ns.core.error.json_parse(".nshashes", "invalid JSON")
+    }
+    let files: Map<str, str> = Map.new()
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = std.buf.get(keys, i)
+                let v = std.buf.get(values, i)
+                match v.as_str() {
+                    .Some(s) => files.insert(k.clone(), move s)
+                    .None => fail ns.core.error.json_parse(".nshashes", "non-string hash value for $k")
+                }
+            }
+            HashManifest { files }
+        }
+        _ => fail ns.core.error.json_parse(".nshashes", "expected JSON object")
+    }
+}

@@ -1,0 +1,58 @@
+namespace ns.core.runtime_pkg
+
+test "project_runtime_package_json_android_strips_cli_fields" {
+    let cfg = ns.core.config.NativeScriptConfig {
+        id: "org.ns.demo",
+        app_path: "src",
+        build_path: "platforms",
+        android: ns.core.config.AndroidPlatformConfig {
+            v8_flags: .Some("--expose_gc"),
+            marking_mode: .Some("none"),
+        },
+        cli: ns.core.config.CliConfigSection { package_manager: .Some("pnpm") },
+    }
+    let out = project_runtime_package_json(RuntimeProjectionInput {
+        project_name: "demo",
+        config: cfg,
+        platform: .Android,
+        runtime_version: "9.0.0",
+        gradle_version: .Some("8.11"),
+        bundler_main: .Some("bundle"),
+        unique_bundle: .Some("abc123"),
+        release: false,
+    })?
+    assert out.contains("\"main\": \"bundle.abc123\"")
+    assert out.contains("\"id\": \"org.ns.demo\"")
+    assert out.contains("\"v8Flags\": \"--expose_gc\"")
+    assert out.contains("\"version\": \"9.0.0\"")
+    assert out.contains("\"gradle\": \"8.11\"")
+    assert !out.contains("packageManager")
+    assert !out.contains("buildPath")
+}
+
+test "project_runtime_package_json_ios_debug_vs_release" {
+    let cfg = ns.core.config.NativeScriptConfig {
+        id: "org.ns.iosdemo",
+        runtime_options_raw_json: .Some("{\"profiling\":\"timeline\"}"),
+    }
+    let dbg_json = project_runtime_package_json(RuntimeProjectionInput {
+        project_name: "iosdemo",
+        config: cfg.clone(),
+        platform: .Ios,
+        runtime_version: "9.1.0",
+        release: false,
+    })?
+    assert dbg_json.contains("\"forwardStdio\": true")
+    assert dbg_json.contains("\"logFormat\": \"plain\"")
+    assert dbg_json.contains("\"profiling\": \"timeline\"")
+
+    let rel_json = project_runtime_package_json(RuntimeProjectionInput {
+        project_name: "iosdemo",
+        config: cfg,
+        platform: .Ios,
+        runtime_version: "9.1.0",
+        release: true,
+    })?
+    assert !rel_json.contains("forwardStdio")
+    assert !rel_json.contains("logFormat")
+}

@@ -1,0 +1,1121 @@
+namespace ns.core.config
+
+@derive(Eq, Show, std.Json)
+pub struct ConfigEnv {
+    pub command: Option<str> = .None
+    pub platform: Option<str> = .None
+    pub release: bool = false
+    @std.Json(rename: "test")
+    pub is_test: bool = false
+    pub env: Map<str, str> = Map.new()
+    pub project_dir: str = ""
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ConfigSourceKind {
+    NativeStaticTs
+    NativeStaticJs
+    NodeDynamicEval
+    LegacyNsConfigJson
+    LegacyPackageJson
+    DefaultInferred
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HookConfigEntry {
+    pub r#type: str
+    pub script: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CliConfigSection {
+    @std.Json(rename: "packageManager", omit_empty)
+    pub package_manager: Option<str> = .None
+    @std.Json(rename: "pathsToClean", omit_empty)
+    pub paths_to_clean: Option<Vec<str>> = .None
+    @std.Json(rename: "additionalPathsToClean", omit_empty)
+    pub additional_paths_to_clean: Option<Vec<str>> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EmbedConfig {
+    @std.Json(rename: "hostProjectPath", omit_empty)
+    pub host_project_path: Option<str> = .None
+    @std.Json(rename: "hostProjectModuleName", omit_empty)
+    pub host_project_module_name: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SpmPackageSpec {
+    pub name: str
+    pub libs: Vec<str> = []
+    pub targets: Vec<str> = []
+    pub embed: bool = false
+    @std.Json(rename: "repositoryURL", omit_empty)
+    pub repository_url: Option<str> = .None
+    pub version: Option<str> = .None
+    pub path: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NativeSourceSpec {
+    pub name: str
+    pub path: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AndroidPlatformConfig {
+    pub id: Option<str> = .None
+    @std.Json(rename: "runtimePackageName", omit_empty)
+    pub runtime_package_name: Option<str> = .None
+    @std.Json(rename: "pluginBuildLocation", omit_empty)
+    pub plugin_build_location: Option<str> = .None
+    @std.Json(rename: "suppressCallJSMethodExceptions", omit_empty)
+    pub suppress_call_js_method_exceptions: Option<bool> = .None
+    @std.Json(rename: "v8Flags", omit_empty)
+    pub v8_flags: Option<str> = .None
+    @std.Json(rename: "markingMode", omit_empty)
+    pub marking_mode: Option<str> = .None
+    @std.Json(rename: "codeCache", omit_empty)
+    pub code_cache: Option<bool> = .None
+    @std.Json(rename: "forceLog", omit_empty)
+    pub force_log: Option<bool> = .None
+    @std.Json(rename: "maxLogcatObjectSize", omit_empty)
+    pub max_logcat_object_size: Option<u64> = .None
+    @std.Json(rename: "gcThrottleTime", omit_empty)
+    pub gc_throttle_time: Option<u64> = .None
+    @std.Json(rename: "memoryCheckInterval", omit_empty)
+    pub memory_check_interval: Option<u64> = .None
+    @std.Json(rename: "freeMemoryRatio", omit_empty)
+    pub free_memory_ratio: Option<f64> = .None
+    @std.Json(rename: "handleTimeZoneChanges", omit_empty)
+    pub handle_time_zone_changes: Option<bool> = .None
+    @std.Json(rename: "enableLineBreakpoints", omit_empty)
+    pub enable_line_breakpoints: Option<bool> = .None
+    @std.Json(rename: "enableMultithreadedJavascript", omit_empty)
+    pub enable_multithreaded_javascript: Option<bool> = .None
+    /// Preserves third-party augmentations (e.g. `android.release.pluginReplacements`).
+    @std.Json(omit_empty)
+    pub extra_raw_json: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ApplePlatformConfig {
+    pub id: Option<str> = .None
+    @std.Json(rename: "runtimePackageName", omit_empty)
+    pub runtime_package_name: Option<str> = .None
+    @std.Json(rename: "SPMPackages", omit_empty)
+    pub spm_packages: Vec<SpmPackageSpec> = []
+    @std.Json(rename: "NativeSource", omit_empty)
+    pub native_source: Vec<NativeSourceSpec> = []
+    @std.Json(rename: "discardUncaughtJsExceptions", omit_empty)
+    pub discard_uncaught_js_exceptions: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NativeScriptConfig {
+    pub id: str = ""
+    pub main: Option<str> = .None
+    @std.Json(rename: "appPath")
+    pub app_path: str = "app"
+    @std.Json(rename: "appResourcesPath")
+    pub app_resources_path: str = "App_Resources"
+    @std.Json(rename: "buildPath")
+    pub build_path: str = "platforms"
+    @std.Json(rename: "projectName")
+    pub project_name: str = ""
+    pub shared: bool = false
+    pub bundler: str = "webpack"
+    @std.Json(rename: "bundlerConfigPath", omit_empty)
+    pub bundler_config_path: Option<str> = .None
+    @std.Json(rename: "webpackConfigPath", omit_empty)
+    pub webpack_config_path: Option<str> = .None
+    @std.Json(rename: "webpackPackageName", omit_empty)
+    pub webpack_package_name: Option<str> = .None
+    @std.Json(rename: "packageManager", omit_empty)
+    pub legacy_package_manager: Option<str> = .None
+    @std.Json(rename: "overridePods", omit_empty)
+    pub override_pods: Option<bool> = .None
+    pub profiling: Option<str> = .None
+    @std.Json(rename: "cssParser", omit_empty)
+    pub css_parser: Option<str> = .None
+    @std.Json(rename: "logScriptLoading", omit_empty)
+    pub log_script_loading: Option<bool> = .None
+    @std.Json(rename: "discardUncaughtJsExceptions", omit_empty)
+    pub discard_uncaught_js_exceptions: Option<bool> = .None
+    @std.Json(rename: "nativeDependencies", omit_empty)
+    pub native_dependencies: Option<Vec<str>> = .None
+    @std.Json(rename: "ignoredNativeDependencies", omit_empty)
+    pub ignored_native_dependencies: Vec<str> = []
+    pub hooks: Vec<HookConfigEntry> = []
+    pub cli: CliConfigSection = CliConfigSection {}
+    pub embed: EmbedConfig = EmbedConfig {}
+    pub android: AndroidPlatformConfig = AndroidPlatformConfig {}
+    pub ios: ApplePlatformConfig = ApplePlatformConfig {}
+    pub visionos: ApplePlatformConfig = ApplePlatformConfig {}
+    pub tvos: ApplePlatformConfig = ApplePlatformConfig {}
+    @std.Json(rename: "runtimeOptionsRawJson", omit_empty)
+    pub runtime_options_raw_json: Option<str> = .None
+    pub custom_blocks_raw_json: Map<str, str> = Map.new()
+    pub source_kind: ConfigSourceKind = .DefaultInferred
+    pub source_file: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum StaticParseOutcome {
+    Resolved(NativeScriptConfig)
+    NeedsDynamicEval(str)
+}
+
+// =========================================================================
+// Pure TS/JS/JSON Static Lexer -> RFC 8259 JSON Transcoder
+// =========================================================================
+
+priv enum TranscodeResult {
+    Json(str)
+    Dynamic(str)
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn skip_ws_and_comments(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    while i < n {
+        let c = src.byte(i)
+        if is_ws(c) {
+            i += 1
+        } else if c == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+            }
+        } else if c == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n {
+                if src.byte(i) == '*' && src.byte(i + 1) == '/' {
+                    i += 2
+                    break
+                }
+                i += 1
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn match_word(src: str, pos: u64, word: str) -> bool {
+    let wlen = word.len()
+    if pos + wlen > src.len() { return false }
+    for j in 0..wlen {
+        if src.byte(pos + j) != word.byte(j) { return false }
+    }
+    if pos + wlen < src.len() && is_ident_cont(src.byte(pos + wlen)) {
+        return false
+    }
+    true
+}
+
+priv fn skip_quoted_raw(src: str, start: u64) -> u64 {
+    let n = src.len()
+    if start >= n { return start }
+    let quote = src.byte(start)
+    let i = start + 1
+    while i < n {
+        let c = src.byte(i)
+        if c == '\\' && i + 1 < n {
+            i += 2
+        } else if c == quote {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+/// Skips leading TS/JS `import ...;` statements.
+priv fn skip_imports(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = skip_ws_and_comments(src, start)
+    while i < n && match_word(src, i, "import") {
+        // Advance to ';' or newline after a quoted specifier.
+        i += 6
+        let saw_quote = false
+        while i < n {
+            let c = src.byte(i)
+            if c == '\'' || c == '"' {
+                i = skip_quoted_raw(src, i)
+                saw_quote = true
+            } else if c == '/' && i + 1 < n && (src.byte(i + 1) == '/' || src.byte(i + 1) == '*') {
+                i = skip_ws_and_comments(src, i)
+            } else if c == ';' {
+                i += 1
+                break
+            } else if c == '\n' && saw_quote {
+                i += 1
+                break
+            } else {
+                i += 1
+            }
+        }
+        i = skip_ws_and_comments(src, i)
+    }
+    i
+}
+
+priv fn emit_js_string_as_json(src: str, start: u64, mut out: std.bytes.Bytes) -> Result<u64, str> {
+    let n = src.len()
+    let quote = src.byte(start)
+    out.push_byte('"')
+    let i = start + 1
+    while i < n {
+        let c = src.byte(i)
+        if quote == '`' && c == '$' && i + 1 < n && src.byte(i + 1) == '{' {
+            return .Err("template string interpolation")
+        }
+        if c == '\\' && i + 1 < n {
+            let nxt = src.byte(i + 1)
+            if nxt == '\'' {
+                out.push_byte('\'')
+                i += 2
+            } else if nxt == '`' {
+                out.push_byte('`')
+                i += 2
+            } else if nxt == '"' || nxt == '\\' || nxt == '/' || nxt == 'b' || nxt == 'f' || nxt == 'n' || nxt == 'r' || nxt == 't' || nxt == 'u' {
+                out.push_byte('\\')
+                out.push_byte(nxt)
+                i += 2
+            } else if nxt == '\n' {
+                // Line continuation in JS string
+                i += 2
+            } else if nxt == '\r' && i + 2 < n && src.byte(i + 2) == '\n' {
+                i += 3
+            } else {
+                out.push_byte(nxt)
+                i += 2
+            }
+        } else if c == quote {
+            out.push_byte('"')
+            return .Ok(i + 1)
+        } else if c == '"' {
+            out.push_str("\\\"")
+            i += 1
+        } else if c == '\n' {
+            out.push_str("\\n")
+            i += 1
+        } else if c == '\r' {
+            out.push_str("\\r")
+            i += 1
+        } else if c == '\t' {
+            out.push_str("\\t")
+            i += 1
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    .Err("unterminated string literal")
+}
+
+priv enum ParseStep {
+    Next(u64)
+    Dynamic(str)
+    SyntaxErr(str)
+}
+
+priv fn parse_value_to_json(src: str, start: u64, depth: u64, mut out: std.bytes.Bytes) -> ParseStep {
+    if depth > 64 {
+        return .SyntaxErr("nesting depth exceeded")
+    }
+    let i = skip_ws_and_comments(src, start)
+    let n = src.len()
+    if i >= n {
+        return .SyntaxErr("unexpected end of input while parsing value")
+    }
+    let c = src.byte(i)
+    if c == '{' {
+        return parse_object_to_json(src, i, depth + 1, mut out)
+    }
+    if c == '[' {
+        return parse_array_to_json(src, i, depth + 1, mut out)
+    }
+    if c == '"' || c == '\'' || c == '`' {
+        match emit_js_string_as_json(src, i, mut out) {
+            .Ok(next_pos) => {
+                // Check for string concatenation (+) -> dynamic
+                let after = skip_ws_and_comments(src, next_pos)
+                if after < n && src.byte(after) == '+' {
+                    return .Dynamic("string concatenation expression")
+                }
+                return .Next(next_pos)
+            }
+            .Err(reason) => {
+                if reason == "template string interpolation" {
+                    return .Dynamic(reason)
+                }
+                return .SyntaxErr(reason)
+            }
+        }
+    }
+    if c == '-' || is_digit(c) {
+        let j = i
+        if c == '-' { j += 1 }
+        if j >= n || !is_digit(src.byte(j)) {
+            return .SyntaxErr("invalid number literal")
+        }
+        while j < n && is_digit(src.byte(j)) { j += 1 }
+        if j < n && src.byte(j) == '.' {
+            j += 1
+            while j < n && is_digit(src.byte(j)) { j += 1 }
+        }
+        if j < n && (src.byte(j) == 'e' || src.byte(j) == 'E') {
+            j += 1
+            if j < n && (src.byte(j) == '+' || src.byte(j) == '-') { j += 1 }
+            while j < n && is_digit(src.byte(j)) { j += 1 }
+        }
+        let num_view: view str = src[i..j]
+        out.push_str(num_view)
+        return .Next(j)
+    }
+    if match_word(src, i, "true") {
+        out.push_str("true")
+        return .Next(i + 4)
+    }
+    if match_word(src, i, "false") {
+        out.push_str("false")
+        return .Next(i + 5)
+    }
+    if match_word(src, i, "null") {
+        out.push_str("null")
+        return .Next(i + 4)
+    }
+    if match_word(src, i, "undefined") {
+        out.push_str("null")
+        return .Next(i + 9)
+    }
+    // Any other identifier, arrow function, call, or expression requires Node dynamic evaluation.
+    .Dynamic("non-literal JS/TS expression at byte $i")
+}
+
+priv fn parse_array_to_json(src: str, start: u64, depth: u64, mut out: std.bytes.Bytes) -> ParseStep {
+    let n = src.len()
+    out.push_byte('[')
+    let i = skip_ws_and_comments(src, start + 1)
+    let first = true
+    while i < n {
+        if src.byte(i) == ']' {
+            out.push_byte(']')
+            return .Next(i + 1)
+        }
+        if src.byte(i) == '.' && i + 2 < n && src.byte(i + 1) == '.' && src.byte(i + 2) == '.' {
+            return .Dynamic("array spread expression")
+        }
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        match parse_value_to_json(src, i, depth, mut out) {
+            .Next(np) => i = skip_ws_and_comments(src, np)
+            .Dynamic(r) => return .Dynamic(r)
+            .SyntaxErr(e) => return .SyntaxErr(e)
+        }
+        if i < n && src.byte(i) == ',' {
+            i = skip_ws_and_comments(src, i + 1)
+        } else if i < n && src.byte(i) == ']' {
+            // loop will close
+        } else {
+            return .SyntaxErr("expected ',' or ']' in array")
+        }
+    }
+    .SyntaxErr("unterminated array")
+}
+
+priv fn parse_object_to_json(src: str, start: u64, depth: u64, mut out: std.bytes.Bytes) -> ParseStep {
+    let n = src.len()
+    out.push_byte('{')
+    let i = skip_ws_and_comments(src, start + 1)
+    let first = true
+    while i < n {
+        if src.byte(i) == '}' {
+            out.push_byte('}')
+            return .Next(i + 1)
+        }
+        if src.byte(i) == '.' && i + 2 < n && src.byte(i + 1) == '.' && src.byte(i + 2) == '.' {
+            return .Dynamic("object spread expression")
+        }
+        if src.byte(i) == '[' {
+            return .Dynamic("computed property key")
+        }
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+
+        let c = src.byte(i)
+        if c == '"' || c == '\'' || c == '`' {
+            match emit_js_string_as_json(src, i, mut out) {
+                .Ok(np) => i = skip_ws_and_comments(src, np)
+                .Err(r) => return .SyntaxErr(r)
+            }
+        } else if is_ident_start(c) {
+            let j = i + 1
+            while j < n && is_ident_cont(src.byte(j)) { j += 1 }
+            let key_view: view str = src[i..j]
+            out.push_byte('"')
+            out.push_str(key_view)
+            out.push_byte('"')
+            i = skip_ws_and_comments(src, j)
+        } else if is_digit(c) {
+            let j = i + 1
+            while j < n && is_digit(src.byte(j)) { j += 1 }
+            let key_view: view str = src[i..j]
+            out.push_byte('"')
+            out.push_str(key_view)
+            out.push_byte('"')
+            i = skip_ws_and_comments(src, j)
+        } else {
+            return .SyntaxErr("expected property key in object literal at byte $i")
+        }
+
+        // Method shorthand `foo() { ... }` or shorthand property `{ foo, }` -> dynamic
+        if i >= n || src.byte(i) != ':' {
+            return .Dynamic("shorthand property or method in object literal")
+        }
+        out.push_byte(':')
+        i = skip_ws_and_comments(src, i + 1)
+
+        match parse_value_to_json(src, i, depth, mut out) {
+            .Next(np) => i = skip_ws_and_comments(src, np)
+            .Dynamic(r) => return .Dynamic(r)
+            .SyntaxErr(e) => return .SyntaxErr(e)
+        }
+        if i < n && src.byte(i) == ',' {
+            i = skip_ws_and_comments(src, i + 1)
+        } else if i < n && src.byte(i) == '}' {
+            // loop will close
+        } else {
+            return .SyntaxErr("expected ',' or '}' in object literal")
+        }
+    }
+    .SyntaxErr("unterminated object literal")
+}
+
+priv fn transcode_config_to_json(source: str) -> TranscodeResult fails { ns.core.error.CliError } {
+    let n = source.len()
+    let i: u64 = 0
+    // Strip UTF-8 BOM if present
+    if n >= 3 && source.byte(0) == 239u8 && source.byte(1) == 187u8 && source.byte(2) == 191u8 {
+        i = 3
+    }
+
+    i = skip_imports(source, i)
+    if i >= n {
+        fail ns.core.error.config_invalid("config", "empty configuration file")
+    }
+
+    // Check for leading `const`/`let`/`var`/`function`/`require` statements before export
+    if match_word(source, i, "const") || match_word(source, i, "let") || match_word(source, i, "var") || match_word(source, i, "function") {
+        return .Dynamic("module-level variable or function declarations")
+    }
+
+    // Strip `export default` or `module.exports =`
+    if match_word(source, i, "export") {
+        i = skip_ws_and_comments(source, i + 6)
+        if !match_word(source, i, "default") {
+            return .Dynamic("named export instead of default export")
+        }
+        i = skip_ws_and_comments(source, i + 7)
+    } else if match_word(source, i, "module") {
+        let after_mod = skip_ws_and_comments(source, i + 6)
+        if after_mod < n && source.byte(after_mod) == '.' {
+            let after_dot = skip_ws_and_comments(source, after_mod + 1)
+            if match_word(source, after_dot, "exports") {
+                let after_exp = skip_ws_and_comments(source, after_dot + 7)
+                if after_exp < n && source.byte(after_exp) == '=' {
+                    i = skip_ws_and_comments(source, after_exp + 1)
+                }
+            }
+        }
+    }
+
+    // Handle optional `defineConfig(...)`
+    if match_word(source, i, "defineConfig") {
+        let after_dc = skip_ws_and_comments(source, i + 12)
+        if after_dc < n && source.byte(after_dc) == '(' {
+            let inner = skip_ws_and_comments(source, after_dc + 1)
+            if inner < n && source.byte(inner) == '{' {
+                i = inner
+            } else {
+                return .Dynamic("defineConfig with callback or non-literal argument")
+            }
+        } else {
+            return .Dynamic("non-call defineConfig reference")
+        }
+    }
+
+    if i >= n || source.byte(i) != '{' {
+        return .Dynamic("config export is not a static object literal")
+    }
+
+    let out = std.bytes.Bytes.new()
+    match parse_object_to_json(source, i, 0, mut out) {
+        .Next(_end_pos) => {
+            let json_str = try {
+                out.to_str()?
+            } catch {
+                std.Malformed { .. } => fail ns.core.error.config_invalid("config", "invalid UTF-8 in transcoded config")
+            }
+            .Json(json_str)
+        }
+        .Dynamic(reason) => .Dynamic(reason)
+        .SyntaxErr(err_msg) => fail ns.core.error.config_invalid("config", err_msg)
+    }
+}
+
+// =========================================================================
+// Typed Extraction from Parsed std.json.Value
+// =========================================================================
+
+priv fn extract_str_vec(val: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = std.buf.get(items, i)
+                if item.as_str() is .Some(s) {
+                    out.push(move s)
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn extract_android_config(val: std.json.Value) -> AndroidPlatformConfig {
+    let cfg = AndroidPlatformConfig {}
+    let extra = std.bytes.Bytes.new()
+    let has_extra = false
+    extra.push_byte('{')
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = std.buf.get(keys, i)
+                let v = std.buf.get(values, i)
+                match k {
+                    "id" => cfg.id = v.as_str()
+                    "runtimePackageName" => cfg.runtime_package_name = v.as_str()
+                    "pluginBuildLocation" => cfg.plugin_build_location = v.as_str()
+                    "suppressCallJSMethodExceptions" => cfg.suppress_call_js_method_exceptions = v.as_bool()
+                    "v8Flags" => cfg.v8_flags = v.as_str()
+                    "markingMode" => cfg.marking_mode = v.as_str()
+                    "codeCache" => cfg.code_cache = v.as_bool()
+                    "forceLog" => cfg.force_log = v.as_bool()
+                    "maxLogcatObjectSize" => cfg.max_logcat_object_size = v.as_u64()
+                    "gcThrottleTime" => cfg.gc_throttle_time = v.as_u64()
+                    "memoryCheckInterval" => cfg.memory_check_interval = v.as_u64()
+                    "freeMemoryRatio" => cfg.free_memory_ratio = v.as_f64()
+                    "handleTimeZoneChanges" => cfg.handle_time_zone_changes = v.as_bool()
+                    "enableLineBreakpoints" => cfg.enable_line_breakpoints = v.as_bool()
+                    "enableMultithreadedJavascript" => cfg.enable_multithreaded_javascript = v.as_bool()
+                    _ => {
+                        if has_extra { extra.push_byte(',') }
+                        has_extra = true
+                        extra.push_str(std.json.encode(k))
+                        extra.push_byte(':')
+                        extra.push_str(v.encode())
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if has_extra {
+        extra.push_byte('}')
+        cfg.extra_raw_json = .Some(extra.to_str() ?? "{}")
+    }
+    cfg
+}
+
+priv fn extract_spm_packages(val: std.json.Value) -> Vec<SpmPackageSpec> {
+    let out: Vec<SpmPackageSpec> = []
+    match val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = std.buf.get(items, i)
+                match item {
+                    .Object { keys, values } => {
+                        let name: str = ""
+                        let libs: Vec<str> = []
+                        let targets: Vec<str> = []
+                        let embed = false
+                        let repository_url: Option<str> = .None
+                        let version: Option<str> = .None
+                        let path: Option<str> = .None
+                        for j in 0..keys.len() {
+                            let k = std.buf.get(keys, j)
+                            let v = std.buf.get(values, j)
+                            match k {
+                                "name" => name = v.as_str() ?? ""
+                                "libs" => libs = extract_str_vec(v)
+                                "targets" => targets = extract_str_vec(v)
+                                "embed" => embed = v.as_bool() ?? false
+                                "repositoryURL" => repository_url = v.as_str()
+                                "version" => version = v.as_str()
+                                "path" => path = v.as_str()
+                                _ => {}
+                            }
+                        }
+                        if !name.is_empty() {
+                            out.push(SpmPackageSpec { name, libs, targets, embed, repository_url, version, path })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn extract_native_sources(val: std.json.Value) -> Vec<NativeSourceSpec> {
+    let out: Vec<NativeSourceSpec> = []
+    match val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = std.buf.get(items, i)
+                match item {
+                    .Object { keys, values } => {
+                        let name: str = ""
+                        let path: str = ""
+                        for j in 0..keys.len() {
+                            let k = std.buf.get(keys, j)
+                            let v = std.buf.get(values, j)
+                            match k {
+                                "name" => name = v.as_str() ?? ""
+                                "path" => path = v.as_str() ?? ""
+                                _ => {}
+                            }
+                        }
+                        if !path.is_empty() {
+                            out.push(NativeSourceSpec { name, path })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn extract_apple_config(val: std.json.Value) -> ApplePlatformConfig {
+    let cfg = ApplePlatformConfig {}
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = std.buf.get(keys, i)
+                let v = std.buf.get(values, i)
+                match k {
+                    "id" => cfg.id = v.as_str()
+                    "runtimePackageName" => cfg.runtime_package_name = v.as_str()
+                    "SPMPackages" => cfg.spm_packages = extract_spm_packages(v)
+                    "NativeSource" => cfg.native_source = extract_native_sources(v)
+                    "discardUncaughtJsExceptions" => cfg.discard_uncaught_js_exceptions = v.as_bool()
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    cfg
+}
+
+priv fn extract_hooks(val: std.json.Value) -> Vec<HookConfigEntry> {
+    let out: Vec<HookConfigEntry> = []
+    match val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = std.buf.get(items, i)
+                match item {
+                    .Object { keys, values } => {
+                        let htype: str = ""
+                        let script: str = ""
+                        for j in 0..keys.len() {
+                            let k = std.buf.get(keys, j)
+                            let v = std.buf.get(values, j)
+                            match k {
+                                "type" => htype = v.as_str() ?? ""
+                                "script" => script = v.as_str() ?? ""
+                                _ => {}
+                            }
+                        }
+                        if !htype.is_empty() && !script.is_empty() {
+                            out.push(HookConfigEntry { r#type: htype, script })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn extract_cli_section(val: std.json.Value) -> CliConfigSection {
+    let sec = CliConfigSection {}
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = std.buf.get(keys, i)
+                let v = std.buf.get(values, i)
+                match k {
+                    "packageManager" => sec.package_manager = v.as_str()
+                    "pathsToClean" => sec.paths_to_clean = .Some(extract_str_vec(v))
+                    "additionalPathsToClean" => sec.additional_paths_to_clean = .Some(extract_str_vec(v))
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    sec
+}
+
+priv fn extract_embed_section(val: std.json.Value) -> EmbedConfig {
+    let sec = EmbedConfig {}
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = std.buf.get(keys, i)
+                let v = std.buf.get(values, i)
+                match k {
+                    "hostProjectPath" => sec.host_project_path = v.as_str()
+                    "hostProjectModuleName" => sec.host_project_module_name = v.as_str()
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    sec
+}
+
+/// Converts a JSON string representing a resolved NativeScript config object into `NativeScriptConfig`.
+/// Used by both `parse_static_config` and `ns_infra`'s Node dynamic fallback.
+pub fn config_from_json(json_text: str, source_kind: ConfigSourceKind, source_file: Option<str>) -> NativeScriptConfig fails { ns.core.error.CliError } {
+    let val = try {
+        std.json.Value.parse(json_text)?
+    } catch {
+        std.json.Bad { .. } => fail ns.core.error.json_parse("nativescript.config", "invalid JSON")
+    }
+    let cfg = NativeScriptConfig { source_kind, source_file: source_file.clone() }
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = std.buf.get(keys, i)
+                let v = std.buf.get(values, i)
+                match k {
+                    "id" => cfg.id = v.as_str() ?? ""
+                    "main" => cfg.main = v.as_str()
+                    "appPath" => cfg.app_path = v.as_str() ?? "app"
+                    "appResourcesPath" => cfg.app_resources_path = v.as_str() ?? "App_Resources"
+                    "buildPath" => cfg.build_path = v.as_str() ?? "platforms"
+                    "projectName" => cfg.project_name = v.as_str() ?? ""
+                    "shared" => cfg.shared = v.as_bool() ?? false
+                    "bundler" => cfg.bundler = v.as_str() ?? "webpack"
+                    "bundlerConfigPath" => cfg.bundler_config_path = v.as_str()
+                    "webpackConfigPath" => cfg.webpack_config_path = v.as_str()
+                    "webpackPackageName" => cfg.webpack_package_name = v.as_str()
+                    "packageManager" => cfg.legacy_package_manager = v.as_str()
+                    "overridePods" => cfg.override_pods = v.as_bool()
+                    "profiling" => cfg.profiling = v.as_str()
+                    "cssParser" => cfg.css_parser = v.as_str()
+                    "logScriptLoading" => cfg.log_script_loading = v.as_bool()
+                    "discardUncaughtJsExceptions" => cfg.discard_uncaught_js_exceptions = v.as_bool()
+                    "nativeDependencies" => cfg.native_dependencies = .Some(extract_str_vec(v))
+                    "ignoredNativeDependencies" => cfg.ignored_native_dependencies = extract_str_vec(v)
+                    "hooks" => cfg.hooks = extract_hooks(v)
+                    "cli" => cfg.cli = extract_cli_section(v)
+                    "embed" => cfg.embed = extract_embed_section(v)
+                    "android" => cfg.android = extract_android_config(v)
+                    "ios" => cfg.ios = extract_apple_config(v)
+                    "visionos" => cfg.visionos = extract_apple_config(v)
+                    "tvos" => cfg.tvos = extract_apple_config(v)
+                    "runtimeOptions" => cfg.runtime_options_raw_json = .Some(v.encode())
+                    _ => {
+                        cfg.custom_blocks_raw_json.insert(k.clone(), v.encode())
+                    }
+                }
+            }
+            cfg
+        }
+        _ => fail ns.core.error.config_invalid("nativescript.config", "root config must be an object")
+    }
+}
+
+priv fn infer_source_kind(filename: str) -> ConfigSourceKind {
+    let low = std.text.ascii_lower_str(filename)
+    if low.ends_with(".ts") {
+        .NativeStaticTs
+    } else if low.ends_with(".js") {
+        .NativeStaticJs
+    } else {
+        .LegacyNsConfigJson
+    }
+}
+
+/// Pure Blood lexer/parser for static `nativescript.config.(ts|js|json)` object literals.
+/// Returns `.NeedsDynamicEval(reason)` whenever it encounters dynamic JS/TS expressions.
+pub fn parse_static_config(source: str, filename: str) -> StaticParseOutcome fails { ns.core.error.CliError } {
+    match transcode_config_to_json(source)? {
+        .Dynamic(reason) => .NeedsDynamicEval(reason)
+        .Json(json_text) => {
+            let kind = infer_source_kind(filename)
+            let cfg = config_from_json(json_text, kind, .Some(filename.clone()))?
+            .Resolved(cfg)
+        }
+    }
+}
+
+/// Effective app ID for a given platform (`cfg.<platform>.id ?? cfg.id`).
+pub fn effective_app_id(cfg: NativeScriptConfig, platform: ns.core.model.PlatformKind) -> str {
+    let plat_id: Option<str> = match platform {
+        .Android => cfg.android.id.clone()
+        .Ios => cfg.ios.id.clone()
+        .VisionOs => cfg.visionos.id.clone()
+        .Tvos => cfg.tvos.id.clone()
+        .Custom(_) => .None
+    }
+    match plat_id {
+        .Some(s) if !s.is_empty() => s
+        _ => cfg.id.clone()
+    }
+}
+
+priv fn lookup_json_path(raw_json: str, parts: Vec<str>, start_idx: u64) -> Option<str> {
+    let parsed = (try std.json.Value.parse(raw_json)).ok()
+    let .Some(cur_root) = parsed else { return .None }
+    let cur = cur_root
+    let idx = start_idx
+    while idx < parts.len() {
+        let key = parts[idx]
+        match cur.get_view(key) {
+            .Some(next_v) => cur = next_v.to_owned()
+            .None => return .None
+        }
+        idx += 1
+    }
+    match cur.as_str() {
+        .Some(s) => .Some(s)
+        .None => .Some(cur.encode())
+    }
+}
+
+/// Dot-path reader (`"id"`, `"android.v8Flags"`, `"android.release.pluginReplacements"`, `"cli.packageManager"`, `"windows"`, etc.).
+pub fn config_get_path(cfg: NativeScriptConfig, dot_path: str) -> Option<str> {
+    let trimmed = dot_path.trim()
+    if trimmed.is_empty() { return .None }
+    let parts = trimmed.split(".")
+    let head = parts[0]
+    if parts.len() == 1 {
+        return match head {
+            "id" => .Some(cfg.id.clone())
+            "main" => cfg.main.clone()
+            "appPath" => .Some(cfg.app_path.clone())
+            "appResourcesPath" => .Some(cfg.app_resources_path.clone())
+            "buildPath" => .Some(cfg.build_path.clone())
+            "projectName" => .Some(cfg.project_name.clone())
+            "shared" => .Some(if cfg.shared { "true" } else { "false" })
+            "bundler" => .Some(cfg.bundler.clone())
+            "bundlerConfigPath" => cfg.bundler_config_path.clone()
+            "webpackConfigPath" => cfg.webpack_config_path.clone()
+            "webpackPackageName" => cfg.webpack_package_name.clone()
+            "packageManager" => match cfg.cli.package_manager {
+                .Some(pm) => .Some(pm.clone())
+                .None => cfg.legacy_package_manager.clone()
+            }
+            "profiling" => cfg.profiling.clone()
+            "cssParser" => cfg.css_parser.clone()
+            "runtimeOptions" => cfg.runtime_options_raw_json.clone()
+            "android" => .Some(std.json.encode(cfg.android))
+            "ios" => .Some(std.json.encode(cfg.ios))
+            "visionos" => .Some(std.json.encode(cfg.visionos))
+            "tvos" => .Some(std.json.encode(cfg.tvos))
+            "cli" => .Some(std.json.encode(cfg.cli))
+            "embed" => .Some(std.json.encode(cfg.embed))
+            _ => match cfg.custom_blocks_raw_json.get_view(head) {
+                .Some(v) => .Some(v.to_owned())
+                .None => .None
+            }
+        }
+    }
+
+    let second = parts[1]
+    match head {
+        "cli" => match second {
+            "packageManager" => cfg.cli.package_manager.clone()
+            "pathsToClean" => match cfg.cli.paths_to_clean {
+                .Some(v) => .Some(std.json.encode(v))
+                .None => .None
+            }
+            "additionalPathsToClean" => match cfg.cli.additional_paths_to_clean {
+                .Some(v) => .Some(std.json.encode(v))
+                .None => .None
+            }
+            _ => .None
+        }
+        "embed" => match second {
+            "hostProjectPath" => cfg.embed.host_project_path.clone()
+            "hostProjectModuleName" => cfg.embed.host_project_module_name.clone()
+            _ => .None
+        }
+        "android" => {
+            if parts.len() == 2 {
+                let direct: Option<str> = match second {
+                    "id" => cfg.android.id.clone()
+                    "runtimePackageName" => cfg.android.runtime_package_name.clone()
+                    "pluginBuildLocation" => cfg.android.plugin_build_location.clone()
+                    "v8Flags" => cfg.android.v8_flags.clone()
+                    "markingMode" => cfg.android.marking_mode.clone()
+                    "codeCache" => match cfg.android.code_cache { .Some(b) => .Some(if b { "true" } else { "false" }), .None => .None }
+                    "forceLog" => match cfg.android.force_log { .Some(b) => .Some(if b { "true" } else { "false" }), .None => .None }
+                    "suppressCallJSMethodExceptions" => match cfg.android.suppress_call_js_method_exceptions { .Some(b) => .Some(if b { "true" } else { "false" }), .None => .None }
+                    _ => .None
+                }
+                if direct.is_some() { return direct }
+            }
+            match cfg.android.extra_raw_json {
+                .Some(raw) => lookup_json_path(raw, parts, 1)
+                .None => .None
+            }
+        }
+        "ios" => match second {
+            "id" => cfg.ios.id.clone()
+            "runtimePackageName" => cfg.ios.runtime_package_name.clone()
+            "SPMPackages" => .Some(std.json.encode(cfg.ios.spm_packages))
+            "NativeSource" => .Some(std.json.encode(cfg.ios.native_source))
+            _ => .None
+        }
+        "visionos" => match second {
+            "id" => cfg.visionos.id.clone()
+            "runtimePackageName" => cfg.visionos.runtime_package_name.clone()
+            _ => .None
+        }
+        "tvos" => match second {
+            "id" => cfg.tvos.id.clone()
+            "runtimePackageName" => cfg.tvos.runtime_package_name.clone()
+            _ => .None
+        }
+        "runtimeOptions" => match cfg.runtime_options_raw_json {
+            .Some(raw) => lookup_json_path(raw, parts, 1)
+            .None => .None
+        }
+        _ => match cfg.custom_blocks_raw_json.get_view(head) {
+            .Some(raw) => lookup_json_path(raw.to_owned(), parts, 1)
+            .None => .None
+        }
+    }
+}
+
+priv fn merge_values_into(base: std.json.Value, over: std.json.Value, mut out: std.bytes.Bytes) {
+    match base {
+        .Object { keys: bkeys, values: bvals } => {
+            match over {
+                .Object { keys: okeys, values: ovals } => {
+                    out.push_byte('{')
+                    let written: Set<str> = Set.new()
+                    let first = true
+                    for i in 0..bkeys.len() {
+                        let k = std.buf.get(bkeys, i)
+                        let bv = std.buf.get(bvals, i)
+                        if !first { out.push_byte(',') }
+                        first = false
+                        let _ = written.insert(k.clone())
+                        out.push_str(std.json.encode(k))
+                        out.push_byte(':')
+                        match over.get_view(k) {
+                            .Some(ov) => merge_values_into(bv, ov.to_owned(), mut out)
+                            .None => out.push_str(bv.encode())
+                        }
+                    }
+                    for j in 0..okeys.len() {
+                        let k = std.buf.get(okeys, j)
+                        if written.contains(k) { continue }
+                        let ov = std.buf.get(ovals, j)
+                        if !first { out.push_byte(',') }
+                        first = false
+                        out.push_str(std.json.encode(k))
+                        out.push_byte(':')
+                        out.push_str(ov.encode())
+                    }
+                    out.push_byte('}')
+                }
+                _ => out.push_str(over.encode())
+            }
+        }
+        .List { items: bitems } => {
+            match over {
+                .List { items: oitems } => {
+                    out.push_byte('[')
+                    let first = true
+                    for i in 0..bitems.len() {
+                        if !first { out.push_byte(',') }
+                        first = false
+                        out.push_str(std.buf.get(bitems, i).encode())
+                    }
+                    for j in 0..oitems.len() {
+                        if !first { out.push_byte(',') }
+                        first = false
+                        out.push_str(std.buf.get(oitems, j).encode())
+                    }
+                    out.push_byte(']')
+                }
+                _ => out.push_str(over.encode())
+            }
+        }
+        _ => out.push_str(over.encode())
+    }
+}
+
+/// Pure JSON deep-merge (`mergeConfig` semantics: deep-merge objects, concatenate arrays, override scalars).
+pub fn merge_config_json(base_json: str, override_json: str) -> str fails { ns.core.error.CliError } {
+    let base_v = try {
+        std.json.Value.parse(base_json)?
+    } catch {
+        std.json.Bad { .. } => fail ns.core.error.json_parse("merge_config_json(base)", "invalid JSON")
+    }
+    let over_v = try {
+        std.json.Value.parse(override_json)?
+    } catch {
+        std.json.Bad { .. } => fail ns.core.error.json_parse("merge_config_json(override)", "invalid JSON")
+    }
+    let out = std.bytes.Bytes.new()
+    merge_values_into(base_v, over_v, mut out)
+    let raw = out.to_str() ?? "{}"
+    try {
+        std.json.format_pretty(raw)?
+    } catch {
+        std.json.Bad { .. } => fail ns.core.error.json_parse("merge_config_json(result)", "invalid JSON")
+    }
+}

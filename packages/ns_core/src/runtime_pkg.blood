@@ -1,0 +1,164 @@
+namespace ns.core.runtime_pkg
+
+@derive(Eq, Show, std.Json)
+pub struct RuntimeProjectionInput {
+    pub project_name: str
+    pub config: ns.core.config.NativeScriptConfig
+    pub platform: ns.core.model.PlatformKind
+    pub runtime_version: str
+    pub gradle_version: Option<str> = .None
+    pub bundler_main: Option<str> = .None
+    pub unique_bundle: Option<str> = .None
+    pub release: bool = false
+}
+
+priv fn push_kv_raw(mut b: std.bytes.Bytes, mut first: bool, key: str, raw_val: str) -> bool {
+    if !first { b.push_byte(',') }
+    b.push_str(std.json.encode(key))
+    b.push_byte(':')
+    b.push_str(raw_val)
+    false
+}
+
+priv fn push_kv_str(mut b: std.bytes.Bytes, mut first: bool, key: str, val: str) -> bool {
+    push_kv_raw(mut b, mut first, key, std.json.encode(val))
+}
+
+priv fn push_kv_bool(mut b: std.bytes.Bytes, mut first: bool, key: str, val: bool) -> bool {
+    push_kv_raw(mut b, mut first, key, if val { "true" } else { "false" })
+}
+
+priv fn push_kv_u64(mut b: std.bytes.Bytes, mut first: bool, key: str, val: u64) -> bool {
+    push_kv_raw(mut b, mut first, key, "$val")
+}
+
+priv fn build_android_runtime_block(input: RuntimeProjectionInput) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    let first = true
+    let a = input.config.android
+
+    if a.v8_flags is .Some(v) { first = push_kv_str(mut b, mut first, "v8Flags", v) }
+    if a.marking_mode is .Some(v) { first = push_kv_str(mut b, mut first, "markingMode", v) }
+    if a.code_cache is .Some(v) { first = push_kv_bool(mut b, mut first, "codeCache", v) }
+    if a.force_log is .Some(v) { first = push_kv_bool(mut b, mut first, "forceLog", v) }
+    if a.suppress_call_js_method_exceptions is .Some(v) {
+        first = push_kv_bool(mut b, mut first, "suppressCallJSMethodExceptions", v)
+    }
+    if a.max_logcat_object_size is .Some(v) { first = push_kv_u64(mut b, mut first, "maxLogcatObjectSize", v) }
+    if a.gc_throttle_time is .Some(v) { first = push_kv_u64(mut b, mut first, "gcThrottleTime", v) }
+    if a.memory_check_interval is .Some(v) { first = push_kv_u64(mut b, mut first, "memoryCheckInterval", v) }
+    if a.handle_time_zone_changes is .Some(v) { first = push_kv_bool(mut b, mut first, "handleTimeZoneChanges", v) }
+    if a.enable_line_breakpoints is .Some(v) { first = push_kv_bool(mut b, mut first, "enableLineBreakpoints", v) }
+    if a.enable_multithreaded_javascript is .Some(v) {
+        first = push_kv_bool(mut b, mut first, "enableMultithreadedJavascript", v)
+    }
+
+    // runtime metadata block: android.runtime.{version, gradle}
+    let rt = std.bytes.Bytes.new()
+    rt.push_byte('{')
+    let rfirst = true
+    rfirst = push_kv_str(mut rt, mut rfirst, "version", input.runtime_version)
+    if input.gradle_version is .Some(gv) {
+        let _ = push_kv_str(mut rt, mut rfirst, "gradle", gv)
+    }
+    rt.push_byte('}')
+    let _ = push_kv_raw(mut b, mut first, "runtime", rt.to_str() ?? "{}")
+
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+priv fn build_apple_runtime_block(input: RuntimeProjectionInput) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    let first = true
+    if input.config.ios.discard_uncaught_js_exceptions is .Some(v) {
+        first = push_kv_bool(mut b, mut first, "discardUncaughtJsExceptions", v)
+    }
+    let rt = std.bytes.Bytes.new()
+    rt.push_byte('{')
+    let rfirst = true
+    let _ = push_kv_str(mut rt, mut rfirst, "version", input.runtime_version)
+    rt.push_byte('}')
+    let _ = push_kv_raw(mut b, mut first, "runtime", rt.to_str() ?? "{}")
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+/// Projects `nativescript.config` + runtime metadata into the runtime `app/package.json`
+/// written to `platforms/android/.../assets/app/package.json` and `platforms/<apple>/<name>/app/package.json`.
+/// Strips CLI-only keys (`hooks`, `cli`, `embed`, `buildPath`, `appResourcesPath`, `nativeDependencies`),
+/// injects `ios.runtime` / `android.runtime`, preserves `main` (+ optional `unique_bundle`),
+/// merges `runtimeOptions`, and sets `logFormat` + `forwardStdio: true` on non-release Apple builds.
+pub fn project_runtime_package_json(input: RuntimeProjectionInput) -> str fails { ns.core.error.CliError } {
+    let base_main = match input.bundler_main {
+        .Some(m) if !m.is_empty() => m.clone()
+        _ => match input.config.main {
+            .Some(cm) if !cm.is_empty() => cm.clone()
+            _ => "bundle"
+        }
+    }
+    let final_main = match input.unique_bundle {
+        .Some(ub) if !ub.is_empty() => "$base_main.$ub"
+        _ => base_main
+    }
+
+    let app_id = ns.core.config.effective_app_id(input.config, input.platform)
+    let name = if !input.project_name.is_empty() {
+        input.project_name.clone()
+    } else if !input.config.project_name.is_empty() {
+        input.config.project_name.clone()
+    } else {
+        "app"
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    let first = true
+    first = push_kv_str(mut b, mut first, "name", name)
+    first = push_kv_str(mut b, mut first, "main", final_main)
+    if !app_id.is_empty() {
+        first = push_kv_str(mut b, mut first, "id", app_id)
+    }
+    if input.config.profiling is .Some(p) {
+        first = push_kv_str(mut b, mut first, "profiling", p)
+    }
+    if input.config.css_parser is .Some(cp) {
+        first = push_kv_str(mut b, mut first, "cssParser", cp)
+    }
+    if input.config.log_script_loading is .Some(v) {
+        first = push_kv_bool(mut b, mut first, "logScriptLoading", v)
+    }
+    if input.config.discard_uncaught_js_exceptions is .Some(v) {
+        first = push_kv_bool(mut b, mut first, "discardUncaughtJsExceptions", v)
+    }
+
+    if input.platform is .Android {
+        first = push_kv_raw(mut b, mut first, "android", build_android_runtime_block(input))
+    } else if input.platform.is_apple() {
+        first = push_kv_raw(mut b, mut first, "ios", build_apple_runtime_block(input))
+        if !input.release {
+            first = push_kv_str(mut b, mut first, "logFormat", "plain")
+            first = push_kv_bool(mut b, mut first, "forwardStdio", true)
+        }
+    }
+
+    let _ = first
+    b.push_byte('}')
+    let base_json = b.to_str() ?? "{}"
+
+    // If `runtimeOptions` was configured, merge its keys on top cleanly.
+    let final_json = match input.config.runtime_options_raw_json {
+        .Some(rt_opts) if !rt_opts.trim().is_empty() => {
+            ns.core.config.merge_config_json(base_json, rt_opts)?
+        }
+        _ => base_json
+    }
+
+    try {
+        std.json.format_pretty(final_json)?
+    } catch {
+        std.json.Bad { .. } => fail ns.core.error.json_parse("runtime package.json", "invalid JSON")
+    }
+}

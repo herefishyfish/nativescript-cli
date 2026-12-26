@@ -1,0 +1,291 @@
+namespace ns.core.model
+
+pub const CLI_VERSION: str = "9.2.2-blood"
+pub const COMPAT_CLI_VERSION: str = "9.2.2"
+
+/// Open-closed platform identifier: built-in targets plus extensible custom platforms (e.g. "windows").
+@derive(Eq, Hash, Show, std.Json)
+pub enum PlatformKind {
+    Android
+    Ios
+    VisionOs
+    Tvos
+    Custom(str)
+}
+
+pub fn PlatformKind.parse(raw: str) -> PlatformKind {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "android" => .Android
+        "ios" => .Ios
+        "vision" | "visionos" | "xros" => .VisionOs
+        "tvos" => .Tvos
+        _ => .Custom(lower)
+    }
+}
+
+pub fn PlatformKind.canonical_name(p: PlatformKind) -> str {
+    match p {
+        .Android => "android"
+        .Ios => "ios"
+        .VisionOs => "visionos"
+        .Tvos => "tvos"
+        .Custom(name) => name.clone()
+    }
+}
+
+pub fn PlatformKind.default_runtime_package(p: PlatformKind) -> str {
+    match p {
+        .Android => "@nativescript/android"
+        .Ios => "@nativescript/ios"
+        .VisionOs => "@nativescript/visionos"
+        .Tvos => "@nativescript/tvos"
+        .Custom(name) => "@nativescript/$name"
+    }
+}
+
+pub fn PlatformKind.is_apple(p: PlatformKind) -> bool {
+    match p {
+        .Ios | .VisionOs | .Tvos => true
+        _ => false
+    }
+}
+
+pub fn PlatformKind.app_resources_subdir(p: PlatformKind) -> str {
+    match p {
+        .Android => "Android"
+        .Ios => "iOS"
+        .VisionOs => "visionOS"
+        .Tvos => "tvOS"
+        .Custom(name) => name.clone()
+    }
+}
+
+/// Open-closed bundler identifier.
+@derive(Eq, Hash, Show, std.Json)
+pub enum BundlerKind {
+    Webpack
+    Rspack
+    Vite
+    Custom(str)
+}
+
+pub fn BundlerKind.parse(raw: str) -> BundlerKind {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "" | "webpack" => .Webpack
+        "rspack" => .Rspack
+        "vite" => .Vite
+        _ => .Custom(lower)
+    }
+}
+
+pub fn BundlerKind.canonical_name(b: BundlerKind) -> str {
+    match b {
+        .Webpack => "webpack"
+        .Rspack => "rspack"
+        .Vite => "vite"
+        .Custom(name) => name.clone()
+    }
+}
+
+pub fn BundlerKind.default_package(b: BundlerKind) -> str {
+    match b {
+        .Webpack => "@nativescript/webpack"
+        .Rspack => "@nativescript/rspack"
+        .Vite => "@nativescript/vite"
+        .Custom(name) => name.clone()
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PackageManagerKind {
+    Npm
+    Yarn
+    Yarn2
+    Pnpm
+    Bun
+}
+
+pub fn PackageManagerKind.parse(raw: str) -> Option<PackageManagerKind> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "npm" => .Some(.Npm)
+        "yarn" => .Some(.Yarn)
+        "yarn2" | "berry" => .Some(.Yarn2)
+        "pnpm" => .Some(.Pnpm)
+        "bun" => .Some(.Bun)
+        _ => .None
+    }
+}
+
+pub fn PackageManagerKind.canonical_name(pm: PackageManagerKind) -> str {
+    match pm {
+        .Npm => "npm"
+        .Yarn => "yarn"
+        .Yarn2 => "yarn2"
+        .Pnpm => "pnpm"
+        .Bun => "bun"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ProjectFramework {
+    Angular
+    Vue
+    React
+    Svelte
+    Solid
+    TypeScript
+    JavaScript
+}
+
+pub fn ProjectFramework.label(f: ProjectFramework) -> str {
+    match f {
+        .Angular => "Angular"
+        .Vue => "Vue"
+        .React => "React"
+        .Svelte => "Svelte"
+        .Solid => "Solid"
+        .TypeScript => "TypeScript"
+        .JavaScript => "JavaScript"
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BuildMode {
+    Debug
+    Release
+}
+
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub enum LogLevel {
+    Trace
+    Debug
+    Info
+    Warn
+    Error
+    Fatal
+    Off
+}
+
+pub fn LogLevel.parse(raw: str) -> Option<LogLevel> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "trace" => .Some(.Trace)
+        "debug" => .Some(.Debug)
+        "info" => .Some(.Info)
+        "warn" | "warning" => .Some(.Warn)
+        "error" => .Some(.Error)
+        "fatal" => .Some(.Fatal)
+        "off" | "none" => .Some(.Off)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OutputMode {
+    Human
+    Json
+    Quiet
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum HostOs {
+    Windows
+    MacOs
+    Linux
+    Other
+}
+
+pub fn HostOs.current() -> HostOs {
+    match std.os.target() {
+        .Windows => .Windows
+        .MacOs => .MacOs
+        .Linux => .Linux
+        _ => .Other
+    }
+}
+
+pub fn HostOs.label(os: HostOs) -> str {
+    match os {
+        .Windows => "windows"
+        .MacOs => "macos"
+        .Linux => "linux"
+        .Other => "other"
+    }
+}
+
+/// Global options parsed once at startup and passed immutably via CommandRequest.
+@derive(Eq, Show, std.Json)
+pub struct GlobalOptions {
+    pub log_level: LogLevel = .Info
+    pub verbose: bool = false
+    pub output_mode: OutputMode = .Human
+    pub profile_dir: Option<str> = .None
+    pub project_path: Option<str> = .None
+    pub config_name: Option<str> = .None
+    pub analytics_client: Option<str> = .None
+    pub no_hooks: bool = false
+    pub no_local_cli: bool = false
+    pub no_tui: bool = false
+}
+
+/// Parsed command arguments: preserves typed lookups, dotted maps (--env.k=v, --var.k=v), and raw passthrough args.
+@derive(Eq, Show, std.Json)
+pub struct ParsedArgs {
+    pub positionals: Vec<str> = []
+    pub flags: Map<str, str> = Map.new()
+    pub bool_flags: Map<str, bool> = Map.new()
+    pub repeated_flags: Map<str, Vec<str>> = Map.new()
+    pub env_vars: Map<str, str> = Map.new()
+    pub plugin_vars: Map<str, str> = Map.new()
+    pub raw_args: Vec<str> = []
+}
+
+pub fn ParsedArgs.flag_str(a: ParsedArgs, kebab_name: str) -> Option<str> {
+    match a.flags.get_view(kebab_name) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+pub fn ParsedArgs.flag_bool(a: ParsedArgs, kebab_name: str, default_val: bool) -> bool {
+    match a.bool_flags.lookup(kebab_name) {
+        .Some(v) => v
+        .None => match a.flags.get_view(kebab_name) {
+            .Some(s) => {
+                let low = std.text.ascii_lower_str(s.to_owned())
+                low != "false" && low != "0" && low != "no"
+            }
+            .None => default_val
+        }
+    }
+}
+
+pub fn ParsedArgs.flag_u64(a: ParsedArgs, kebab_name: str) -> Option<u64> {
+    let .Some(v) = a.flags.get_view(kebab_name) else { return .None }
+    try {
+        .Some(std.num.parse_u64(v.to_owned())?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+pub fn ParsedArgs.flag_list(a: ParsedArgs, kebab_name: str) -> Vec<str> {
+    match a.repeated_flags.get_view(kebab_name) {
+        .Some(vs) => vs.to_owned()
+        .None => match a.flags.get_view(kebab_name) {
+            .Some(v) => [v.to_owned()]
+            .None => []
+        }
+    }
+}
+
+pub fn ParsedArgs.positional(a: ParsedArgs, idx: u64) -> Option<str> {
+    match a.positionals.get_view(idx) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}

@@ -1,0 +1,63 @@
+namespace ns.core.plugins
+
+test "resolve_plugin_graph_topological_core_first_and_ignored" {
+    let core = PluginPackageInfo {
+        name: "@nativescript/core",
+        version: "9.0.0",
+        package_dir: "node_modules/@nativescript/core",
+        is_ns_plugin: true,
+        has_android_native: true,
+    }
+    let base_ui = PluginPackageInfo {
+        name: "@nativescript-community/ui-base",
+        version: "1.0.0",
+        package_dir: "node_modules/@nativescript-community/ui-base",
+        is_ns_plugin: true,
+        has_android_native: true,
+        dependencies: ["@nativescript/core"],
+    }
+    let chart = PluginPackageInfo {
+        name: "@nstudio/ncharts",
+        version: "2.0.0",
+        package_dir: "node_modules/@nstudio/ncharts",
+        is_ns_plugin: true,
+        has_android_native: true,
+        dependencies: ["@nativescript-community/ui-base"],
+    }
+    let skipped = PluginPackageInfo {
+        name: "ignored-plugin",
+        version: "1.0.0",
+        package_dir: "node_modules/ignored-plugin",
+        is_ns_plugin: true,
+        has_android_native: true,
+    }
+
+    let graph = resolve_plugin_graph([chart, skipped, base_ui, core], .None, ["ignored-plugin"])
+    assert graph.cycles.is_empty()
+    assert graph.ignored.len() == 1
+    assert graph.ignored[0] == "ignored-plugin"
+    assert graph.ordered.len() == 3
+    assert graph.ordered[0].name == "@nativescript/core"
+    assert graph.ordered[1].name == "@nativescript-community/ui-base"
+    assert graph.ordered[2].name == "@nstudio/ncharts"
+}
+
+test "resolve_plugin_graph_detects_cycles" {
+    let a = PluginPackageInfo {
+        name: "plug-a",
+        version: "1.0.0",
+        package_dir: "node_modules/plug-a",
+        is_ns_plugin: true,
+        dependencies: ["plug-b"],
+    }
+    let b = PluginPackageInfo {
+        name: "plug-b",
+        version: "1.0.0",
+        package_dir: "node_modules/plug-b",
+        is_ns_plugin: true,
+        dependencies: ["plug-a"],
+    }
+    let graph = resolve_plugin_graph([a, b], .None, [])
+    assert !graph.cycles.is_empty()
+    assert graph.ordered.len() == 2
+}

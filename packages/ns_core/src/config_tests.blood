@@ -1,0 +1,186 @@
+namespace ns.core.config
+
+test "parse_static_config_bluesky_fixture" {
+    let src = """
+import { NativeScriptConfig } from '@nativescript/core';
+
+export default {
+  id: 'org.nativescript.bluesky',
+  appPath: 'app',
+  appResourcesPath: 'App_Resources',
+  android: {
+    v8Flags: '--expose_gc',
+    markingMode: 'none',
+  },
+} as NativeScriptConfig;
+"""
+    let out = parse_static_config(src, "nativescript.config.ts")?
+    let .Resolved(cfg) = out else {
+        assert false
+        return
+    }
+    assert cfg.id == "org.nativescript.bluesky"
+    assert cfg.app_path == "app"
+    assert cfg.app_resources_path == "App_Resources"
+    assert cfg.android.v8_flags == .Some("--expose_gc")
+    assert cfg.android.marking_mode == .Some("none")
+    assert cfg.source_kind is .NativeStaticTs
+    assert config_get_path(cfg, "android.v8Flags") == .Some("--expose_gc")
+}
+
+test "parse_static_config_fosi_audio_fixture_with_extra_android_block" {
+    let src = """
+import { NativeScriptConfig } from '@nativescript/core';
+import type {} from '@nstudio/nativescript-compiler/config';
+
+export default {
+  id: 'org.nativescript.fosiaudio',
+  appPath: 'app',
+  appResourcesPath: 'App_Resources',
+  android: {
+    v8Flags: '--expose_gc',
+    markingMode: 'none',
+    release: {
+      pluginReplacements: {
+        '@nativescript/localize': './app/compat/localize-release.ts',
+        '@nstudio/ncharts': './app/compat/ncharts-release.ts',
+      },
+    },
+  }
+} as NativeScriptConfig;
+"""
+    let out = parse_static_config(src, "nativescript.config.ts")?
+    let .Resolved(cfg) = out else {
+        assert false
+        return
+    }
+    assert cfg.id == "org.nativescript.fosiaudio"
+    assert cfg.android.extra_raw_json.is_some()
+    let rep = config_get_path(cfg, "android.release.pluginReplacements.@nativescript/localize")
+    assert rep == .Some("./app/compat/localize-release.ts")
+}
+
+test "parse_static_config_guitar_tuner_fixture" {
+    let src = """
+import { NativeScriptConfig } from '@nativescript/core';
+
+export default {
+  id: 'dev.herefishy.simpleguitartuner',
+  appPath: 'src',
+  appResourcesPath: 'App_Resources',
+  android: {
+    v8Flags: '--expose_gc --allow-natives-syntax --turbo-fast-api-calls',
+    markingMode: 'none'
+  },
+  packageManager: 'npm'
+} as NativeScriptConfig;
+"""
+    let out = parse_static_config(src, "nativescript.config.ts")?
+    let .Resolved(cfg) = out else {
+        assert false
+        return
+    }
+    assert cfg.id == "dev.herefishy.simpleguitartuner"
+    assert cfg.app_path == "src"
+    assert cfg.legacy_package_manager == .Some("npm")
+    assert config_get_path(cfg, "packageManager") == .Some("npm")
+}
+
+test "parse_static_config_windows_pokedex_fixture" {
+    let src = """
+import { NativeScriptConfig } from '@nativescript/core';
+
+export default {
+  id: 'org.nativescript.nsPokedex',
+  appPath: 'src',
+  appResourcesPath: 'App_Resources',
+  android: {
+    v8Flags: '--expose_gc',
+    markingMode: 'none'
+  },
+  windows: {}
+} as NativeScriptConfig;
+"""
+    let out = parse_static_config(src, "nativescript.config.ts")?
+    let .Resolved(cfg) = out else {
+        assert false
+        return
+    }
+    assert cfg.id == "org.nativescript.nsPokedex"
+    assert config_get_path(cfg, "windows") == .Some("{}")
+}
+
+test "parse_static_config_define_config_static_vs_dynamic" {
+    let static_src = """
+import { defineConfig } from 'nativescript';
+export default defineConfig({
+  id: 'org.ns.static',
+  bundler: 'vite',
+  cli: { packageManager: 'pnpm' },
+});
+"""
+    let s_out = parse_static_config(static_src, "nativescript.config.ts")?
+    let .Resolved(scfg) = s_out else {
+        assert false
+        return
+    }
+    assert scfg.id == "org.ns.static"
+    assert scfg.bundler == "vite"
+    assert config_get_path(scfg, "cli.packageManager") == .Some("pnpm")
+
+    let dyn_src = """
+import { defineConfig } from 'nativescript';
+export default defineConfig((env) => ({
+  id: env.release ? 'org.ns.prod' : 'org.ns.dev',
+}));
+"""
+    let d_out = parse_static_config(dyn_src, "nativescript.config.ts")?
+    assert d_out is .NeedsDynamicEval(_)
+}
+
+test "parse_static_config_module_exports_and_comments" {
+    let js_src = """
+// CommonJS config
+/* block comment */
+module.exports = {
+  id: 'org.ns.cjs',
+  appPath: "src",
+  hooks: [
+    { type: 'before-prepare', script: './hooks/custom.js' },
+  ],
+};
+"""
+    let out = parse_static_config(js_src, "nativescript.config.js")?
+    let .Resolved(cfg) = out else {
+        assert false
+        return
+    }
+    assert cfg.id == "org.ns.cjs"
+    assert cfg.source_kind is .NativeStaticJs
+    assert cfg.hooks.len() == 1
+    assert cfg.hooks[0].r#type == "before-prepare"
+}
+
+test "merge_config_json_deep_merges_objects_and_concats_arrays" {
+    let base = "{\"id\":\"org.base\",\"android\":{\"v8Flags\":\"--expose_gc\",\"codeCache\":true},\"ignoredNativeDependencies\":[\"a\"]}"
+    let over = "{\"android\":{\"v8Flags\":\"--max\"},\"ignoredNativeDependencies\":[\"b\"]}"
+    let merged = merge_config_json(base, over)?
+    let cfg = config_from_json(merged, .NativeStaticTs, .None)?
+    assert cfg.id == "org.base"
+    assert cfg.android.v8_flags == .Some("--max")
+    assert cfg.android.code_cache == .Some(true)
+    assert cfg.ignored_native_dependencies.len() == 2
+    assert cfg.ignored_native_dependencies[0] == "a"
+    assert cfg.ignored_native_dependencies[1] == "b"
+}
+
+test "effective_app_id_prefers_platform_override" {
+    let cfg = NativeScriptConfig {
+        id: "org.app.base",
+        android: AndroidPlatformConfig { id: .Some("org.app.android") },
+        ios: ApplePlatformConfig { id: .Some("org.app.ios") },
+    }
+    assert effective_app_id(cfg, .Android) == "org.app.android"
+    assert effective_app_id(cfg, .Ios) == "org.app.ios"
+    assert effective_app_id(cfg, .VisionOs) == "org.app.base"
+}
