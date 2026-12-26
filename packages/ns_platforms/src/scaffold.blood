@@ -101,8 +101,10 @@ priv fn render_objc_impl(class_name: str) -> str {
     "#import \"$class_name.h\"\n\n@implementation $class_name\n\n+ (NSString *)greet:(NSString *)name {\n    return [NSString stringWithFormat:@\"Hello from $class_name, %@\", name];\n}\n\n@end\n"
 }
 
-priv fn render_android_color_xml(color_name: str, hex_color: str) -> str {
-    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <color name=\"$color_name\">$hex_color</color>\n</resources>\n"
+pub fn render_android_color_xml(color_name: str, hex_color: str) -> str {
+    let safe_name = ns.core.escape_xml_text(color_name)
+    let safe_color = ns.core.escape_xml_text(hex_color)
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <color name=\"$safe_name\">$safe_color</color>\n</resources>\n"
 }
 
 priv fn process_image_def_array(
@@ -128,16 +130,16 @@ priv fn process_image_def_array(
                     continue
                 }
                 let target_path = if dir_rel.is_empty() {
-                    ns.platforms.assets.join_path(platform_res_dir, filename)
+                    ns.fs.join_path(platform_res_dir, filename)
                 } else {
-                    ns.platforms.assets.join_path3(platform_res_dir, dir_rel, filename)
+                    ns.fs.join_path3(platform_res_dir, dir_rel, filename)
                 }
                 let op = match item.get_view("operation") {
                     .Some(v) => v.to_owned().as_str() ?? ""
                     .None => ""
                 }
                 if op == "delete" {
-                    ns.platforms.assets.remove_file_if_exists(target_path)?
+                    ns.fs.remove_file_if_exists(target_path)?
                 } else if op == "writeXMLColor" {
                     let color_name = "ic_launcher_background"
                     let default_color = "#FFFFFF"
@@ -154,15 +156,37 @@ priv fn process_image_def_array(
                         .Some(bg) if !bg.trim().is_empty() => bg.trim()
                         _ => default_color
                     }
-                    ns.platforms.assets.write_text_ensured(target_path, render_android_color_xml(color_name, color_val))?
+                    ns.fs.write_text_atomic(target_path, render_android_color_xml(color_name, color_val))?
                     created.push(target_path)
-                } else if ns.platforms.assets.is_file(source_image) {
-                    ns.platforms.assets.copy_file_ensured(source_image, target_path)?
+                } else if ns.fs.is_file(source_image) {
+                    ns.fs.copy_file_ensured(source_image, target_path)?
                     created.push(target_path)
                 }
             }
         }
         _ => {}
+    }
+}
+
+priv fn process_platform_image_defs(
+    root: std.json.Value,
+    platform_key: str,
+    platform_res_dir: str,
+    kind: ns.core.ports.ResourceKind,
+    source_image: str,
+    background: Option<str>,
+    mut created: Vec<str>,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let .Some(pv) = root.get_view(platform_key) else { return }
+    let pobj = pv.to_owned()
+    let section_keys: Vec<str> = match kind {
+        .Icons => ["icons"]
+        .Splashes => ["splashBackgrounds", "splashCenterImages"]
+    }
+    for sec_key in section_keys {
+        if pobj.get_view(sec_key) is .Some(sv) {
+            process_image_def_array(sv.to_owned(), platform_res_dir, source_image, background, mut created)?
+        }
     }
 }
 
@@ -261,15 +285,17 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
     }
 {
     fn create_project(req: ns.core.ports.CreateProjectRequest) -> str fails { ns.core.error.CliError } {
-        let start_ms = ns.platforms.assets.now_ms()
+        let start_ms = ns.fs.now_ms()
+        let safe_name = ns.fs.validate_single_segment(req.name, true)?
         let template_pkg = resolve_template_package(req.template)
         ns.core.progress.ProgressSink.emit(.StageStart {
             stage: "create",
-            detail: "Creating NativeScript project '${req.name}' from $template_pkg",
+            detail: "Creating NativeScript project '$safe_name' from $template_pkg",
         })
 
-        let project_dir = ns.platforms.assets.join_path(req.target_dir, req.name)
-        if ns.platforms.assets.path_exists(project_dir) && !req.force {
+        let base_dir = if req.target_dir.trim().is_empty() { "." } else { req.target_dir.trim() }
+        let project_dir = ns.fs.resolve_contained_descendant(base_dir, safe_name)?
+        if ns.fs.path_exists(project_dir) && !req.force {
             fail ns.core.error.CliError.new(
                 .Io,
                 "NS_TARGET_EXISTS",
@@ -277,34 +303,33 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
             ).with_hint("Pass --force to overwrite or choose another project name.")
         }
 
-        let app_id = sanitize_app_id(req.name, req.app_id)
-        ns.platforms.assets.ensure_dir(project_dir)?
+        let app_id = sanitize_app_id(safe_name, req.app_id)
+        let escaped_app_id = ns.core.escape_single_quoted_js(app_id)
+        ns.fs.ensure_dir(project_dir)?
 
         // If `template` points to a local directory, copy it directly; otherwise write clean starter files.
-        if ns.platforms.assets.is_dir(req.template) {
-            let _ = ns.platforms.assets.copy_dir_recursive(req.template, project_dir)?
+        if ns.fs.is_dir(req.template) {
+            let _ = ns.fs.copy_dir_recursive(req.template, project_dir)?
         } else {
-            let pkg_json = "{\n  \"name\": ${std.json.encode(req.name)},\n  \"main\": \"src/app.ts\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@nativescript/core\": \"~9.0.0\"\n  },\n  \"devDependencies\": {\n    \"@nativescript/webpack\": \"~5.0.0\",\n    \"typescript\": \"~5.8.0\"\n  }\n}\n"
-            ns.platforms.assets.write_text_ensured(ns.platforms.assets.join_path(project_dir, "package.json"), pkg_json)?
+            let pkg_json = "{\n  \"name\": ${std.json.encode(safe_name)},\n  \"main\": \"src/app.ts\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@nativescript/core\": \"~9.0.0\"\n  },\n  \"devDependencies\": {\n    \"@nativescript/webpack\": \"~5.0.0\",\n    \"typescript\": \"~5.8.0\"\n  }\n}\n"
+            ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "package.json"), pkg_json)?
 
-            let ns_cfg = "import { NativeScriptConfig } from '@nativescript/core';\n\nexport default {\n  id: '$app_id',\n  appPath: 'src',\n  appResourcesPath: 'App_Resources',\n  android: {\n    v8Flags: '--expose_gc',\n    markingMode: 'none',\n  },\n} as NativeScriptConfig;\n"
-            ns.platforms.assets.write_text_ensured(ns.platforms.assets.join_path(project_dir, "nativescript.config.ts"), ns_cfg)?
-            ns.platforms.assets.write_text_ensured(
-                ns.platforms.assets.join_path(project_dir, "src/app.ts"),
+            let ns_cfg = "import { NativeScriptConfig } from '@nativescript/core';\n\nexport default {\n  id: '$escaped_app_id',\n  appPath: 'src',\n  appResourcesPath: 'App_Resources',\n  android: {\n    v8Flags: '--expose_gc',\n    markingMode: 'none',\n  },\n} as NativeScriptConfig;\n"
+            ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "nativescript.config.ts"), ns_cfg)?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app.ts"),
                 "import { Application } from '@nativescript/core';\n\nApplication.run({ moduleName: 'app-root' });\n",
             )?
-            ns.platforms.assets.ensure_dir(ns.platforms.assets.join_path(project_dir, "App_Resources/Android/src/main/res"))?
-            ns.platforms.assets.ensure_dir(ns.platforms.assets.join_path(project_dir, "App_Resources/iOS"))?
+            ns.fs.ensure_dir(ns.fs.join_path(project_dir, "App_Resources/Android/src/main/res"))?
+            ns.fs.ensure_dir(ns.fs.join_path(project_dir, "App_Resources/iOS"))?
         }
 
-        if !req.ignore_scripts {
-            let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), .None)?
-            ns.core.ports.PackageManager.install_all(
-                project_dir,
-                pm,
-                ns.core.ports.InstallOptions { ignore_scripts: req.ignore_scripts },
-            )?
-        }
+        let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), .None)?
+        ns.core.ports.PackageManager.install_all(
+            project_dir,
+            pm,
+            ns.core.ports.InstallOptions { ignore_scripts: req.ignore_scripts },
+        )?
 
         if req.init_git {
             if ns.core.ports.ProcessRunner.which("git") is .Some(git_exe) {
@@ -316,7 +341,7 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
             }
         }
 
-        let elapsed = ns.platforms.assets.now_ms() - start_ms
+        let elapsed = ns.fs.now_ms() - start_ms
         ns.core.progress.ProgressSink.emit(.StageDone { stage: "create", elapsed_ms: elapsed, ok: true })
         project_dir
     }
@@ -326,24 +351,29 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
         target_dir: str,
         template: Option<str>,
     ) -> str fails { ns.core.error.CliError } {
-        let _ = template
-        let plugin_dir = ns.platforms.assets.join_path(target_dir, name)
-        ns.platforms.assets.ensure_dir(plugin_dir)?
+        let safe_name = ns.fs.validate_single_segment(name, true)?
+        let base_dir = if target_dir.trim().is_empty() { "." } else { target_dir.trim() }
+        let plugin_dir = ns.fs.resolve_contained_descendant(base_dir, safe_name)?
+        ns.fs.ensure_dir(plugin_dir)?
 
-        let pkg_json = "{\n  \"name\": ${std.json.encode(name)},\n  \"version\": \"1.0.0\",\n  \"main\": \"index.js\",\n  \"nativescript\": {\n    \"platforms\": {\n      \"android\": \"9.0.0\",\n      \"ios\": \"9.0.0\"\n    }\n  }\n}\n"
-        ns.platforms.assets.write_text_ensured(ns.platforms.assets.join_path(plugin_dir, "package.json"), pkg_json)?
-        ns.platforms.assets.write_text_ensured(
-            ns.platforms.assets.join_path(plugin_dir, "platforms/android/include.gradle"),
-            "android {\n}\n",
-        )?
-        ns.platforms.assets.write_text_ensured(
-            ns.platforms.assets.join_path(plugin_dir, "platforms/ios/Podfile"),
-            "# Add CocoaPods dependencies here\n",
-        )?
-        ns.platforms.assets.write_text_ensured(
-            ns.platforms.assets.join_path(plugin_dir, "src/index.ts"),
-            "export class PluginCommon {}\n",
-        )?
+        if template is .Some(tpl) && !tpl.trim().is_empty() && ns.fs.is_dir(tpl.trim()) {
+            let _ = ns.fs.copy_dir_recursive(tpl.trim(), plugin_dir)?
+        } else {
+            let pkg_json = "{\n  \"name\": ${std.json.encode(safe_name)},\n  \"version\": \"1.0.0\",\n  \"main\": \"index.js\",\n  \"nativescript\": {\n    \"platforms\": {\n      \"android\": \"9.0.0\",\n      \"ios\": \"9.0.0\"\n    }\n  }\n}\n"
+            ns.fs.write_text_atomic(ns.fs.join_path(plugin_dir, "package.json"), pkg_json)?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(plugin_dir, "platforms/android/include.gradle"),
+                "android {\n}\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(plugin_dir, "platforms/ios/Podfile"),
+                "# Add CocoaPods dependencies here\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(plugin_dir, "src/index.ts"),
+                "export class PluginCommon {}\n",
+            )?
+        }
 
         ns.core.progress.ProgressSink.emit(.LogLine {
             source: "scaffold",
@@ -364,7 +394,7 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
             ns.core.config.ConfigEnv { command: .Some("native add"), project_dir: project_dir.clone() },
             .None,
         )?
-        let res_root = ns.platforms.assets.join_path(project_dir, cfg.app_resources_path)
+        let res_root = ns.fs.join_path(project_dir, cfg.app_resources_path)
         let created: Vec<str> = []
 
         match language {
@@ -372,28 +402,28 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
                 let app_id = ns.core.config.effective_app_id(cfg, .Android)
                 let pkg = if app_id.is_empty() { "org.nativescript.app" } else { app_id }
                 let pkg_path = app_id_to_package_path(pkg)
-                let out_path = ns.platforms.assets.join_path3(res_root, "Android/src/main/java", "$pkg_path/$cls.java")
-                ns.platforms.assets.write_text_ensured(out_path, render_java_class(pkg, cls))?
+                let out_path = ns.fs.join_path3(res_root, "Android/src/main/java", "$pkg_path/$cls.java")
+                ns.fs.write_text_atomic(out_path, render_java_class(pkg, cls))?
                 created.push(out_path)
             }
             .Kotlin => {
                 let app_id = ns.core.config.effective_app_id(cfg, .Android)
                 let pkg = if app_id.is_empty() { "org.nativescript.app" } else { app_id }
                 let pkg_path = app_id_to_package_path(pkg)
-                let out_path = ns.platforms.assets.join_path3(res_root, "Android/src/main/java", "$pkg_path/$cls.kt")
-                ns.platforms.assets.write_text_ensured(out_path, render_kotlin_class(pkg, cls))?
+                let out_path = ns.fs.join_path3(res_root, "Android/src/main/java", "$pkg_path/$cls.kt")
+                ns.fs.write_text_atomic(out_path, render_kotlin_class(pkg, cls))?
                 created.push(out_path)
             }
             .Swift => {
-                let out_path = ns.platforms.assets.join_path3(res_root, "iOS/src", "$cls.swift")
-                ns.platforms.assets.write_text_ensured(out_path, render_swift_class(cls))?
+                let out_path = ns.fs.join_path3(res_root, "iOS/src", "$cls.swift")
+                ns.fs.write_text_atomic(out_path, render_swift_class(cls))?
                 created.push(out_path)
             }
             .ObjectiveC => {
-                let h_path = ns.platforms.assets.join_path3(res_root, "iOS/src", "$cls.h")
-                let m_path = ns.platforms.assets.join_path3(res_root, "iOS/src", "$cls.m")
-                ns.platforms.assets.write_text_ensured(h_path, render_objc_header(cls))?
-                ns.platforms.assets.write_text_ensured(m_path, render_objc_impl(cls))?
+                let h_path = ns.fs.join_path3(res_root, "iOS/src", "$cls.h")
+                let m_path = ns.fs.join_path3(res_root, "iOS/src", "$cls.m")
+                ns.fs.write_text_atomic(h_path, render_objc_header(cls))?
+                ns.fs.write_text_atomic(m_path, render_objc_impl(cls))?
                 created.push(h_path)
                 created.push(m_path)
             }
@@ -413,13 +443,13 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
             ns.core.config.ConfigEnv { command: .Some("widget ios"), platform: .Some("ios"), project_dir: project_dir.clone() },
             .None,
         )?
-        let ext_dir = ns.platforms.assets.join_path3(project_dir, cfg.app_resources_path, "iOS/extensions/$widget_name")
-        ns.platforms.assets.ensure_dir(ext_dir)?
+        let ext_dir = ns.fs.join_path3(project_dir, cfg.app_resources_path, "iOS/extensions/$widget_name")
+        ns.fs.ensure_dir(ext_dir)?
 
         let swift_src = "import WidgetKit\nimport SwiftUI\n\nstruct ${widget_name}Entry: TimelineEntry {\n    let date: Date\n}\n\nstruct ${widget_name}View: View {\n    var entry: ${widget_name}Entry\n    var body: some View {\n        Text(\"$widget_name\")\n    }\n}\n"
-        ns.platforms.assets.write_text_ensured(ns.platforms.assets.join_path(ext_dir, "$widget_name.swift"), swift_src)?
-        ns.platforms.assets.write_text_ensured(
-            ns.platforms.assets.join_path(ext_dir, "Info.plist"),
+        ns.fs.write_text_atomic(ns.fs.join_path(ext_dir, "$widget_name.swift"), swift_src)?
+        ns.fs.write_text_atomic(
+            ns.fs.join_path(ext_dir, "Info.plist"),
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string></dict></dict></plist>\n",
         )?
 
@@ -437,69 +467,29 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
         source_image: str,
         background: Option<str>,
     ) -> Vec<str> fails { ns.core.error.CliError } {
-        let start_ms = ns.platforms.assets.now_ms()
+        let start_ms = ns.fs.now_ms()
         ns.core.progress.ProgressSink.emit(.StageStart {
             stage: "resources-generate",
             detail: "Generating ${kind.canonical_name()} resources from $source_image",
         })
 
         let defs_path = ns.fs.resolve_asset_path(ns.fs.ASSET_IMAGE_DEFINITIONS)?
-        let defs_text = ns.platforms.assets.read_text_cli(defs_path)?
-        let root = try {
-            std.json.Value.parse(defs_text)?
-        } catch {
-            std.json.Bad { .. } => fail ns.core.error.json_parse("image-definitions.json", "invalid JSON")
-        }
+        let root = ns.fs.read_json_value(defs_path)?
 
         let cfg = ns.core.ports.ConfigLoader.load_project_config(
             project_dir,
             ns.core.config.ConfigEnv { command: .Some("resources generate"), project_dir: project_dir.clone() },
             .None,
         )?
-        let res_root = ns.platforms.assets.join_path(project_dir, cfg.app_resources_path)
-        let android_res = ns.platforms.assets.join_path(res_root, "Android/src/main/res")
-        let ios_res = ns.platforms.assets.join_path(res_root, "iOS")
-
-        let do_icons = kind is .Icons
-        let do_splashes = kind is .Splashes
+        let res_root = ns.fs.join_path(project_dir, cfg.app_resources_path)
+        let android_res = ns.fs.join_path(res_root, "Android/src/main/res")
+        let ios_res = ns.fs.join_path(res_root, "iOS")
 
         let created: Vec<str> = []
+        process_platform_image_defs(root, "android", android_res, kind, source_image, background, mut created)?
+        process_platform_image_defs(root, "ios", ios_res, kind, source_image, background, mut created)?
 
-        if root.get_view("android") is .Some(av) {
-            let aobj = av.to_owned()
-            if do_icons {
-                if aobj.get_view("icons") is .Some(iv) {
-                    process_image_def_array(iv.to_owned(), android_res, source_image, background, mut created)?
-                }
-            }
-            if do_splashes {
-                if aobj.get_view("splashBackgrounds") is .Some(sv) {
-                    process_image_def_array(sv.to_owned(), android_res, source_image, background, mut created)?
-                }
-                if aobj.get_view("splashCenterImages") is .Some(cv) {
-                    process_image_def_array(cv.to_owned(), android_res, source_image, background, mut created)?
-                }
-            }
-        }
-
-        if root.get_view("ios") is .Some(iv_root) {
-            let iobj = iv_root.to_owned()
-            if do_icons {
-                if iobj.get_view("icons") is .Some(iv) {
-                    process_image_def_array(iv.to_owned(), ios_res, source_image, background, mut created)?
-                }
-            }
-            if do_splashes {
-                if iobj.get_view("splashBackgrounds") is .Some(sv) {
-                    process_image_def_array(sv.to_owned(), ios_res, source_image, background, mut created)?
-                }
-                if iobj.get_view("splashCenterImages") is .Some(cv) {
-                    process_image_def_array(cv.to_owned(), ios_res, source_image, background, mut created)?
-                }
-            }
-        }
-
-        let elapsed = ns.platforms.assets.now_ms() - start_ms
+        let elapsed = ns.fs.now_ms() - start_ms
         ns.core.progress.ProgressSink.emit(.StageDone { stage: "resources-generate", elapsed_ms: elapsed, ok: true })
         created
     }
@@ -510,26 +500,31 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
             ns.core.config.ConfigEnv { command: .Some("resources update"), platform: .Some("android"), project_dir: project_dir.clone() },
             .None,
         )?
-        let android_res = ns.platforms.assets.join_path3(project_dir, cfg.app_resources_path, "Android")
-        if !ns.platforms.assets.is_dir(android_res) {
+        let android_res = ns.fs.join_path3(project_dir, cfg.app_resources_path, "Android")
+        if !ns.fs.is_dir(android_res) {
             return []
         }
 
-        let main_dir = ns.platforms.assets.join_path(android_res, "src/main")
-        let modern_res = ns.platforms.assets.join_path(main_dir, "res")
-        ns.platforms.assets.ensure_dir(modern_res)?
+        let main_dir = ns.fs.join_path(android_res, "src/main")
+        let modern_res = ns.fs.join_path(main_dir, "res")
+        ns.fs.ensure_dir(modern_res)?
 
         let moved: Vec<str> = []
-        let entries = ns.platforms.assets.list_dir_cli(android_res)?
+        let entries = ns.fs.list_dir_cli(android_res)?
         for entry in entries {
-            if entry.name == "src" || entry.name == "app.gradle" || entry.name == "before-plugins.gradle" {
+            if entry.name == "src"
+                || entry.name == "app.gradle"
+                || entry.name == "before-plugins.gradle"
+                || entry.name == "settings.gradle"
+                || entry.name == "config.gradle"
+            {
                 continue
             }
-            let src_path = ns.platforms.assets.join_path(android_res, entry.name)
+            let src_path = ns.fs.join_path(android_res, entry.name)
             if entry.kind is .File && entry.name == "AndroidManifest.xml" {
-                let dst = ns.platforms.assets.join_path(main_dir, "AndroidManifest.xml")
-                ns.platforms.assets.copy_file_ensured(src_path, dst)?
-                ns.platforms.assets.remove_file_if_exists(src_path)?
+                let dst = ns.fs.join_path(main_dir, "AndroidManifest.xml")
+                ns.fs.copy_file_ensured(src_path, dst)?
+                ns.fs.remove_file_if_exists(src_path)?
                 moved.push(dst)
             } else if entry.kind is .Dir && (
                 entry.name.starts_with("drawable")
@@ -537,9 +532,9 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
                 || entry.name.starts_with("values")
                 || entry.name.starts_with("xml")
             ) {
-                let dst = ns.platforms.assets.join_path(modern_res, entry.name)
-                let _ = ns.platforms.assets.copy_dir_recursive(src_path, dst)?
-                ns.platforms.assets.remove_tree_if_exists(src_path)?
+                let dst = ns.fs.join_path(modern_res, entry.name)
+                let _ = ns.fs.copy_dir_recursive(src_path, dst)?
+                ns.fs.remove_tree_if_exists(src_path)?
                 moved.push(dst)
             }
         }
@@ -558,60 +553,36 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
             ns.core.config.ConfigEnv { command: .Some("test init"), is_test: true, project_dir: project_dir.clone() },
             .None,
         )?
-        let is_ts = ns.platforms.assets.path_exists(ns.platforms.assets.join_path(project_dir, "tsconfig.json"))
+        let is_ts = ns.fs.path_exists(ns.fs.join_path(project_dir, "tsconfig.json"))
         let ext = if is_ts { "ts" } else { "js" }
 
         let test_res_dir = ns.fs.resolve_asset_path(ns.fs.ASSET_TEST_RESOURCES_DIR)?
-        let copied: Vec<str> = []
-
-        // Copy example test file into `<appPath>/tests/example.<ext>`.
-        let example_src = ns.platforms.assets.join_path(test_res_dir, "example.$fw.$ext")
-        if ns.platforms.assets.is_file(example_src) {
-            let example_dst = ns.platforms.assets.join_path3(project_dir, cfg.app_path, "tests/example.$ext")
-            ns.platforms.assets.copy_file_ensured(example_src, example_dst)?
-            copied.push(example_dst)
-        }
-
-        if fw == "vitest" {
-            let vc_src = ns.platforms.assets.join_path(test_res_dir, "vitest.config.mts")
-            if ns.platforms.assets.is_file(vc_src) {
-                let vc_dst = ns.platforms.assets.join_path(project_dir, "vitest.config.mts")
-                ns.platforms.assets.copy_file_ensured(vc_src, vc_dst)?
-                copied.push(vc_dst)
-            }
-            let tm_src = ns.platforms.assets.join_path(test_res_dir, "test-main.vitest.$ext")
-            if ns.platforms.assets.is_file(tm_src) {
-                let tm_dst = ns.platforms.assets.join_path3(project_dir, cfg.app_path, "tests/test-main.$ext")
-                ns.platforms.assets.copy_file_ensured(tm_src, tm_dst)?
-                copied.push(tm_dst)
-            }
+        let copy_plan: Vec<(str, str)> = [
+            ("example.$fw.$ext", ns.fs.join_path3(project_dir, cfg.app_path, "tests/example.$ext")),
+        ]
+        if framework is .Vitest {
+            copy_plan.push(("vitest.config.mts", ns.fs.join_path(project_dir, "vitest.config.mts")))
+            copy_plan.push(("test-main.vitest.$ext", ns.fs.join_path3(project_dir, cfg.app_path, "tests/test-main.$ext")))
         } else {
-            let kc_src = ns.platforms.assets.join_path(test_res_dir, "karma.conf.js")
-            if ns.platforms.assets.is_file(kc_src) {
-                let kc_dst = ns.platforms.assets.join_path(project_dir, "karma.conf.js")
-                ns.platforms.assets.copy_file_ensured(kc_src, kc_dst)?
-                copied.push(kc_dst)
-            }
-            let tm_src = ns.platforms.assets.join_path(test_res_dir, "test-main.$ext")
-            if ns.platforms.assets.is_file(tm_src) {
-                let tm_dst = ns.platforms.assets.join_path3(project_dir, cfg.app_path, "tests/test-main.$ext")
-                ns.platforms.assets.copy_file_ensured(tm_src, tm_dst)?
-                copied.push(tm_dst)
-            }
+            copy_plan.push(("karma.conf.js", ns.fs.join_path(project_dir, "karma.conf.js")))
+            copy_plan.push(("test-main.$ext", ns.fs.join_path3(project_dir, cfg.app_path, "tests/test-main.$ext")))
+        }
+        if is_ts {
+            copy_plan.push(("tsconfig.spec.json", ns.fs.join_path(project_dir, "tsconfig.spec.json")))
         }
 
-        if is_ts {
-            let ts_src = ns.platforms.assets.join_path(test_res_dir, "tsconfig.spec.json")
-            if ns.platforms.assets.is_file(ts_src) {
-                let ts_dst = ns.platforms.assets.join_path(project_dir, "tsconfig.spec.json")
-                ns.platforms.assets.copy_file_ensured(ts_src, ts_dst)?
-                copied.push(ts_dst)
+        let copied: Vec<str> = []
+        for pair in copy_plan {
+            let src = ns.fs.join_path(test_res_dir, pair.0)
+            if ns.fs.is_file(src) {
+                ns.fs.copy_file_ensured(src, pair.1)?
+                copied.push(pair.1.clone())
             }
         }
 
         if !disable_install {
             let deps_path = ns.fs.resolve_asset_path(ns.fs.ASSET_TEST_DEPENDENCIES)?
-            let deps_raw = ns.platforms.assets.read_text_cli(deps_path)?
+            let deps_raw = ns.fs.read_text_cli(deps_path)?
             let (dev_pkgs, prod_pkgs) = select_test_dependencies(deps_raw, fw, is_ts)?
             let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), .None)?
             if !dev_pkgs.is_empty() {

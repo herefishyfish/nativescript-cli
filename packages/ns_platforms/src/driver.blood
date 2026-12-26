@@ -10,64 +10,6 @@ priv fn build_hook_suffix(platform: ns.core.model.PlatformKind) -> str {
     }
 }
 
-priv fn list_installed_platforms(
-    project_dir: str,
-    cfg: ns.core.config.NativeScriptConfig,
-) -> Vec<ns.core.ports.InstalledPlatformSummary> needs { std.sys.Fs } {
-    let out: Vec<ns.core.ports.InstalledPlatformSummary> = []
-    let build_root = ns.platforms.assets.join_path(project_dir, cfg.build_path)
-    if !ns.platforms.assets.is_dir(build_root) {
-        return out
-    }
-    let entries = (try std.sys.Fs.list(build_root)).ok() ?? []
-    for entry in entries {
-        if !(entry.kind is .Dir) || ns.core.model.is_known_non_platform_dir(entry.name) {
-            continue
-        }
-        let platform = ns.core.model.PlatformKind.parse(entry.name)
-        let runtime_pkg: str = match platform {
-            .Android => cfg.android.runtime_package_name.clone() ?? "@nativescript/android"
-            .Ios => cfg.ios.runtime_package_name.clone() ?? "@nativescript/ios"
-            .VisionOs => cfg.visionos.runtime_package_name.clone() ?? "@nativescript/visionos"
-            .Tvos => cfg.tvos.runtime_package_name.clone() ?? "@nativescript/tvos"
-            .Custom(name) => ns.platforms.custom_platform.resolve_custom_runtime_package(cfg, name)
-        }
-        let runtime_ver = ns.platforms.assets.read_package_version(
-            ns.platforms.assets.join_path3(project_dir, "node_modules/$runtime_pkg", "package.json"),
-        )
-        let is_valid_platform = match platform {
-            .Custom(cname) => cfg.custom_blocks_raw_json.contains(cname) || runtime_ver.is_some()
-            _ => true
-        }
-        if !is_valid_platform {
-            continue
-        }
-        let plat_dir = ns.platforms.assets.join_path(build_root, entry.name)
-        let prepared = match platform {
-            .Android => ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, "nativescript-gradle.json"))
-                || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, ".nshashes"))
-                || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, ".nsprepareinfo"))
-                || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, ".ns-prepare-info.json"))
-                || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, "build.gradle"))
-                || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, "app/build.gradle"))
-            _ => ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, "app/package.json"))
-                || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, "Podfile"))
-                || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, ".nsprepareinfo"))
-                || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, ".ns-prepare-info.json"))
-                || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, ".nshashes"))
-        }
-        out.push(ns.core.ports.InstalledPlatformSummary {
-            platform,
-            runtime_package: runtime_pkg,
-            runtime_version: runtime_ver,
-            prepared,
-            platform_dir: plat_dir,
-        })
-    }
-    out.sort_by { a, b => a.platform.canonical_name().cmp(b.platform.canonical_name()) }
-    out
-}
-
 /// Polymorphic live `PlatformDriver` dispatching cleanly across Android, Apple (iOS/visionOS/tvOS), and Custom platforms.
 pub layer PlatformDriver.Live: ns.core.ports.PlatformDriver
     needs {
@@ -83,12 +25,8 @@ pub layer PlatformDriver.Live: ns.core.ports.PlatformDriver
     }
 {
     fn list_platforms(project_dir: str) -> Vec<ns.core.ports.InstalledPlatformSummary> fails { ns.core.error.CliError } {
-        let cfg = ns.core.ports.ConfigLoader.load_project_config(
-            project_dir,
-            ns.core.config.ConfigEnv { command: .Some("platform list"), project_dir: project_dir.clone() },
-            .None,
-        )?
-        list_installed_platforms(project_dir, cfg)
+        let snapshot = ns.core.ports.ProjectScanner.inspect_project(project_dir, .None)?
+        snapshot.platforms
     }
 
     fn add_platform(

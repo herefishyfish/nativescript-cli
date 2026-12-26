@@ -1,0 +1,233 @@
+namespace ns.platforms.devices
+
+/// Parses `adb devices -l` stdout into `Vec<DeviceInfo>`.
+pub fn parse_adb_devices(output: str) -> Vec<ns.core.ports.DeviceInfo> {
+    let devices: Vec<ns.core.ports.DeviceInfo> = []
+    for raw_line in output.lines() {
+        let line = raw_line.trim()
+        if line.is_empty()
+            || line.starts_with("List of devices")
+            || line.starts_with("* daemon")
+        {
+            continue
+        }
+        let tokens = ns.platforms.assets.split_shell_args(line)
+        if tokens.len() < 2 {
+            continue
+        }
+        let serial = tokens[0].clone()
+        let raw_state = tokens[1].clone()
+        let is_emu = serial.starts_with("emulator-")
+        let state: ns.core.ports.DeviceState = match raw_state {
+            "device" => if is_emu { .EmulatorRunning } else { .Connected }
+            "offline" => .Offline
+            "unauthorized" => .Unauthorized
+            _ => .Offline
+        }
+
+        let name = serial.clone()
+        for i in 2..tokens.len() {
+            let tok = tokens[i]
+            if tok.starts_with("model:") {
+                let m: view str = tok[6..]
+                name = m.to_owned().replace("_", " ")
+            } else if name == serial && tok.starts_with("device:") {
+                let d: view str = tok[7..]
+                name = d.to_owned()
+            }
+        }
+
+        devices.push(ns.core.ports.DeviceInfo {
+            id: serial,
+            name,
+            platform: .Android,
+            os_version: "",
+            is_emulator: is_emu,
+            state,
+        })
+    }
+    devices
+}
+
+/// Parses an `~/.android/avd/<name>.ini` file into an available Android emulator `DeviceInfo`.
+pub fn parse_avd_ini(avd_name: str, ini_content: str) -> ns.core.ports.DeviceInfo {
+    let os_ver: str = ""
+    for raw_line in ini_content.lines() {
+        let line = raw_line.trim()
+        if line.starts_with("target=") {
+            let v: view str = line[7..]
+            os_ver = v.to_owned().trim()
+        }
+    }
+    ns.core.ports.DeviceInfo {
+        id: avd_name.clone(),
+        name: avd_name.replace("_", " "),
+        platform: .Android,
+        os_version: os_ver,
+        is_emulator: true,
+        state: .EmulatorAvailable,
+    }
+}
+
+priv fn parse_simctl_runtime_key(runtime_key: str) -> (ns.core.model.PlatformKind, str) {
+    let prefix = "com.apple.CoreSimulator.SimRuntime."
+    let rest = if runtime_key.starts_with(prefix) {
+        let v: view str = runtime_key[prefix.len()..]
+        v.to_owned()
+    } else {
+        runtime_key.clone()
+    }
+
+    let low = std.text.ascii_lower_str(rest)
+    if low.starts_with("ios-") {
+        let ver: view str = rest[4..]
+        return (.Ios, ver.to_owned().replace("-", "."))
+    }
+    if low.starts_with("xros-") {
+        let ver: view str = rest[5..]
+        return (.VisionOs, ver.to_owned().replace("-", "."))
+    }
+    if low.starts_with("visionos-") {
+        let ver: view str = rest[9..]
+        return (.VisionOs, ver.to_owned().replace("-", "."))
+    }
+    if low.starts_with("tvos-") {
+        let ver: view str = rest[5..]
+        return (.Tvos, ver.to_owned().replace("-", "."))
+    }
+    (.Ios, rest)
+}
+
+/// Parses `xcrun simctl list --json devices` stdout into `Vec<DeviceInfo>`.
+pub fn parse_simctl_devices_json(json_str: str) -> Vec<ns.core.ports.DeviceInfo> fails { ns.core.error.CliError } {
+    let out: Vec<ns.core.ports.DeviceInfo> = []
+    let root = try {
+        std.json.Value.parse(json_str)?
+    } catch {
+        std.json.Bad { .. } => fail ns.core.error.json_parse("simctl devices", "invalid JSON")
+    }
+    let .Some(devs_view) = root.get_view("devices") else { return out }
+    let devs_obj = devs_view.to_owned()
+    match devs_obj {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let runtime_key = std.buf.get(keys, i)
+                let (platform, os_ver) = parse_simctl_runtime_key(runtime_key)
+                let list_val = std.buf.get(values, i)
+                match list_val {
+                    .List { items } => {
+                        for j in 0..items.len() {
+                            let item = std.buf.get(items, j)
+                            let available = match item.get_view("isAvailable") {
+                                .Some(av) => av.to_owned().as_bool() ?? true
+                                .None => true
+                            }
+                            if !available {
+                                continue
+                            }
+                            let udid = match item.get_view("udid") {
+                                .Some(u) => u.to_owned().as_str() ?? ""
+                                .None => ""
+                            }
+                            let name = match item.get_view("name") {
+                                .Some(n) => n.to_owned().as_str() ?? udid.clone()
+                                .None => udid.clone()
+                            }
+                            let state_str = match item.get_view("state") {
+                                .Some(s) => s.to_owned().as_str() ?? "Shutdown"
+                                .None => "Shutdown"
+                            }
+                            if udid.is_empty() {
+                                continue
+                            }
+                            let st: ns.core.ports.DeviceState = if state_str == "Booted" {
+                                .EmulatorRunning
+                            } else {
+                                .EmulatorAvailable
+                            }
+                            out.push(ns.core.ports.DeviceInfo {
+                                id: udid,
+                                name,
+                                platform: platform.clone(),
+                                os_version: os_ver.clone(),
+                                is_emulator: true,
+                                state: st,
+                            })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Parses `xcrun devicectl list devices --json-output` into physical Apple `Vec<DeviceInfo>`.
+pub fn parse_devicectl_devices_json(json_str: str) -> Vec<ns.core.ports.DeviceInfo> fails { ns.core.error.CliError } {
+    let out: Vec<ns.core.ports.DeviceInfo> = []
+    let root = try {
+        std.json.Value.parse(json_str)?
+    } catch {
+        std.json.Bad { .. } => fail ns.core.error.json_parse("devicectl devices", "invalid JSON")
+    }
+    let .Some(res_v) = root.get_view("result") else { return out }
+    let res_obj = res_v.to_owned()
+    let .Some(devs_v) = res_obj.get_view("devices") else { return out }
+    match devs_v.to_owned() {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = std.buf.get(items, i)
+                let id = match item.get_view("identifier") {
+                    .Some(v) => v.to_owned().as_str() ?? ""
+                    .None => ""
+                }
+                if id.is_empty() {
+                    continue
+                }
+                let name = id.clone()
+                let os_ver = ""
+                if item.get_view("deviceProperties") is .Some(dp_v) {
+                    let dp = dp_v.to_owned()
+                    if dp.get_view("name") is .Some(nv) {
+                        name = nv.to_owned().as_str() ?? name
+                    }
+                    if dp.get_view("osVersionNumber") is .Some(ov) {
+                        os_ver = ov.to_owned().as_str() ?? ""
+                    }
+                }
+                let plat: ns.core.model.PlatformKind = .Ios
+                if item.get_view("hardwareProperties") is .Some(hp_v) {
+                    let hp = hp_v.to_owned()
+                    if hp.get_view("platform") is .Some(pv) {
+                        if pv.to_owned().as_str() is .Some(ps) {
+                            plat = ns.core.model.PlatformKind.parse(ps)
+                        }
+                    }
+                }
+                let state: ns.core.ports.DeviceState = .Connected
+                if item.get_view("connectionProperties") is .Some(cp_v) {
+                    let cp = cp_v.to_owned()
+                    if cp.get_view("tunnelState") is .Some(tv) {
+                        if tv.to_owned().as_str() is .Some(ts) {
+                            if std.text.ascii_lower_str(ts) == "unavailable" {
+                                state = .Offline
+                            }
+                        }
+                    }
+                }
+                out.push(ns.core.ports.DeviceInfo {
+                    id,
+                    name,
+                    platform: plat,
+                    os_version: os_ver,
+                    is_emulator: false,
+                    state,
+                })
+            }
+        }
+        _ => {}
+    }
+    out
+}

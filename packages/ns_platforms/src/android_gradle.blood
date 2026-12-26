@@ -1,0 +1,415 @@
+namespace ns.platforms.android
+
+@derive(Eq, Show, std.Json)
+priv struct AndroidDepEntry {
+    pub name: str
+    pub directory: str
+    pub depth: u32 = 0
+}
+
+/// Extracts the `package` attribute from an `AndroidManifest.xml` document using `xml.Scanner`.
+pub fn parse_manifest_package(xml_text: str) -> Option<str> {
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(xml_text))
+    scanner.finish()
+    loop {
+        let step = try {
+            scanner.next()?
+        } catch {
+            xml.Error.Malformed { .. }
+            | xml.Error.Truncated { .. }
+            | xml.Error.TooLarge { .. }
+            | xml.Error.TooManyAttributes { .. }
+            | xml.Error.WrongState { .. } => return .None
+        }
+        match step {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                if token.named(buf, "manifest") {
+                    if token.attr(buf, "package") is .Some(attr) {
+                        let pkg = attr.value(buf)
+                        if !pkg.is_empty() {
+                            return .Some(pkg)
+                        }
+                    }
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+    .None
+}
+
+/// Converts an npm plugin name into a Gradle-safe AAR base name (e.g. `@nativescript/core` -> `nativescript-core`).
+pub fn sanitize_aar_name(pkg_name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_dash = true
+    for i in 0..pkg_name.len() {
+        let c = pkg_name.byte(i)
+        let is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if is_alnum {
+            out.push_byte(c)
+            prev_dash = false
+        } else if c == '_' {
+            out.push_byte('_')
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let s = out.to_str() ?? "plugin"
+    let trimmed = if s.ends_with("-") && s.len() > 1 {
+        let v: view str = s[0..(s.len() - 1)]
+        v.to_owned()
+    } else {
+        s
+    }
+    if trimmed.is_empty() { "plugin" } else { trimmed }
+}
+
+priv fn capitalize_first(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let first = s.byte(0)
+    let out = std.bytes.Bytes.new()
+    if first >= 'a' && first <= 'z' {
+        out.push_byte(first - 32u8)
+    } else {
+        out.push_byte(first)
+    }
+    if s.len() > 1 {
+        let rest: view str = s[1..]
+        out.push_str(rest)
+    }
+    out.to_str() ?? s
+}
+
+/// Resolves the Gradle wrapper or explicit `--gradle-path` executable.
+pub fn resolve_gradle_executable(
+    android_dir: str,
+    gradle_path_override: Option<str>,
+) -> str needs { std.sys.Fs } {
+    if gradle_path_override is .Some(gp) && !gp.trim().is_empty() {
+        return gp.trim()
+    }
+    let wrapper_name = if std.os.target() is .Windows { "gradlew.bat" } else { "gradlew" }
+    let local_wrapper = ns.fs.join_path(android_dir, wrapper_name)
+    if ns.fs.path_exists(local_wrapper) {
+        return local_wrapper
+    }
+    if std.os.target() is .Windows { "gradle.bat" } else { "gradle" }
+}
+
+/// Builds the Gradle CLI arguments for Android APK/AAB compilation.
+/// Keystore signing passwords are NEVER emitted on CLI argv; they are passed via `build_gradle_env`.
+pub fn build_gradle_args(
+    req: ns.core.ports.BuildRequest,
+    cfg: ns.core.config.NativeScriptConfig,
+    facts_file: str,
+    android_dir: str,
+) -> Vec<str> {
+    let args: Vec<str> = []
+    if req.clean {
+        args.push("clean")
+    }
+
+    let task_prefix = if req.aab { "bundle" } else { "assemble" }
+    let flavor_part = match req.gradle_flavor {
+        .Some(fl) if !fl.trim().is_empty() => capitalize_first(fl.trim())
+        _ => ""
+    }
+    let variant = if req.release { "Release" } else { "Debug" }
+    args.push("$task_prefix$flavor_part$variant")
+
+    let app_path_abs = ns.fs.join_path(req.project_dir, cfg.app_path)
+    let app_res_abs = ns.fs.join_path(req.project_dir, cfg.app_resources_path)
+    let rel_app = ns.core.gradle_facts.normalize_facts_path(android_dir, app_path_abs)
+    let rel_res = ns.core.gradle_facts.normalize_facts_path(android_dir, app_res_abs)
+    let norm_facts = ns.core.gradle_facts.normalize_facts_path(android_dir, facts_file)
+
+    args.push("-PappPath=$rel_app")
+    args.push("-PappResourcesPath=$rel_res")
+    args.push("-Pnativescript.factsFile=$norm_facts")
+
+    let app_id = ns.core.config.effective_app_id(cfg, .Android)
+    if !app_id.is_empty() {
+        args.push("-PapplicationId=$app_id")
+    }
+
+    if req.compile_sdk is .Some(sdk) {
+        args.push("-PcompileSdk=android-$sdk")
+    }
+
+    if req.release {
+        args.push("-Prelease")
+    }
+
+    if req.key_store_path is .Some(ks) && !ks.trim().is_empty() {
+        args.push("-PksPath=$ks")
+    }
+    if req.key_store_alias is .Some(al) && !al.trim().is_empty() {
+        args.push("-Palias=$al")
+    }
+
+    if req.gradle_args is .Some(extra) && !extra.trim().is_empty() {
+        for tok in ns.platforms.assets.split_shell_args(extra) {
+            args.push(tok.clone())
+        }
+    }
+
+    args
+}
+
+/// Builds the Gradle process environment carrying signing secrets via Gradle's native
+/// `ORG_GRADLE_PROJECT_*` property mapping so passwords never appear in process argv.
+pub fn build_gradle_env(req: ns.core.ports.BuildRequest) -> Map<str, str> {
+    let env: Map<str, str> = Map.new()
+    if req.key_store_password is .Some(kp) && !kp.trim().is_empty() {
+        env.insert("ORG_GRADLE_PROJECT_ksPassword", kp.clone())
+    }
+    if req.key_store_alias_password is .Some(ap) && !ap.trim().is_empty() {
+        env.insert("ORG_GRADLE_PROJECT_password", ap.clone())
+    }
+    env
+}
+
+/// Computes the expected Android APK or AAB output path, including `$flavor-` when `gradle_flavor` is set.
+pub fn expected_android_artifact_path(
+    android_dir: str,
+    aab: bool,
+    mode: ns.core.model.BuildMode,
+    flavor: Option<str>,
+) -> str {
+    let variant_dir = if mode is .Release { "release" } else { "debug" }
+    let flavor_seg = match flavor {
+        .Some(fl) if !fl.trim().is_empty() => "${fl.trim()}/"
+        _ => ""
+    }
+    let flavor_prefix = match flavor {
+        .Some(fl) if !fl.trim().is_empty() => "${fl.trim()}-"
+        _ => ""
+    }
+    if aab {
+        ns.fs.join_path(
+            android_dir,
+            "app/build/outputs/bundle/$flavor_seg$variant_dir/app-$flavor_prefix$variant_dir.aab",
+        )
+    } else {
+        ns.fs.join_path(
+            android_dir,
+            "app/build/outputs/apk/$flavor_seg$variant_dir/app-$flavor_prefix$variant_dir.apk",
+        )
+    }
+}
+
+pub fn sync_android_app_resources(
+    res_src_dir: str,
+    android_dir: str,
+) -> u64 needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if !ns.fs.is_dir(res_src_dir) {
+        return 0
+    }
+    let main_dir = ns.fs.join_path(android_dir, "app/src/main")
+    let res_dst_dir = ns.fs.join_path(main_dir, "res")
+    ns.fs.ensure_dir(res_dst_dir)?
+
+    let copied: u64 = 0
+    let modern_src = ns.fs.join_path(res_src_dir, "src")
+    if ns.fs.is_dir(modern_src) {
+        copied += ns.fs.copy_dir_recursive(modern_src, ns.fs.join_path(android_dir, "app/src"))?
+        let root_gradle_files: Vec<str> = ["before-plugins.gradle", "settings.gradle", "config.gradle"]
+        for fname in root_gradle_files {
+            let src_file = ns.fs.join_path(res_src_dir, fname)
+            if ns.fs.is_file(src_file) {
+                ns.fs.copy_file_ensured(src_file, ns.fs.join_path(android_dir, fname))?
+                copied += 1
+            }
+        }
+    } else {
+        let entries = ns.fs.list_dir_cli(res_src_dir)?
+        for entry in entries {
+            let src_item = ns.fs.join_path(res_src_dir, entry.name)
+            if entry.kind is .File && entry.name == "AndroidManifest.xml" {
+                ns.fs.copy_file_ensured(src_item, ns.fs.join_path(main_dir, "AndroidManifest.xml"))?
+                copied += 1
+            } else if entry.kind is .File && entry.name == "app.gradle" {
+                ns.fs.copy_file_ensured(src_item, ns.fs.join_path(android_dir, "app/app.gradle"))?
+                copied += 1
+            } else if entry.kind is .Dir {
+                copied += ns.fs.copy_dir_recursive(src_item, ns.fs.join_path(res_dst_dir, entry.name))?
+            } else if entry.kind is .File {
+                ns.fs.copy_file_ensured(src_item, ns.fs.join_path(android_dir, entry.name))?
+                copied += 1
+            }
+        }
+    }
+
+    // Always copy app.gradle if placed directly in App_Resources/Android/app.gradle alongside src/.
+    let app_gradle = ns.fs.join_path(res_src_dir, "app.gradle")
+    if ns.fs.is_file(app_gradle) {
+        ns.fs.copy_file_ensured(app_gradle, ns.fs.join_path(android_dir, "app/app.gradle"))?
+        copied += 1
+    }
+
+    copied
+}
+
+pub fn encode_dependencies_json(plugins: Vec<ns.core.plugins.PluginPackageInfo>, android_dir: str) -> str {
+    let entries: Vec<AndroidDepEntry> = []
+    for p in plugins {
+        entries.push(AndroidDepEntry {
+            name: p.name.clone(),
+            directory: ns.core.gradle_facts.normalize_facts_path(android_dir, p.package_dir),
+            depth: 0u32,
+        })
+    }
+    let raw = std.json.encode(entries)
+    std.json.format_pretty(raw) ?? raw
+}
+
+priv fn plugin_needs_aar_build(native_dir: str) -> bool needs { std.sys.Fs } {
+    ns.fs.is_dir(ns.fs.join_path(native_dir, "res"))
+        || ns.fs.is_dir(ns.fs.join_path(native_dir, "java"))
+        || ns.fs.is_file(ns.fs.join_path(native_dir, "AndroidManifest.xml"))
+}
+
+priv fn find_prebuilt_aar_in_dir(dir: str, preferred_name: str) -> Option<str> needs { std.sys.Fs } {
+    let preferred = ns.fs.join_path(dir, "$preferred_name.aar")
+    if ns.fs.is_file(preferred) {
+        return .Some(preferred)
+    }
+    if !ns.fs.is_dir(dir) {
+        return .None
+    }
+    let entries = (try ns.fs.list_dir_cli(dir)).ok() ?? []
+    for e in entries {
+        if e.kind is .File && e.name.ends_with(".aar") {
+            return .Some(ns.fs.join_path(dir, e.name))
+        }
+    }
+    .None
+}
+
+pub fn build_plugin_aar_into(
+    plugin_dir: str,
+    dest_dir_override: Option<str>,
+    gradle_path: Option<str>,
+    gradle_args: Option<str>,
+) -> str needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    ns.core.ports.ProcessRunner,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let start_ms = ns.fs.now_ms()
+    ns.core.progress.ProgressSink.emit(.StageStart {
+        stage: "plugin-aar",
+        detail: "Building Android plugin AAR for $plugin_dir",
+    })
+
+    let gp_src = ns.fs.resolve_asset_path(ns.fs.ASSET_GRADLE_PLUGIN_DIR)?
+    let android_native_dir = ns.fs.join_path(plugin_dir, "platforms/android")
+    let work_dir = if ns.fs.is_dir(android_native_dir) {
+        android_native_dir
+    } else {
+        plugin_dir.clone()
+    }
+    let dest_dir = match dest_dir_override {
+        .Some(d) if !d.trim().is_empty() => d.trim()
+        _ => work_dir.clone()
+    }
+    let build_stage = ns.fs.join_path(dest_dir, ".ns-aar-build")
+    let _ = ns.fs.copy_dir_recursive(gp_src, build_stage)?
+
+    let gradle_exe = resolve_gradle_executable(build_stage, gradle_path)
+    let args: Vec<str> = ["assembleRelease", "-PpluginDir=$work_dir"]
+    if gradle_args is .Some(extra) && !extra.trim().is_empty() {
+        for tok in ns.platforms.assets.split_shell_args(extra) {
+            args.push(tok.clone())
+        }
+    }
+
+    let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
+        program: gradle_exe,
+        args,
+        cwd: .Some(build_stage.clone()),
+        stream_tag: .Some("gradle-plugin"),
+    })?
+    let elapsed = ns.fs.now_ms() - start_ms
+    ns.core.progress.ProgressSink.emit(.StageDone { stage: "plugin-aar", elapsed_ms: elapsed, ok: code == 0 })
+    if code != 0 {
+        fail ns.core.error.CliError.new(
+            .PluginError,
+            "NS_PLUGIN_AAR_FAILED",
+            "Plugin AAR Gradle build failed with exit code $code",
+        )
+    }
+
+    let pkg_name = ns.fs.read_package_name(ns.fs.join_path(plugin_dir, "package.json"))
+        ?? ns.fs.file_basename(plugin_dir)
+    let aar_name = sanitize_aar_name(pkg_name)
+    let built_aar = ns.fs.join_path(build_stage, "build/outputs/aar/app-release.aar")
+    let dest_aar = ns.fs.join_path(dest_dir, "$aar_name.aar")
+    if ns.fs.is_file(built_aar) {
+        ns.fs.copy_file_ensured(built_aar, dest_aar)?
+    }
+    dest_aar
+}
+
+/// Resolves or builds a real existing plugin `.aar`. Never fabricates a nonexistent `.aar` path:
+/// returns `(aar_name, .Some(real_aar_path))` when an `.aar` file exists on disk, or `(aar_name, .None)`.
+pub fn stage_plugin_aar(
+    plugin: ns.core.plugins.PluginPackageInfo,
+    android_dir: str,
+    build_in_platforms: bool,
+) -> (str, Option<str>) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    ns.core.ports.ProcessRunner,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let aar_name = sanitize_aar_name(plugin.name)
+    let native_dir = ns.fs.join_path(plugin.package_dir, "platforms/android")
+    let out_dir = if build_in_platforms {
+        ns.fs.join_path3(android_dir, "plugins", aar_name)
+    } else {
+        native_dir.clone()
+    }
+    let staged_aar = ns.fs.join_path(out_dir, "$aar_name.aar")
+
+    // 1. Existing staged AAR already present.
+    if ns.fs.is_file(staged_aar) {
+        return (aar_name, .Some(staged_aar))
+    }
+
+    // 2. Existing prebuilt AAR in plugin's platforms/android directory.
+    if find_prebuilt_aar_in_dir(native_dir, aar_name) is .Some(prebuilt) {
+        if build_in_platforms {
+            ns.fs.copy_file_ensured(prebuilt, staged_aar)?
+            return (aar_name, .Some(staged_aar))
+        }
+        return (aar_name, .Some(prebuilt))
+    }
+
+    // 3. Native sources present without prebuilt AAR: build via vendor/gradle-plugin when available.
+    if plugin_needs_aar_build(native_dir) {
+        if ns.fs.find_assets_root() is .Some(assets_root) {
+            let gp_dir = ns.fs.join_path(assets_root, ns.fs.ASSET_GRADLE_PLUGIN_DIR)
+            if ns.fs.is_dir(gp_dir) {
+                let target_override: Option<str> = if build_in_platforms { .Some(out_dir) } else { .None }
+                let built = build_plugin_aar_into(plugin.package_dir, target_override, .None, .None)?
+                if ns.fs.is_file(built) {
+                    return (aar_name, .Some(built))
+                }
+            }
+        }
+    }
+
+    (aar_name, .None)
+}

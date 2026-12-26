@@ -1,160 +1,9 @@
 namespace ns.platforms.assets
 
-// Thin compatibility shims forwarding to canonical `ns.fs` (enforcing atomic writes
-// and BOM-aware reads everywhere). Runtime asset constants and locators (`ASSET_*`,
-// `find_assets_root`, `resolve_asset_path`) live directly in `ns.fs`.
-
-pub fn join_path(base: str, child: str) -> str {
-    if base.is_empty() {
-        return child.clone()
-    }
-    if child.is_empty() {
-        return base.clone()
-    }
-    let clean_base = strip_trailing_seps(base)
-    let clean_child = strip_leading_seps(child)
-    if clean_base.is_empty() {
-        return "/$clean_child"
-    }
-    if clean_base == "/" {
-        return "/$clean_child"
-    }
-    "$clean_base/$clean_child"
-}
-
-pub fn join_path3(a: str, b: str, c: str) -> str {
-    join_path(join_path(a, b), c)
-}
-
-pub fn strip_trailing_seps(p: str) -> str {
-    let end = p.len()
-    while end > 1 {
-        let b = p.byte(end - 1)
-        if b == '/' || b == '\\' {
-            end -= 1
-        } else {
-            break
-        }
-    }
-    let v: view str = p[0..end]
-    v.to_owned()
-}
-
-pub fn strip_leading_seps(p: str) -> str {
-    let start: u64 = 0
-    while start < p.len() {
-        let b = p.byte(start)
-        if b == '/' || b == '\\' {
-            start += 1
-        } else {
-            break
-        }
-    }
-    let v: view str = p[start..]
-    v.to_owned()
-}
-
-pub fn parent_dir(p: str) -> Option<str> {
-    ns.fs.parent_dir(p)
-}
-
-pub fn base_name(p: str) -> str {
-    ns.fs.file_basename(p)
-}
-
-pub fn to_cli_io_err(path: str, detail: str) -> ns.core.error.CliError {
-    ns.core.error.io_err(path, detail)
-}
-
-pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
-    ns.fs.path_exists(path)
-}
-
-pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
-    ns.fs.is_dir(path)
-}
-
-pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
-    ns.fs.is_file(path)
-}
-
-pub fn strip_utf8_bom(text: str) -> str {
-    ns.core.strip_utf8_bom(text)
-}
-
-pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
-    ns.fs.read_text_opt(path)
-}
-
-pub fn read_text_cli(path: str) -> str needs { std.sys.Fs } fails { ns.core.error.CliError } {
-    ns.fs.read_text_cli(path)?
-}
-
-pub fn read_bytes_cli(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ns.core.error.CliError } {
-    ns.fs.read_bytes_cli(path)?
-}
-
-pub fn ensure_dir(dir: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
-    ns.fs.ensure_dir(dir)?
-}
-
-pub fn ensure_parent_dir(file_path: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
-    ns.fs.ensure_parent_dir(file_path)?
-}
-
-pub fn write_text_ensured(path: str, text: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
-    ns.fs.write_text_atomic(path, text)?
-}
-
-pub fn write_bytes_ensured(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { ns.core.error.CliError } {
-    ns.fs.write_bytes_atomic(path, bytes)?
-}
-
-pub fn copy_file_ensured(from: str, to: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
-    ns.fs.copy_file_ensured(from, to)?
-}
-
-pub fn remove_tree_if_exists(path: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
-    ns.fs.remove_tree_if_exists(path)?
-}
-
-pub fn remove_file_if_exists(path: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
-    ns.fs.remove_file_if_exists(path)?
-}
-
-pub fn list_dir_cli(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { ns.core.error.CliError } {
-    ns.fs.list_dir_cli(dir)?
-}
-
-pub fn copy_dir_recursive(src_dir: str, dst_dir: str) -> u64 needs { std.sys.Fs } fails { ns.core.error.CliError } {
-    ns.fs.copy_dir_recursive(src_dir, dst_dir)?
-}
-
-pub fn collect_tree_hashes(
-    root_dir: str,
-    key_prefix: str,
-    mut out: Map<str, str>,
-) needs { std.sys.Fs } fails { ns.core.error.CliError } {
-    ns.fs.collect_tree_hashes(root_dir, key_prefix, mut out)?
-}
-
-pub fn now_ms() -> u64 needs { std.sys.Clock } {
-    ns.fs.now_ms()
-}
-
-pub fn wall_seconds() -> u64 needs { std.sys.Clock } {
-    ns.fs.wall_seconds()
-}
-
-pub fn read_package_version(pkg_json_path: str) -> Option<str> needs { std.sys.Fs } {
-    ns.fs.read_package_version(pkg_json_path)
-}
-
-pub fn read_package_name(pkg_json_path: str) -> Option<str> needs { std.sys.Fs } {
-    ns.fs.read_package_name(pkg_json_path)
-}
-
-/// Splits a whitespace-separated argument string into tokens, respecting double and single quotes.
+/// Splits a whitespace-separated argument string into tokens, respecting single and double quotes.
+/// Inside double quotes, follows Windows/POSIX backslash-run semantics: backslashes are literal
+/// unless immediately preceding `"`, where `2k` backslashes emit `k` backslashes and close the quote,
+/// and `2k+1` backslashes emit `k` backslashes followed by a literal `"`.
 pub fn split_shell_args(raw: str) -> Vec<str> {
     let out: Vec<str> = []
     let cur = std.bytes.Bytes.new()
@@ -173,13 +22,26 @@ pub fn split_shell_args(raw: str) -> Vec<str> {
         } else if in_double {
             if c == '"' {
                 in_double = false
-            } else if c == '\\' && i + 1 < raw.len() {
-                let nxt = raw.byte(i + 1)
-                if nxt == '"' || nxt == '\\' {
-                    i += 1
-                    cur.push_byte(nxt)
+            } else if c == '\\' {
+                let bs: u64 = 1
+                while i + bs < raw.len() && raw.byte(i + bs) == '\\' {
+                    bs += 1
+                }
+                if i + bs < raw.len() && raw.byte(i + bs) == '"' {
+                    for _ in 0..(bs / 2) {
+                        cur.push_byte('\\')
+                    }
+                    if bs % 2 == 1 {
+                        cur.push_byte('"')
+                        i = i + bs
+                    } else {
+                        i = i + bs - 1
+                    }
                 } else {
-                    cur.push_byte(c)
+                    for _ in 0..bs {
+                        cur.push_byte('\\')
+                    }
+                    i = i + bs - 1
                 }
             } else {
                 cur.push_byte(c)

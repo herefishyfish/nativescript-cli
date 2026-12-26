@@ -30,7 +30,7 @@ pub fn add_platform(
     ns.core.ports.PackageManager,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
-    let start_ms = ns.platforms.assets.now_ms()
+    let start_ms = ns.fs.now_ms()
     ns.core.progress.ProgressSink.emit(.StageStart {
         stage: "platform-add",
         detail: "Adding custom platform '$platform_name'",
@@ -47,34 +47,16 @@ pub fn add_platform(
     )?
 
     let runtime_pkg = resolve_custom_runtime_package(cfg, platform_name)
-    let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), .None)?
-
-    let pkg_spec = match framework_path {
-        .Some(fp) if !fp.is_empty() => fp.clone()
-        _ => match version {
-            .Some(v) if !v.is_empty() => "$runtime_pkg@$v"
-            _ => runtime_pkg.clone()
-        }
-    }
-
-    ns.core.ports.PackageManager.add_packages(
+    let _ = ns.platforms.driver.shared_add_platform(
         project_dir,
-        pm,
-        [pkg_spec],
-        ns.core.ports.InstallOptions { save_dev: true },
+        platform_name,
+        runtime_pkg,
+        version,
+        framework_path,
+        cfg,
     )?
 
-    let platform_dir = ns.platforms.assets.join_path3(project_dir, cfg.build_path, platform_name)
-    ns.platforms.assets.ensure_dir(platform_dir)?
-
-    // Copy runtime template/framework directory if provided by the custom runtime package.
-    let runtime_dir = ns.platforms.assets.join_path3(project_dir, "node_modules", runtime_pkg)
-    let framework_dir = ns.platforms.assets.join_path(runtime_dir, "framework")
-    if ns.platforms.assets.is_dir(framework_dir) {
-        let _ = ns.platforms.assets.copy_dir_recursive(framework_dir, platform_dir)?
-    }
-
-    let elapsed = ns.platforms.assets.now_ms() - start_ms
+    let elapsed = ns.fs.now_ms() - start_ms
     ns.core.progress.ProgressSink.emit(.StageDone { stage: "platform-add", elapsed_ms: elapsed, ok: true })
 }
 
@@ -86,22 +68,7 @@ pub fn remove_platform(
     ns.core.ports.ConfigLoader,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
-    let cfg = ns.core.ports.ConfigLoader.load_project_config(
-        project_dir,
-        ns.core.config.ConfigEnv {
-            command: .Some("platform remove"),
-            platform: .Some(platform_name.clone()),
-            project_dir: project_dir.clone(),
-        },
-        .None,
-    )?
-    let platform_dir = ns.platforms.assets.join_path3(project_dir, cfg.build_path, platform_name)
-    ns.platforms.assets.remove_tree_if_exists(platform_dir)?
-    ns.core.progress.ProgressSink.emit(.LogLine {
-        source: "platform",
-        level: .Success,
-        text: "Removed custom platform directory $platform_dir",
-    })
+    ns.platforms.driver.shared_remove_platform(project_dir, platform_name, "platform")?
 }
 
 pub fn prepare(
@@ -113,7 +80,7 @@ pub fn prepare(
     ns.core.ports.ConfigLoader,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
-    let start_ms = ns.platforms.assets.now_ms()
+    let start_ms = ns.fs.now_ms()
     ns.core.progress.ProgressSink.emit(.StageStart {
         stage: "prepare",
         detail: "Preparing custom platform '$platform_name'",
@@ -131,36 +98,36 @@ pub fn prepare(
         .None,
     )?
 
-    let platform_dir = ns.platforms.assets.join_path3(req.project_dir, cfg.build_path, platform_name)
-    if !ns.platforms.assets.is_dir(platform_dir) {
-        ns.platforms.assets.ensure_dir(platform_dir)?
+    let platform_dir = ns.platforms.driver.resolve_platform_dir(req.project_dir, cfg.build_path, platform_name)?
+    if !ns.fs.is_dir(platform_dir) {
+        ns.fs.ensure_dir(platform_dir)?
     }
 
     // Sync App_Resources/<platform_name> if present.
-    let res_src = ns.platforms.assets.join_path3(req.project_dir, cfg.app_resources_path, platform_name)
-    if !req.skip_native && ns.platforms.assets.is_dir(res_src) {
-        let res_dst = ns.platforms.assets.join_path(platform_dir, "App_Resources")
-        let _ = ns.platforms.assets.copy_dir_recursive(res_src, res_dst)?
+    let res_src = ns.fs.join_path3(req.project_dir, cfg.app_resources_path, platform_name)
+    if !req.skip_native && ns.fs.is_dir(res_src) {
+        let res_dst = ns.fs.join_path(platform_dir, "App_Resources")
+        let _ = ns.fs.copy_dir_recursive(res_src, res_dst)?
     }
 
     // Project runtime package.json into platforms/<name>/app/package.json.
     let runtime_pkg = resolve_custom_runtime_package(cfg, platform_name)
-    let runtime_pkg_json = ns.platforms.assets.join_path3(req.project_dir, "node_modules/$runtime_pkg", "package.json")
-    let runtime_ver = ns.platforms.assets.read_package_version(runtime_pkg_json) ?? "0.0.0"
+    let runtime_pkg_json = ns.fs.join_path3(req.project_dir, "node_modules/$runtime_pkg", "package.json")
+    let runtime_ver = ns.fs.read_package_version(runtime_pkg_json) ?? "0.0.0"
 
     let projected = ns.core.runtime_pkg.project_runtime_package_json(
         ns.core.runtime_pkg.RuntimeProjectionInput {
-            project_name: if cfg.project_name.is_empty() { ns.platforms.assets.base_name(req.project_dir) } else { cfg.project_name.clone() },
+            project_name: if cfg.project_name.is_empty() { ns.fs.file_basename(req.project_dir) } else { cfg.project_name.clone() },
             config: cfg,
             platform: .Custom(platform_name.clone()),
             runtime_version: runtime_ver,
             release: req.release,
         },
     )?
-    let app_pkg_path = ns.platforms.assets.join_path(platform_dir, "app/package.json")
-    ns.platforms.assets.write_text_ensured(app_pkg_path, projected)?
+    let app_pkg_path = ns.fs.join_path(platform_dir, "app/package.json")
+    ns.fs.write_text_atomic(app_pkg_path, projected)?
 
-    let elapsed = ns.platforms.assets.now_ms() - start_ms
+    let elapsed = ns.fs.now_ms() - start_ms
     ns.core.progress.ProgressSink.emit(.StageDone { stage: "prepare", elapsed_ms: elapsed, ok: true })
     platform_dir
 }
@@ -175,7 +142,7 @@ pub fn build(
     ns.core.ports.ProcessRunner,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
-    let start_ms = ns.platforms.assets.now_ms()
+    let start_ms = ns.fs.now_ms()
     ns.core.progress.ProgressSink.emit(.StageStart {
         stage: "build",
         detail: "Building custom platform '$platform_name'",
@@ -194,10 +161,10 @@ pub fn build(
     )?
 
     let runtime_pkg = resolve_custom_runtime_package(cfg, platform_name)
-    let platform_dir = ns.platforms.assets.join_path3(req.project_dir, cfg.build_path, platform_name)
-    let build_script = ns.platforms.assets.join_path3(req.project_dir, "node_modules/$runtime_pkg", "scripts/build.js")
+    let platform_dir = ns.platforms.driver.resolve_platform_dir(req.project_dir, cfg.build_path, platform_name)?
+    let build_script = ns.fs.join_path3(req.project_dir, "node_modules/$runtime_pkg", "scripts/build.js")
 
-    if ns.platforms.assets.is_file(build_script) {
+    if ns.fs.is_file(build_script) {
         let args: Vec<str> = [build_script, "--project-dir", req.project_dir.clone(), "--platform-dir", platform_dir.clone()]
         if req.release {
             args.push("--release")
@@ -209,7 +176,7 @@ pub fn build(
             stream_tag: .Some(platform_name.clone()),
         })?
         if code != 0 {
-            let elapsed = ns.platforms.assets.now_ms() - start_ms
+            let elapsed = ns.fs.now_ms() - start_ms
             ns.core.progress.ProgressSink.emit(.StageDone { stage: "build", elapsed_ms: elapsed, ok: false })
             fail ns.core.error.CliError.new(
                 .BuildFailed,
@@ -226,7 +193,7 @@ pub fn build(
     }
 
     let mode: ns.core.model.BuildMode = if req.release { .Release } else { .Debug }
-    let elapsed = ns.platforms.assets.now_ms() - start_ms
+    let elapsed = ns.fs.now_ms() - start_ms
     ns.core.progress.ProgressSink.emit(.StageDone { stage: "build", elapsed_ms: elapsed, ok: true })
     ns.core.progress.ProgressSink.emit(.Artifact { platform: platform_name.clone(), path: platform_dir.clone() })
     ns.core.ports.BuildResult {

@@ -1,5 +1,14 @@
 namespace ns.platforms.apple
 
+@derive(Eq, Show, std.Json)
+priv struct AppleEmbedManifest {
+    pub platform: str
+    @std.Json(rename: "hostProjectPath")
+    pub host_project_path: str
+    @std.Json(rename: "hostProjectModuleName")
+    pub host_project_module_name: str
+}
+
 /// Unified Apple target metadata table eliminating duplicated iOS/visionOS/tvOS conditionals.
 @derive(Eq, Show)
 pub struct AppleTargetSpec {
@@ -60,38 +69,17 @@ pub fn ensure_macos(action: str) fails { ns.core.error.CliError } {
     }
 }
 
-priv fn apple_cfg_for(
-    cfg: ns.core.config.NativeScriptConfig,
-    platform: ns.core.model.PlatformKind,
-) -> ns.core.config.ApplePlatformConfig {
-    match platform {
-        .VisionOs => cfg.visionos.clone()
-        .Tvos => cfg.tvos.clone()
-        _ => cfg.ios.clone()
-    }
-}
-
-priv fn runtime_pkg_for_apple(
-    cfg: ns.core.config.NativeScriptConfig,
-    spec: AppleTargetSpec,
-) -> str {
-    let acfg = apple_cfg_for(cfg, spec.platform)
-    match acfg.runtime_package_name {
-        .Some(rp) if !rp.trim().is_empty() => rp.trim()
-        _ => spec.default_runtime_pkg.clone()
-    }
-}
-
-/// Builds a CocoaPods `Podfile` merging project and plugin pod declarations.
+/// Builds a CocoaPods `Podfile` merging project and plugin pod declarations, escaping `project_name`.
 pub fn render_podfile(
     spec: AppleTargetSpec,
     project_name: str,
     plugin_podfile_snippets: Vec<str>,
     override_pods: bool,
 ) -> str {
+    let safe_name = ns.core.escape_single_quoted_js(project_name)
     let b = std.bytes.Bytes.new()
     b.push_str("use_frameworks!\n\n")
-    b.push_str("target '${project_name}' do\n")
+    b.push_str("target '$safe_name' do\n")
     b.push_str("  platform :${spec.podfile_platform}, '${spec.default_deployment_target}'\n")
     if override_pods {
         b.push_str("  # overridePods enabled\n")
@@ -111,6 +99,58 @@ pub fn render_podfile(
     b.to_str() ?? ""
 }
 
+/// Renders an XML `ExportOptions.plist` for `xcodebuild -exportArchive` (App Store IPA export).
+pub fn render_export_options_plist(req: ns.core.ports.BuildRequest, app_id: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    b.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    b.push_str("<plist version=\"1.0\">\n<dict>\n")
+    b.push_str("  <key>method</key>\n  <string>app-store</string>\n")
+    if req.team_id is .Some(tid) && !tid.trim().is_empty() {
+        let safe_tid = ns.core.escape_xml_text(tid.trim())
+        b.push_str("  <key>teamID</key>\n  <string>$safe_tid</string>\n")
+    }
+    if req.provision is .Some(prov) && !prov.trim().is_empty() {
+        let safe_prov = ns.core.escape_xml_text(prov.trim())
+        let safe_id = ns.core.escape_xml_text(if app_id.trim().is_empty() { "org.nativescript.app" } else { app_id.trim() })
+        b.push_str("  <key>signingStyle</key>\n  <string>manual</string>\n")
+        b.push_str("  <key>provisioningProfiles</key>\n  <dict>\n")
+        b.push_str("    <key>$safe_id</key>\n    <string>$safe_prov</string>\n")
+        b.push_str("  </dict>\n")
+    }
+    b.push_str("</dict>\n</plist>\n")
+    b.to_str() ?? ""
+}
+
+/// Builds the `xcodebuild -exportArchive` argument list for exporting an `.xcarchive` to an `.ipa`.
+pub fn build_export_archive_args(
+    archive_path: str,
+    export_dir: str,
+    export_options_plist: str,
+) -> Vec<str> {
+    [
+        "-exportArchive",
+        "-archivePath",
+        archive_path.clone(),
+        "-exportPath",
+        export_dir.clone(),
+        "-exportOptionsPlist",
+        export_options_plist.clone(),
+    ]
+}
+
+/// Copies an Apple build artifact to `dest`, supporting both `.app` directory bundles and `.ipa` files.
+pub fn copy_apple_artifact(
+    artifact: str,
+    dest: str,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if ns.fs.is_dir(artifact) {
+        let _ = ns.fs.copy_dir_recursive(artifact, dest)?
+    } else if ns.fs.is_file(artifact) {
+        ns.fs.copy_file_ensured(artifact, dest)?
+    }
+}
+
 /// Builds the exact `xcodebuild` argument list (exported for cross-platform unit tests).
 pub fn build_xcodebuild_args(
     req: ns.core.ports.BuildRequest,
@@ -122,10 +162,10 @@ pub fn build_xcodebuild_args(
     let args: Vec<str> = []
     if use_workspace {
         args.push("-workspace")
-        args.push(ns.platforms.assets.join_path(platform_dir, "$project_name.xcworkspace"))
+        args.push(ns.fs.join_path(platform_dir, "$project_name.xcworkspace"))
     } else {
         args.push("-project")
-        args.push(ns.platforms.assets.join_path(platform_dir, "$project_name.xcodeproj"))
+        args.push(ns.fs.join_path(platform_dir, "$project_name.xcodeproj"))
     }
 
     args.push("-scheme")
@@ -142,7 +182,7 @@ pub fn build_xcodebuild_args(
     args.push("-sdk")
     args.push(sdk)
 
-    let derived = ns.platforms.assets.join_path(platform_dir, "build")
+    let derived = ns.fs.join_path(platform_dir, "build")
     args.push("-derivedDataPath")
     args.push(derived)
 
@@ -157,7 +197,7 @@ pub fn build_xcodebuild_args(
         args.push("clean")
     }
     if req.for_appstore {
-        let archive_path = ns.platforms.assets.join_path(platform_dir, "build/$project_name.xcarchive")
+        let archive_path = ns.fs.join_path(platform_dir, "build/$project_name.xcarchive")
         args.push("-archivePath")
         args.push(archive_path)
         args.push("archive")
@@ -183,7 +223,7 @@ pub fn add_platform(
     let spec = target_spec(platform)?
     ensure_macos("Adding ${spec.platform_dir_name} platform")?
 
-    let start_ms = ns.platforms.assets.now_ms()
+    let start_ms = ns.fs.now_ms()
     ns.core.progress.ProgressSink.emit(.StageStart {
         stage: "platform-add",
         detail: "Adding Apple platform (${spec.platform_dir_name})",
@@ -199,32 +239,17 @@ pub fn add_platform(
         .None,
     )?
 
-    let runtime_pkg = runtime_pkg_for_apple(cfg, spec)
-    let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), .None)?
-    let pkg_spec = match framework_path {
-        .Some(fp) if !fp.trim().is_empty() => fp.trim()
-        _ => match version {
-            .Some(v) if !v.trim().is_empty() => "$runtime_pkg@${v.trim()}"
-            _ => runtime_pkg.clone()
-        }
-    }
-
-    ns.core.ports.PackageManager.add_packages(
+    let runtime_pkg = cfg.runtime_package(spec.platform)
+    let _ = ns.platforms.driver.shared_add_platform(
         project_dir,
-        pm,
-        [pkg_spec],
-        ns.core.ports.InstallOptions { save_dev: true },
+        spec.platform_dir_name,
+        runtime_pkg,
+        version,
+        framework_path,
+        cfg,
     )?
 
-    let plat_dir = ns.platforms.assets.join_path3(project_dir, cfg.build_path, spec.platform_dir_name)
-    ns.platforms.assets.ensure_dir(plat_dir)?
-
-    let framework_src = ns.platforms.assets.join_path3(project_dir, "node_modules/$runtime_pkg", "framework")
-    if ns.platforms.assets.is_dir(framework_src) {
-        let _ = ns.platforms.assets.copy_dir_recursive(framework_src, plat_dir)?
-    }
-
-    let elapsed = ns.platforms.assets.now_ms() - start_ms
+    let elapsed = ns.fs.now_ms() - start_ms
     ns.core.progress.ProgressSink.emit(.StageDone { stage: "platform-add", elapsed_ms: elapsed, ok: true })
 }
 
@@ -237,22 +262,7 @@ pub fn remove_platform(
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
     let spec = target_spec(platform)?
-    let cfg = ns.core.ports.ConfigLoader.load_project_config(
-        project_dir,
-        ns.core.config.ConfigEnv {
-            command: .Some("platform remove"),
-            platform: .Some(spec.platform_dir_name.clone()),
-            project_dir: project_dir.clone(),
-        },
-        .None,
-    )?
-    let plat_dir = ns.platforms.assets.join_path3(project_dir, cfg.build_path, spec.platform_dir_name)
-    ns.platforms.assets.remove_tree_if_exists(plat_dir)?
-    ns.core.progress.ProgressSink.emit(.LogLine {
-        source: spec.platform_dir_name,
-        level: .Success,
-        text: "Removed platform directory $plat_dir",
-    })
+    ns.platforms.driver.shared_remove_platform(project_dir, spec.platform_dir_name, spec.platform_dir_name)?
 }
 
 pub fn update_platform(
@@ -303,7 +313,7 @@ pub fn prepare(
     let spec = target_spec(req.platform)?
     ensure_macos("Preparing ${spec.platform_dir_name} project")?
 
-    let start_ms = ns.platforms.assets.now_ms()
+    let start_ms = ns.fs.now_ms()
     ns.core.progress.ProgressSink.emit(.StageStart {
         stage: "prepare-${spec.platform_dir_name}",
         detail: "Preparing Apple platform (${spec.platform_dir_name})",
@@ -321,8 +331,8 @@ pub fn prepare(
         .None,
     )?
 
-    let plat_dir = ns.platforms.assets.join_path3(req.project_dir, cfg.build_path, spec.platform_dir_name)
-    if !ns.platforms.assets.is_dir(plat_dir) {
+    let plat_dir = ns.platforms.driver.resolve_platform_dir(req.project_dir, cfg.build_path, spec.platform_dir_name)?
+    if !ns.fs.is_dir(plat_dir) {
         fail ns.core.error.CliError.new(
             .PlatformNotInstalled,
             "NS_APPLE_NOT_INSTALLED",
@@ -331,22 +341,22 @@ pub fn prepare(
     }
 
     let proj_name = if cfg.project_name.is_empty() {
-        ns.platforms.assets.base_name(req.project_dir)
+        ns.fs.file_basename(req.project_dir)
     } else {
         cfg.project_name.clone()
     }
 
     // 1. Sync App_Resources/<iOS|visionOS|tvOS>.
-    let res_src = ns.platforms.assets.join_path3(req.project_dir, cfg.app_resources_path, spec.app_resources_subdir)
-    if !req.skip_native && ns.platforms.assets.is_dir(res_src) {
-        let res_dst = ns.platforms.assets.join_path3(plat_dir, proj_name, "Resources")
-        let _ = ns.platforms.assets.copy_dir_recursive(res_src, res_dst)?
+    let res_src = ns.fs.join_path3(req.project_dir, cfg.app_resources_path, spec.app_resources_subdir)
+    if !req.skip_native && ns.fs.is_dir(res_src) {
+        let res_dst = ns.fs.join_path3(plat_dir, proj_name, "Resources")
+        let _ = ns.fs.copy_dir_recursive(res_src, res_dst)?
     }
 
     // 2. Project runtime app/package.json.
-    let runtime_pkg = runtime_pkg_for_apple(cfg, spec)
-    let runtime_ver = ns.platforms.assets.read_package_version(
-        ns.platforms.assets.join_path3(req.project_dir, "node_modules/$runtime_pkg", "package.json"),
+    let runtime_pkg = cfg.runtime_package(spec.platform)
+    let runtime_ver = ns.fs.read_package_version(
+        ns.fs.join_path3(req.project_dir, "node_modules/$runtime_pkg", "package.json"),
     ) ?? "9.0.0"
 
     let runtime_pkg_content = ns.core.runtime_pkg.project_runtime_package_json(
@@ -358,32 +368,26 @@ pub fn prepare(
             release: req.release,
         },
     )?
-    let app_pkg_path = ns.platforms.assets.join_path3(plat_dir, proj_name, "app/package.json")
-    ns.platforms.assets.write_text_ensured(app_pkg_path, runtime_pkg_content)?
+    let app_pkg_path = ns.fs.join_path3(plat_dir, proj_name, "app/package.json")
+    ns.fs.write_text_atomic(app_pkg_path, runtime_pkg_content)?
 
-    // 3. Collect plugin Podfiles and run `pod install` when CocoaPods dependencies exist.
+    // 3. Collect plugin Podfiles (already ordered/filtered by `ProjectScanner.scan_plugins`).
     let scan_report = ns.core.ports.ProjectScanner.scan_plugins(req.project_dir, cfg)?
-    let graph = ns.core.plugins.resolve_plugin_graph(
-        scan_report.included,
-        cfg.native_dependencies,
-        cfg.ignored_native_dependencies,
-    )
-
     let pod_snippets: Vec<str> = []
-    let app_podfile = ns.platforms.assets.join_path(res_src, "Podfile")
-    if ns.platforms.assets.read_text_opt(app_podfile) is .Some(txt) {
+    let app_podfile = ns.fs.join_path(res_src, "Podfile")
+    if ns.fs.read_text_opt(app_podfile) is .Some(txt) {
         pod_snippets.push(txt)
     }
-    for p in graph.ordered {
-        let plugin_pod = ns.platforms.assets.join_path3(p.package_dir, "platforms", "${spec.platform_dir_name}/Podfile")
-        if ns.platforms.assets.read_text_opt(plugin_pod) is .Some(txt) {
+    for p in scan_report.included {
+        let plugin_pod = ns.fs.join_path3(p.package_dir, "platforms", "${spec.platform_dir_name}/Podfile")
+        if ns.fs.read_text_opt(plugin_pod) is .Some(txt) {
             pod_snippets.push(txt)
         }
     }
 
     if !req.skip_native && !pod_snippets.is_empty() {
         let podfile_text = render_podfile(spec, proj_name, pod_snippets, cfg.override_pods ?? false)
-        ns.platforms.assets.write_text_ensured(ns.platforms.assets.join_path(plat_dir, "Podfile"), podfile_text)?
+        ns.fs.write_text_atomic(ns.fs.join_path(plat_dir, "Podfile"), podfile_text)?
         let pod_code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
             program: "pod",
             args: ["install"],
@@ -396,11 +400,11 @@ pub fn prepare(
     }
 
     // 4. Resolve SwiftPM packages when configured in `SPMPackages`.
-    let acfg = apple_cfg_for(cfg, req.platform)
+    let acfg = cfg.apple_config(req.platform)
     if !req.skip_native && !acfg.spm_packages.is_empty() {
         let spm_manifest = std.json.encode(acfg.spm_packages)
-        ns.platforms.assets.write_text_ensured(
-            ns.platforms.assets.join_path(plat_dir, "spm-packages.json"),
+        ns.fs.write_text_atomic(
+            ns.fs.join_path(plat_dir, "spm-packages.json"),
             std.json.format_pretty(spm_manifest) ?? spm_manifest,
         )?
         let spm_code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
@@ -414,7 +418,7 @@ pub fn prepare(
         }
     }
 
-    let elapsed = ns.platforms.assets.now_ms() - start_ms
+    let elapsed = ns.fs.now_ms() - start_ms
     ns.core.progress.ProgressSink.emit(.StageDone {
         stage: "prepare-${spec.platform_dir_name}",
         elapsed_ms: elapsed,
@@ -435,7 +439,7 @@ pub fn build(
     let spec = target_spec(req.platform)?
     ensure_macos("Building ${spec.platform_dir_name} application")?
 
-    let start_ms = ns.platforms.assets.now_ms()
+    let start_ms = ns.fs.now_ms()
     ns.core.progress.ProgressSink.emit(.StageStart {
         stage: "build-${spec.platform_dir_name}",
         detail: "Running xcodebuild for ${spec.platform_dir_name}",
@@ -453,8 +457,8 @@ pub fn build(
         .None,
     )?
 
-    let plat_dir = ns.platforms.assets.join_path3(req.project_dir, cfg.build_path, spec.platform_dir_name)
-    if !ns.platforms.assets.is_dir(plat_dir) {
+    let plat_dir = ns.platforms.driver.resolve_platform_dir(req.project_dir, cfg.build_path, spec.platform_dir_name)?
+    if !ns.fs.is_dir(plat_dir) {
         fail ns.core.error.CliError.new(
             .PlatformNotInstalled,
             "NS_APPLE_NOT_INSTALLED",
@@ -463,11 +467,11 @@ pub fn build(
     }
 
     let proj_name = if cfg.project_name.is_empty() {
-        ns.platforms.assets.base_name(req.project_dir)
+        ns.fs.file_basename(req.project_dir)
     } else {
         cfg.project_name.clone()
     }
-    let use_workspace = ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, "$proj_name.xcworkspace"))
+    let use_workspace = ns.fs.path_exists(ns.fs.join_path(plat_dir, "$proj_name.xcworkspace"))
     let args = build_xcodebuild_args(req, spec, proj_name, plat_dir, use_workspace)
 
     let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
@@ -478,7 +482,7 @@ pub fn build(
     })?
 
     if code != 0 {
-        let elapsed = ns.platforms.assets.now_ms() - start_ms
+        let elapsed = ns.fs.now_ms() - start_ms
         ns.core.progress.ProgressSink.emit(.StageDone {
             stage: "build-${spec.platform_dir_name}",
             elapsed_ms: elapsed,
@@ -493,25 +497,49 @@ pub fn build(
 
     let cfg_dir = if req.release { "Release" } else { "Debug" }
     let sdk_dir = if req.for_device || req.for_appstore { spec.device_sdk } else { spec.simulator_sdk }
-    let artifact = if req.for_appstore {
-        ns.platforms.assets.join_path(plat_dir, "build/$proj_name.ipa")
+    let artifact: str = if req.for_appstore {
+        let archive_path = ns.fs.join_path(plat_dir, "build/$proj_name.xcarchive")
+        let export_dir = ns.fs.join_path(plat_dir, "build/export")
+        let export_plist_path = ns.fs.join_path(plat_dir, "build/ExportOptions.plist")
+        let app_id = ns.core.config.effective_app_id(cfg, req.platform)
+        ns.fs.write_text_atomic(export_plist_path, render_export_options_plist(req, app_id))?
+        ns.fs.ensure_dir(export_dir)?
+
+        let export_code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
+            program: "xcodebuild",
+            args: build_export_archive_args(archive_path, export_dir, export_plist_path),
+            cwd: .Some(plat_dir.clone()),
+            stream_tag: .Some("xcodebuild"),
+        })?
+        if export_code != 0 {
+            let elapsed = ns.fs.now_ms() - start_ms
+            ns.core.progress.ProgressSink.emit(.StageDone {
+                stage: "build-${spec.platform_dir_name}",
+                elapsed_ms: elapsed,
+                ok: false,
+            })
+            fail ns.core.error.CliError.new(
+                .BuildFailed,
+                "NS_XCODEBUILD_EXPORT_FAILED",
+                "xcodebuild -exportArchive failed with exit code $export_code",
+            )
+        }
+        ns.fs.join_path(export_dir, "$proj_name.ipa")
     } else {
-        ns.platforms.assets.join_path(plat_dir, "build/Build/Products/$cfg_dir-$sdk_dir/$proj_name.app")
+        ns.fs.join_path(plat_dir, "build/Build/Products/$cfg_dir-$sdk_dir/$proj_name.app")
     }
 
     let final_artifact = match req.copy_to {
         .Some(dest) if !dest.trim().is_empty() => {
             let clean = dest.trim()
-            if ns.platforms.assets.is_file(artifact) {
-                ns.platforms.assets.copy_file_ensured(artifact, clean)?
-            }
+            copy_apple_artifact(artifact, clean)?
             clean
         }
         _ => artifact
     }
 
     let mode: ns.core.model.BuildMode = if req.release { .Release } else { .Debug }
-    let elapsed = ns.platforms.assets.now_ms() - start_ms
+    let elapsed = ns.fs.now_ms() - start_ms
     ns.core.progress.ProgressSink.emit(.StageDone {
         stage: "build-${spec.platform_dir_name}",
         elapsed_ms: elapsed,
@@ -545,17 +573,17 @@ pub fn open_ide(
         ns.core.config.ConfigEnv { command: .Some("open"), platform: .Some(spec.platform_dir_name.clone()), project_dir: project_dir.clone() },
         .None,
     )?
-    let plat_dir = ns.platforms.assets.join_path3(project_dir, cfg.build_path, spec.platform_dir_name)
+    let plat_dir = ns.platforms.driver.resolve_platform_dir(project_dir, cfg.build_path, spec.platform_dir_name)?
     let proj_name = if cfg.project_name.is_empty() {
-        ns.platforms.assets.base_name(project_dir)
+        ns.fs.file_basename(project_dir)
     } else {
         cfg.project_name.clone()
     }
-    let workspace = ns.platforms.assets.join_path(plat_dir, "$proj_name.xcworkspace")
-    let target = if ns.platforms.assets.path_exists(workspace) {
+    let workspace = ns.fs.join_path(plat_dir, "$proj_name.xcworkspace")
+    let target = if ns.fs.path_exists(workspace) {
         workspace
     } else {
-        ns.platforms.assets.join_path(plat_dir, "$proj_name.xcodeproj")
+        ns.fs.join_path(plat_dir, "$proj_name.xcodeproj")
     }
     let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
         program: "open",
@@ -582,12 +610,12 @@ pub fn generate_typings(
     let spec = target_spec(platform)?
     ensure_macos("Generating ${spec.platform_dir_name} typings")?
 
-    let start_ms = ns.platforms.assets.now_ms()
+    let start_ms = ns.fs.now_ms()
     let out_dir = match copy_to {
         .Some(c) if !c.trim().is_empty() => c.trim()
-        _ => ns.platforms.assets.join_path(project_dir, "typings/${spec.platform_dir_name}")
+        _ => ns.fs.join_path(project_dir, "typings/${spec.platform_dir_name}")
     }
-    ns.platforms.assets.ensure_dir(out_dir)?
+    ns.fs.ensure_dir(out_dir)?
 
     let env: Map<str, str> = Map.new()
     env.insert("TNS_TYPESCRIPT_DECLARATIONS_PATH", out_dir.clone())
@@ -602,7 +630,7 @@ pub fn generate_typings(
         env,
         stream_tag: .Some("typings"),
     })?
-    let elapsed = ns.platforms.assets.now_ms() - start_ms
+    let elapsed = ns.fs.now_ms() - start_ms
     ns.core.progress.ProgressSink.emit(.StageDone {
         stage: "typings-${spec.platform_dir_name}",
         elapsed_ms: elapsed,
@@ -632,14 +660,18 @@ pub fn embed(
         ns.core.config.ConfigEnv { command: .Some("embed"), platform: .Some(spec.platform_dir_name.clone()), project_dir: project_dir.clone() },
         .None,
     )?
-    let plat_dir = ns.platforms.assets.join_path3(project_dir, cfg.build_path, spec.platform_dir_name)
-    ns.platforms.assets.ensure_dir(plat_dir)?
+    let plat_dir = ns.platforms.driver.resolve_platform_dir(project_dir, cfg.build_path, spec.platform_dir_name)?
+    ns.fs.ensure_dir(plat_dir)?
 
     let mod_name = if host_module.trim().is_empty() { "NativeScriptEmbed" } else { host_module.trim() }
-    let manifest = "{\"platform\":${std.json.encode(spec.platform_dir_name)},\"hostProjectPath\":${std.json.encode(host_path)},\"hostProjectModuleName\":${std.json.encode(mod_name)}}"
-    ns.platforms.assets.write_text_ensured(
-        ns.platforms.assets.join_path(plat_dir, "embed-config.json"),
-        std.json.format_pretty(manifest) ?? manifest,
+    let raw = std.json.encode(AppleEmbedManifest {
+        platform: spec.platform_dir_name.clone(),
+        host_project_path: host_path.clone(),
+        host_project_module_name: mod_name.clone(),
+    })
+    ns.fs.write_text_atomic(
+        ns.fs.join_path(plat_dir, "embed-config.json"),
+        std.json.format_pretty(raw) ?? raw,
     )?
     ns.core.progress.ProgressSink.emit(.LogLine {
         source: spec.platform_dir_name,

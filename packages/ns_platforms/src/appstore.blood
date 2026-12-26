@@ -1,5 +1,8 @@
 namespace ns.platforms.appstore
 
+pub const APPLE_PASSWORD_ENV: str = "NS_APPLE_PASSWORD"
+pub const APPLE_SESSION_ENV: str = "NS_APPLE_SESSION_TOKEN"
+
 priv fn require_macos(action: str) fails { ns.core.error.CliError } {
     if !(std.os.target() is .MacOs) {
         fail ns.core.error.unsupported_on_host_os(action, "macOS")
@@ -17,6 +20,45 @@ pub fn parse_appstore_apps_output(output: str) -> Vec<str> {
         apps.push(trimmed)
     }
     apps
+}
+
+/// Builds a `ProcessSpec` for `xcrun altool`, passing secrets via environment variables
+/// (`@env:NS_APPLE_PASSWORD` / `@env:NS_APPLE_SESSION_TOKEN`) rather than plaintext CLI argv.
+pub fn build_altool_spec(
+    subcommand: str,
+    extra_args: Vec<str>,
+    apple_id: Option<str>,
+    password: Option<str>,
+    session_b64: Option<str>,
+    stream_tag: Option<str>,
+) -> ns.core.ports.ProcessSpec {
+    let args: Vec<str> = ["altool", subcommand.clone()]
+    for a in extra_args {
+        args.push(a.clone())
+    }
+    let env: Map<str, str> = Map.new()
+
+    if apple_id is .Some(u) && !u.trim().is_empty() {
+        args.push("-u")
+        args.push(u.trim())
+    }
+    if password is .Some(p) && !p.trim().is_empty() {
+        args.push("-p")
+        args.push("@env:$APPLE_PASSWORD_ENV")
+        env.insert(APPLE_PASSWORD_ENV.clone(), p.trim())
+    }
+    if session_b64 is .Some(s) && !s.trim().is_empty() {
+        args.push("--session-token")
+        args.push("@env:$APPLE_SESSION_ENV")
+        env.insert(APPLE_SESSION_ENV.clone(), s.trim())
+    }
+
+    ns.core.ports.ProcessSpec {
+        program: "xcrun",
+        args,
+        env,
+        stream_tag: stream_tag.clone(),
+    }
 }
 
 pub layer AppStoreService.Live: ns.core.ports.AppStoreService
@@ -42,10 +84,8 @@ pub layer AppStoreService.Live: ns.core.ports.AppStoreService
             fail ns.core.error.usage("Apple ID and app-specific password must not be empty.")
         }
 
-        let out = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
-            program: "xcrun",
-            args: ["altool", "--list-providers", "-u", user.clone(), "-p", pass.clone()],
-        })?
+        let spec = build_altool_spec("--list-providers", [], .Some(user.clone()), .Some(pass.clone()), .None, .None)
+        let out = ns.core.ports.ProcessRunner.run(spec)?
         let summary = out.stdout.trim()
         if summary.is_empty() {
             "Authenticated as $user"
@@ -60,23 +100,15 @@ pub layer AppStoreService.Live: ns.core.ports.AppStoreService
         session_b64: Option<str>,
     ) -> Vec<str> fails { ns.core.error.CliError } {
         require_macos("Listing App Store applications")?
-        let args: Vec<str> = ["altool", "--list-apps", "--output-format", "normal"]
-        if apple_id is .Some(u) && !u.trim().is_empty() {
-            args.push("-u")
-            args.push(u.clone())
-        }
-        if password is .Some(p) && !p.trim().is_empty() {
-            args.push("-p")
-            args.push(p.clone())
-        }
-        if session_b64 is .Some(s) && !s.trim().is_empty() {
-            args.push("--session-token")
-            args.push(s.clone())
-        }
-        let out = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
-            program: "xcrun",
-            args,
-        })?
+        let spec = build_altool_spec(
+            "--list-apps",
+            ["--output-format", "normal"],
+            apple_id,
+            password,
+            session_b64,
+            .None,
+        )
+        let out = ns.core.ports.ProcessRunner.run(spec)?
         parse_appstore_apps_output(out.stdout)
     }
 
@@ -87,7 +119,7 @@ pub layer AppStoreService.Live: ns.core.ports.AppStoreService
         session_b64: Option<str>,
     ) fails { ns.core.error.CliError } {
         require_macos("Uploading IPA to App Store Connect")?
-        if ipa_path.trim().is_empty() || !ns.platforms.assets.is_file(ipa_path) {
+        if ipa_path.trim().is_empty() || !ns.fs.is_file(ipa_path) {
             fail ns.core.error.CliError.new(
                 .Io,
                 "NS_IPA_MISSING",
@@ -95,32 +127,22 @@ pub layer AppStoreService.Live: ns.core.ports.AppStoreService
             )
         }
 
-        let start_ms = ns.platforms.assets.now_ms()
+        let start_ms = ns.fs.now_ms()
         ns.core.progress.ProgressSink.emit(.StageStart {
             stage: "appstore-upload",
             detail: "Uploading $ipa_path via xcrun altool",
         })
 
-        let args: Vec<str> = ["altool", "--upload-app", "-f", ipa_path.clone(), "-t", "ios"]
-        if apple_id is .Some(u) && !u.trim().is_empty() {
-            args.push("-u")
-            args.push(u.clone())
-        }
-        if app_specific_password is .Some(p) && !p.trim().is_empty() {
-            args.push("-p")
-            args.push(p.clone())
-        }
-        if session_b64 is .Some(s) && !s.trim().is_empty() {
-            args.push("--session-token")
-            args.push(s.clone())
-        }
-
-        let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
-            program: "xcrun",
-            args,
-            stream_tag: .Some("altool"),
-        })?
-        let elapsed = ns.platforms.assets.now_ms() - start_ms
+        let spec = build_altool_spec(
+            "--upload-app",
+            ["-f", ipa_path.clone(), "-t", "ios"],
+            apple_id,
+            app_specific_password,
+            session_b64,
+            .Some("altool"),
+        )
+        let code = ns.core.ports.ProcessRunner.run_streaming(spec)?
+        let elapsed = ns.fs.now_ms() - start_ms
         ns.core.progress.ProgressSink.emit(.StageDone {
             stage: "appstore-upload",
             elapsed_ms: elapsed,

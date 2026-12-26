@@ -301,6 +301,7 @@ priv fn run_with_live_layers(
     std.sys.Process,
     std.sys.Net,
     std.sys.Clock,
+    std.sys.Random,
     terminal.HostSys,
     terminal.TermWakeCtlSys,
     std.os.Libc,
@@ -363,6 +364,7 @@ pub fn main() -> u8 needs {
     std.sys.Process,
     std.sys.Net,
     std.sys.Clock,
+    std.sys.Random,
 } {
     let raw_args = std.os.args()
     let pre = extract_global_options(raw_args)

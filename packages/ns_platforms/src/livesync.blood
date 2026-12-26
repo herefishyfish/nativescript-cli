@@ -1,0 +1,98 @@
+namespace ns.platforms.devices
+
+/// Android LiveSync binary socket protocol operation codes (matching legacy NativeScript runtime).
+pub const LIVESYNC_OP_DELETE: u8 = 7u8
+pub const LIVESYNC_OP_CREATE: u8 = 8u8
+pub const LIVESYNC_OP_DO_SYNC: u8 = 9u8
+
+priv fn push_len_prefixed_field(mut b: std.bytes.Bytes, payload: [u8]) {
+    let len_str = "${payload.len()}"
+    let len_digits_len = len_str.len().to_u8()
+    b.push_byte(len_digits_len)
+    b.push_str(len_str)
+    b.push_bytes(payload)
+}
+
+priv fn append_md5_trailer(mut b: std.bytes.Bytes) {
+    let digest = std.crypto.md5(b.view_of())
+    b.push_bytes(digest)
+}
+
+/// Encodes an Android LiveSync DELETE (op 7) binary TCP frame with 16-byte MD5 trailer.
+pub fn encode_livesync_delete_frame(rel_path: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(LIVESYNC_OP_DELETE)
+    push_len_prefixed_field(mut b, std.bytes.of_str(rel_path))
+    append_md5_trailer(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes an Android LiveSync CREATE/UPDATE (op 8) binary TCP frame with 16-byte MD5 trailer.
+pub fn encode_livesync_create_frame(rel_path: str, content: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(LIVESYNC_OP_CREATE)
+    push_len_prefixed_field(mut b, std.bytes.of_str(rel_path))
+    push_len_prefixed_field(mut b, content)
+    append_md5_trailer(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes an Android LiveSync DO_SYNC (op 9) binary TCP frame with 16-byte MD5 trailer.
+pub fn encode_livesync_sync_frame(operation_uid: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(LIVESYNC_OP_DO_SYNC)
+    b.push_str(operation_uid)
+    append_md5_trailer(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Verifies the trailing 16-byte MD5 digest of an Android LiveSync binary frame.
+pub fn verify_livesync_frame_md5(frame: [u8]) -> bool {
+    if frame.len() < 17 {
+        return false
+    }
+    let body_len = frame.len() - 16
+    let expected = std.crypto.md5(frame[0..body_len])
+    for i in 0..16u64 {
+        if frame[body_len + i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Sends a LiveSync binary frame over TCP loopback to `127.0.0.1:<port>` and reads the device response.
+pub fn send_livesync_frame(port: u16, frame: [u8]) -> Vec<u8> needs { std.sys.Net } fails { ns.core.error.CliError } {
+    let sock = try {
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
+            .DeviceActionFailed,
+            "NS_LIVESYNC_CONNECT",
+            "Failed to connect to Android LiveSync socket on localhost:$port: ${ns.fs.io_kind_label(kind)}",
+        )
+    }
+    defer std.sys.Net.close_quiet(move sock)
+
+    try {
+        std.sys.Net.send(sock, frame)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
+            .DeviceActionFailed,
+            "NS_LIVESYNC_SEND",
+            "Failed to send LiveSync frame on localhost:$port: ${ns.fs.io_kind_label(kind)}",
+        )
+    }
+
+    let resp = std.bytes.Bytes.new()
+    let _ = try {
+        std.sys.Net.recv(sock, mut resp)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
+            .DeviceActionFailed,
+            "NS_LIVESYNC_RECV",
+            "Failed to read LiveSync response on localhost:$port: ${ns.fs.io_kind_label(kind)}",
+        )
+    }
+    std.bytes.Bytes.into_vec(move resp)
+}

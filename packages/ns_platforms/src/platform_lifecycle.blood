@@ -1,0 +1,83 @@
+namespace ns.platforms.driver
+
+/// Resolves `<project_dir>/<build_path>/<platform_dir_name>` while enforcing strict containment
+/// inside `project_dir` (rejecting absolute paths, drive prefixes, `..` traversal, and root itself).
+pub fn resolve_platform_dir(
+    project_dir: str,
+    build_path: str,
+    platform_dir_name: str,
+) -> str fails { ns.core.error.CliError } {
+    let safe_plat = ns.fs.validate_single_segment(platform_dir_name, true)?
+    let build_root = ns.fs.resolve_contained_descendant(project_dir, build_path)?
+    ns.fs.resolve_contained_descendant(build_root, safe_plat)?
+}
+
+/// Shared platform installation lifecycle across Android, Apple (iOS/visionOS/tvOS), and Custom platforms.
+/// Installs the runtime package, creates the contained platform directory, and copies `framework/` if present.
+pub fn shared_add_platform(
+    project_dir: str,
+    platform_dir_name: str,
+    runtime_pkg: str,
+    version: Option<str>,
+    framework_path: Option<str>,
+    cfg: ns.core.config.NativeScriptConfig,
+) -> str needs {
+    std.sys.Fs,
+    ns.core.ports.PackageManager,
+} fails { ns.core.error.CliError } {
+    let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), .None)?
+    let pkg_spec = match framework_path {
+        .Some(fp) if !fp.trim().is_empty() => fp.trim()
+        _ => match version {
+            .Some(v) if !v.trim().is_empty() => "$runtime_pkg@${v.trim()}"
+            _ => runtime_pkg.clone()
+        }
+    }
+
+    ns.core.ports.PackageManager.add_packages(
+        project_dir,
+        pm,
+        [pkg_spec],
+        ns.core.ports.InstallOptions { save_dev: true },
+    )?
+
+    let platform_dir = resolve_platform_dir(project_dir, cfg.build_path, platform_dir_name)?
+    ns.fs.ensure_dir(platform_dir)?
+
+    let framework_src = ns.fs.join_path3(project_dir, "node_modules/$runtime_pkg", "framework")
+    if ns.fs.is_dir(framework_src) {
+        let _ = ns.fs.copy_dir_recursive(framework_src, platform_dir)?
+    }
+
+    platform_dir
+}
+
+/// Shared platform removal lifecycle across Android, Apple, and Custom platforms.
+/// Enforces `ns.fs.resolve_contained_descendant` on `cfg.build_path` and `platform_dir_name`
+/// before calling `ns.fs.remove_tree_if_exists`.
+pub fn shared_remove_platform(
+    project_dir: str,
+    platform_dir_name: str,
+    source_tag: str,
+) needs {
+    std.sys.Fs,
+    ns.core.ports.ConfigLoader,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv {
+            command: .Some("platform remove"),
+            platform: .Some(platform_dir_name.clone()),
+            project_dir: project_dir.clone(),
+        },
+        .None,
+    )?
+    let platform_dir = resolve_platform_dir(project_dir, cfg.build_path, platform_dir_name)?
+    ns.fs.remove_tree_if_exists(platform_dir)?
+    ns.core.progress.ProgressSink.emit(.LogLine {
+        source: source_tag.clone(),
+        level: .Success,
+        text: "Removed platform directory $platform_dir",
+    })
+}

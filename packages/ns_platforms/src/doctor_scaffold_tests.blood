@@ -49,6 +49,8 @@ priv layer MockSettings(profile: str): ns.core.ports.SettingsStore {
 priv struct RecordedPkgs {
     pub dev: Vec<str> = []
     pub prod: Vec<str> = []
+    pub install_calls: u64 = 0
+    pub last_ignore_scripts: bool = false
 }
 
 priv layer RecordingPm(state: std.sync.Shared<std.sync.Mutex<RecordedPkgs>>): ns.core.ports.PackageManager {
@@ -62,8 +64,13 @@ priv layer RecordingPm(state: std.sync.Shared<std.sync.Mutex<RecordedPkgs>>): ns
     fn install_all(
         _project_dir: str,
         _pm: ns.core.model.PackageManagerKind,
-        _opts: ns.core.ports.InstallOptions,
-    ) fails { ns.core.error.CliError } {}
+        opts: ns.core.ports.InstallOptions,
+    ) fails { ns.core.error.CliError } {
+        state.with_mutex { mut s =>
+            s.install_calls += 1
+            s.last_ignore_scripts = opts.ignore_scripts
+        }
+    }
 
     fn add_packages(
         _project_dir: str,
@@ -98,7 +105,13 @@ priv layer StaticScaffoldConfig(cfg: ns.core.config.NativeScriptConfig): ns.core
     fn set_config_value(_project_dir: str, _key: str, _value: str, _config_override: Option<str>) fails { ns.core.error.CliError } {}
 }
 
-test "doctor_live_runs_checks_and_uses_md5_cache" {
+test "doctor_live_runs_checks_uses_md5_cache_and_expires_zero_timestamp_or_ttl" {
+    assert !ns.platforms.doctor.is_doctor_cache_fresh(0, 1000)
+    assert !ns.platforms.doctor.is_doctor_cache_fresh(1000, 0)
+    assert !ns.platforms.doctor.is_doctor_cache_fresh(1000, 999)
+    assert ns.platforms.doctor.is_doctor_cache_fresh(1000, 1300)
+    assert !ns.platforms.doctor.is_doctor_cache_fresh(1000, 1301)
+
     let proc_state = std.sync.Shared.new_mutex(MockDoctorProc {})
     defer std.sync.Shared.release_mutex(move proc_state)
     let pm_state = std.sync.Shared.new_mutex(RecordedPkgs {})
@@ -107,16 +120,18 @@ test "doctor_live_runs_checks_and_uses_md5_cache" {
     let env_map = std.sys.EnvMap.empty()
         .set("ANDROID_HOME", "/sdk")?
         .set("JAVA_HOME", "/jdk21")?
+        .set("Path", "C:\\Windows\\System32")?
 
     provide {
         std.sys.Fs = std.sys.MemFs,
         std.sys.Env.Fixed(move env_map),
-        std.sys.Clock.Fixed,
+        std.sys.Clock.Test,
         DoctorProcMock(proc_state),
         MockSettings("/profile"),
         RecordingPm(pm_state),
         ns.platforms.doctor.DoctorService.Live,
     } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
         std.sys.Fs.make_dir_all("/sdk/build-tools")?
         std.sys.Fs.make_dir_all("/sdk/platforms")?
 
@@ -128,7 +143,8 @@ test "doctor_live_runs_checks_and_uses_md5_cache" {
         let calls_after_first = proc_state.with_mutex { mut s => s.call_count }
         assert calls_after_first >= 4
 
-        // Second call hits MD5 cache with zero extra process spawns!
+        // Second call within TTL hits MD5 cache with zero extra process spawns!
+        std.sys.Clock.Test.advance(std.time.seconds(100))
         let r2 = ns.core.ports.DoctorService.run_checks(.None, .None, false)?
         assert r2.cached
         assert proc_state.with_mutex { mut s => s.call_count } == calls_after_first
@@ -136,8 +152,84 @@ test "doctor_live_runs_checks_and_uses_md5_cache" {
         // Bypass cache re-runs checks.
         let r3 = ns.core.ports.DoctorService.run_checks(.None, .None, true)?
         assert !r3.cached
-        assert proc_state.with_mutex { mut s => s.call_count } > calls_after_first
+        let calls_after_bypass = proc_state.with_mutex { mut s => s.call_count }
+        assert calls_after_bypass > calls_after_first
+
+        // Tamper cache with timestamp_sec == 0 -> MUST expire and re-run (no TTL bypass!).
+        let cached_raw = std.sys.Fs.read_text("/profile/doctor-cache.json")?
+        let zeroed = cached_raw.replace("\"timestamp_sec\": 1100", "\"timestamp_sec\": 0")
+        assert zeroed != cached_raw
+        std.sys.write_text("/profile/doctor-cache.json", zeroed)?
+        let r4 = ns.core.ports.DoctorService.run_checks(.None, .None, false)?
+        assert !r4.cached
+        assert proc_state.with_mutex { mut s => s.call_count } > calls_after_bypass
+
+        // Advance past TTL -> expires cleanly.
+        let calls_before_ttl = proc_state.with_mutex { mut s => s.call_count }
+        std.sys.Clock.Test.advance(std.time.seconds(301))
+        let r5 = ns.core.ports.DoctorService.run_checks(.None, .None, false)?
+        assert !r5.cached
+        assert proc_state.with_mutex { mut s => s.call_count } > calls_before_ttl
     }
+}
+
+test "scaffold_security_validation_ignore_scripts_and_escaping" {
+    let cfg = ns.core.config.NativeScriptConfig {
+        id: "com.acme.demo",
+        app_path: "src",
+        app_resources_path: "App_Resources",
+    }
+    let proc_state = std.sync.Shared.new_mutex(MockDoctorProc {})
+    defer std.sync.Shared.release_mutex(move proc_state)
+    let pm_state = std.sync.Shared.new_mutex(RecordedPkgs {})
+    defer std.sync.Shared.release_mutex(move pm_state)
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Empty,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        ns.core.progress.ProgressSink.Null,
+        StaticScaffoldConfig(cfg),
+        RecordingPm(pm_state),
+        DoctorProcMock(proc_state),
+        ScaffoldService.Live,
+    } {
+        // Reject traversal / reserved names in create_project and create_plugin!
+        assert (try ns.core.ports.ScaffoldService.create_project(ns.core.ports.CreateProjectRequest {
+            name: "../escape",
+            target_dir: "/work",
+            template: "ts",
+        })).is_err()
+        assert (try ns.core.ports.ScaffoldService.create_project(ns.core.ports.CreateProjectRequest {
+            name: "node_modules",
+            target_dir: "/work",
+            template: "ts",
+        })).is_err()
+        assert (try ns.core.ports.ScaffoldService.create_plugin("../evil", "/work", .None)).is_err()
+        assert (try ns.core.ports.ScaffoldService.create_plugin("node_modules", "/work", .None)).is_err()
+
+        // --ignore-scripts MUST still run install_all with ignore_scripts: true, and escape app_id!
+        let created = ns.core.ports.ScaffoldService.create_project(ns.core.ports.CreateProjectRequest {
+            name: "safeapp",
+            target_dir: "/work",
+            template: "ts",
+            app_id: .Some("com.acme';evil()"),
+            ignore_scripts: true,
+            init_git: false,
+        })?
+        assert ns.fs.normalize_slashes(created) == "/work/safeapp"
+        assert pm_state.with_mutex { mut s => s.install_calls } == 1
+        assert pm_state.with_mutex { mut s => s.last_ignore_scripts }
+
+        let ns_cfg = std.sys.Fs.read_text("/work/safeapp/nativescript.config.ts")?
+        assert ns_cfg.contains("id: 'com.acme\\';evil()'")
+    }
+
+    // XML color escaping prevents XML injection in Android colors.xml.
+    let xml_out = render_android_color_xml("bg\"name", "<#FFF&>")
+    assert xml_out.contains("name=\"bg&quot;name\"")
+    assert xml_out.contains("&lt;#FFF&amp;&gt;")
 }
 
 test "scaffold_reserved_templates_and_native_files" {
@@ -170,20 +262,20 @@ test "scaffold_reserved_templates_and_native_files" {
     } {
         let java_files = ns.core.ports.ScaffoldService.add_native_file("/app", .Java, "Greeter")?
         assert java_files.len() == 1
-        assert java_files[0] == "/app/App_Resources/Android/src/main/java/com/acme/demo/Greeter.java"
+        assert ns.fs.normalize_slashes(java_files[0]) == "/app/App_Resources/Android/src/main/java/com/acme/demo/Greeter.java"
         let java_src = std.sys.Fs.read_text(java_files[0])?
         assert java_src.contains("package com.acme.demo;")
 
         let kt_files = ns.core.ports.ScaffoldService.add_native_file("/app", .Kotlin, "Helper")?
-        assert kt_files[0] == "/app/App_Resources/Android/src/main/java/com/acme/demo/Helper.kt"
+        assert ns.fs.normalize_slashes(kt_files[0]) == "/app/App_Resources/Android/src/main/java/com/acme/demo/Helper.kt"
 
         let swift_files = ns.core.ports.ScaffoldService.add_native_file("/app", .Swift, "Bridge")?
-        assert swift_files[0] == "/app/App_Resources/iOS/src/Bridge.swift"
+        assert ns.fs.normalize_slashes(swift_files[0]) == "/app/App_Resources/iOS/src/Bridge.swift"
 
         let objc_files = ns.core.ports.ScaffoldService.add_native_file("/app", .ObjectiveC, "NativeUtil")?
         assert objc_files.len() == 2
-        assert objc_files[0] == "/app/App_Resources/iOS/src/NativeUtil.h"
-        assert objc_files[1] == "/app/App_Resources/iOS/src/NativeUtil.m"
+        assert ns.fs.normalize_slashes(objc_files[0]) == "/app/App_Resources/iOS/src/NativeUtil.h"
+        assert ns.fs.normalize_slashes(objc_files[1]) == "/app/App_Resources/iOS/src/NativeUtil.m"
 
         let widget_dir = ns.core.ports.ScaffoldService.add_ios_widget("/app", ["WeatherWidget"])?
         assert std.sys.Fs.exists("$widget_dir/WeatherWidget.swift")?

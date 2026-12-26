@@ -9,6 +9,14 @@ priv struct DoctorCacheEntry {
     pub report: ns.core.ports.DoctorReport
 }
 
+/// Returns true only when both timestamps are non-zero, non-future, and within `DOCTOR_CACHE_TTL_SECONDS`.
+pub fn is_doctor_cache_fresh(entry_timestamp_sec: u64, now_sec: u64) -> bool {
+    if entry_timestamp_sec == 0 || now_sec == 0 || now_sec < entry_timestamp_sec {
+        return false
+    }
+    (now_sec - entry_timestamp_sec) <= DOCTOR_CACHE_TTL_SECONDS
+}
+
 /// Extracts the first `MAJOR.MINOR.PATCH` semver substring from arbitrary CLI version output.
 pub fn extract_semver_token(raw: str) -> Option<semver.Version> {
     let n = raw.len()
@@ -133,12 +141,7 @@ priv fn check_package_manager(project_dir: Option<str>) -> ns.core.ports.DoctorC
     needs { ns.core.ports.ProcessRunner, ns.core.ports.PackageManager }
 {
     let pm = (try ns.core.ports.PackageManager.resolve_kind(project_dir, .None)).ok() ?? .Npm
-    let prog = match pm {
-        .Npm => "npm"
-        .Yarn | .Yarn2 => "yarn"
-        .Pnpm => "pnpm"
-        .Bun => "bun"
-    }
+    let prog = ns.core.model.PackageManagerKind.program_name(pm)
     match run_version_cmd(prog, ["--version"]) {
         .Some(ver) => ns.core.ports.DoctorCheckResult {
             id: "package-manager",
@@ -221,7 +224,7 @@ priv fn check_android_sdk() -> Vec<ns.core.ports.DoctorCheckResult>
 {
     let out: Vec<ns.core.ports.DoctorCheckResult> = []
     let sdk_root = std.sys.Env.var("ANDROID_HOME") ?? std.sys.Env.var("ANDROID_SDK_ROOT") ?? ""
-    if sdk_root.trim().is_empty() || !ns.platforms.assets.is_dir(sdk_root.trim()) {
+    if sdk_root.trim().is_empty() || !ns.fs.is_dir(sdk_root.trim()) {
         out.push(ns.core.ports.DoctorCheckResult {
             id: "android-sdk",
             category: "android",
@@ -232,8 +235,8 @@ priv fn check_android_sdk() -> Vec<ns.core.ports.DoctorCheckResult>
         })
     } else {
         let root = sdk_root.trim()
-        let has_build_tools = ns.platforms.assets.is_dir(ns.platforms.assets.join_path(root, "build-tools"))
-        let has_platforms = ns.platforms.assets.is_dir(ns.platforms.assets.join_path(root, "platforms"))
+        let has_build_tools = ns.fs.is_dir(ns.fs.join_path(root, "build-tools"))
+        let has_platforms = ns.fs.is_dir(ns.fs.join_path(root, "platforms"))
         if has_build_tools && has_platforms {
             out.push(ns.core.ports.DoctorCheckResult {
                 id: "android-sdk",
@@ -353,7 +356,7 @@ pub layer DoctorService.Live: ns.core.ports.DoctorService
         let host = ns.core.model.HostOs.current()
         let java_home = std.sys.Env.var("JAVA_HOME") ?? ""
         let android_home = std.sys.Env.var("ANDROID_HOME") ?? std.sys.Env.var("ANDROID_SDK_ROOT") ?? ""
-        let path_env = std.sys.Env.var("PATH") ?? ""
+        let path_env = std.sys.Env.var("PATH") ?? std.sys.Env.var("Path") ?? ""
         let cache_key = compute_doctor_cache_key(
             host,
             project_dir,
@@ -365,19 +368,18 @@ pub layer DoctorService.Live: ns.core.ports.DoctorService
 
         let profile_dir_opt = (try ns.core.ports.SettingsStore.profile_dir()).ok()
         let cache_path_opt: Option<str> = match profile_dir_opt {
-            .Some(pd) if !pd.trim().is_empty() => .Some(ns.platforms.assets.join_path(pd, "doctor-cache.json"))
+            .Some(pd) if !pd.trim().is_empty() => .Some(ns.fs.join_path(pd, "doctor-cache.json"))
             _ => .None
         }
 
-        let now_sec = ns.platforms.assets.wall_seconds()
+        let now_sec = ns.fs.wall_seconds()
 
         if !bypass_cache {
             if cache_path_opt is .Some(cache_path) {
-                if ns.platforms.assets.read_text_opt(cache_path) is .Some(raw) {
+                if ns.fs.read_text_opt(cache_path) is .Some(raw) {
                     let cached_opt = (try std.json.decode<DoctorCacheEntry>(raw)).ok()
                     if cached_opt is .Some(entry) {
-                        let age_ok = now_sec == 0 || entry.timestamp_sec == 0 || (now_sec >= entry.timestamp_sec && (now_sec - entry.timestamp_sec) <= DOCTOR_CACHE_TTL_SECONDS)
-                        if entry.cache_key == cache_key && age_ok {
+                        if entry.cache_key == cache_key && is_doctor_cache_fresh(entry.timestamp_sec, now_sec) {
                             return ns.core.ports.DoctorReport {
                                 host_os: entry.report.host_os,
                                 cli_version: entry.report.cli_version,
@@ -432,7 +434,7 @@ pub layer DoctorService.Live: ns.core.ports.DoctorService
             let raw_json = std.json.encode(entry)
             let pretty = std.json.format_pretty(raw_json) ?? raw_json
             let _ = try {
-                ns.platforms.assets.write_text_ensured(cache_path, pretty)?
+                ns.fs.write_text_atomic(cache_path, pretty)?
                 true
             } catch {
                 ns.core.error.CliError { .. } => false

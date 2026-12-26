@@ -2,24 +2,34 @@ namespace ns.platforms.android
 
 priv struct MockProcessLog {
     pub calls: Vec<str> = []
+    pub specs: Vec<ns.core.ports.ProcessSpec> = []
 }
 
 priv layer MockProcessRunner(state: std.sync.Shared<std.sync.Mutex<MockProcessLog>>): ns.core.ports.ProcessRunner {
     fn run(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
         let joined = std.text.join(spec.args, " ")
-        state.with_mutex { mut s => s.calls.push("run:${spec.program} $joined") }
+        state.with_mutex { mut s =>
+            s.calls.push("run:${spec.program} $joined")
+            s.specs.push(spec.clone())
+        }
         ns.core.ports.ProcessOutput { exit_code: 0, stdout: "", stderr: "" }
     }
 
     fn run_status(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
         let joined = std.text.join(spec.args, " ")
-        state.with_mutex { mut s => s.calls.push("status:${spec.program} $joined") }
+        state.with_mutex { mut s =>
+            s.calls.push("status:${spec.program} $joined")
+            s.specs.push(spec.clone())
+        }
         ns.core.ports.ProcessOutput { exit_code: 0, stdout: "", stderr: "" }
     }
 
     fn run_streaming(spec: ns.core.ports.ProcessSpec) -> i32 fails { ns.core.error.CliError } {
         let joined = std.text.join(spec.args, " ")
-        state.with_mutex { mut s => s.calls.push("stream:${spec.program} $joined") }
+        state.with_mutex { mut s =>
+            s.calls.push("stream:${spec.program} $joined")
+            s.specs.push(spec.clone())
+        }
         0
     }
 
@@ -80,7 +90,10 @@ priv layer MockPackageManager: ns.core.ports.PackageManager {
     }
 }
 
-priv layer MockProjectScanner(report: ns.core.plugins.PluginScanReport): ns.core.ports.ProjectScanner {
+priv layer MockProjectScanner(
+    report: ns.core.plugins.PluginScanReport,
+    platforms: Vec<ns.core.ports.InstalledPlatformSummary>,
+): ns.core.ports.ProjectScanner {
     fn find_project_root(start_dir: str) -> Option<str> fails { ns.core.error.CliError } {
         .Some(start_dir.clone())
     }
@@ -92,6 +105,7 @@ priv layer MockProjectScanner(report: ns.core.plugins.PluginScanReport): ns.core
             version: "1.0.0",
             framework: .TypeScript,
             config: ns.core.config.NativeScriptConfig {},
+            platforms: platforms.clone(),
         }
     }
 
@@ -110,6 +124,7 @@ priv layer MockProjectScanner(report: ns.core.plugins.PluginScanReport): ns.core
 
 priv struct HookCallLog {
     pub events: Vec<str> = []
+    pub payloads: Vec<str> = []
 }
 
 priv layer MockHookRunner(log: std.sync.Shared<std.sync.Mutex<HookCallLog>>): ns.core.ports.HookRunner {
@@ -117,8 +132,11 @@ priv layer MockHookRunner(log: std.sync.Shared<std.sync.Mutex<HookCallLog>>): ns
         []
     }
 
-    fn run_hook(_project_dir: str, hook_name: str, _hook_args_json: str) fails { ns.core.error.CliError } {
-        log.with_mutex { mut l => l.events.push("hook:$hook_name") }
+    fn run_hook(_project_dir: str, hook_name: str, hook_args_json: str) fails { ns.core.error.CliError } {
+        log.with_mutex { mut l =>
+            l.events.push("hook:$hook_name")
+            l.payloads.push(hook_args_json.clone())
+        }
     }
 
     fn install_plugin_hooks(_project_dir: str) fails { ns.core.error.CliError } {}
@@ -176,7 +194,7 @@ test "android_manifest_xml_scanner_and_aar_name" {
     assert sanitize_aar_name("tns-core-modules") == "tns-core-modules"
 }
 
-test "android_build_gradle_args_apk_aab_flavor_signing" {
+test "android_build_gradle_args_keeps_signing_secrets_in_env_not_argv" {
     let cfg = ns.core.config.NativeScriptConfig {
         id: "org.nativescript.demo",
         app_path: "src",
@@ -208,13 +226,35 @@ test "android_build_gradle_args_apk_aab_flavor_signing" {
     assert args.contains("-Prelease")
     assert args.contains("-PksPath=/keys/release.keystore")
     assert args.contains("-Palias=prod")
-    assert args.contains("-PksPassword=secret1")
-    assert args.contains("-Ppassword=secret2")
     assert args.contains("--stacktrace")
     assert args.contains("--info")
+
+    // H3: Signing secrets MUST NOT appear on Gradle CLI argv!
+    for arg in args {
+        assert !arg.contains("ksPassword")
+        assert !arg.contains("-Ppassword=")
+        assert !arg.contains("secret1")
+        assert !arg.contains("secret2")
+    }
+
+    // Signing secrets MUST be passed via Gradle's native ORG_GRADLE_PROJECT_* env vars.
+    let env = build_gradle_env(req)
+    assert env.get_view("ORG_GRADLE_PROJECT_ksPassword").map { move v => v.to_owned() } == .Some("secret1")
+    assert env.get_view("ORG_GRADLE_PROJECT_password").map { move v => v.to_owned() } == .Some("secret2")
 }
 
-test "android_prepare_emits_schema_v1_gradle_facts_nshashes_and_plugin_build_location" {
+test "android_expected_artifact_path_includes_flavor_prefix" {
+    let apk_plain = ns.fs.normalize_slashes(expected_android_artifact_path("/proj/platforms/android", false, .Debug, .None))
+    assert apk_plain == "/proj/platforms/android/app/build/outputs/apk/debug/app-debug.apk"
+
+    let apk_flavor = ns.fs.normalize_slashes(expected_android_artifact_path("/proj/platforms/android", false, .Release, .Some("staging")))
+    assert apk_flavor == "/proj/platforms/android/app/build/outputs/apk/staging/release/app-staging-release.apk"
+
+    let aab_flavor = ns.fs.normalize_slashes(expected_android_artifact_path("/proj/platforms/android", true, .Release, .Some("prod")))
+    assert aab_flavor == "/proj/platforms/android/app/build/outputs/bundle/prod/release/app-prod-release.aab"
+}
+
+test "android_prepare_emits_schema_v1_gradle_facts_real_aars_and_modern_gradle_files" {
     let cfg = ns.core.config.NativeScriptConfig {
         id: "org.nativescript.demo",
         project_name: "demo",
@@ -226,15 +266,22 @@ test "android_prepare_emits_schema_v1_gradle_facts_nshashes_and_plugin_build_loc
             v8_flags: .Some("--expose_gc"),
         },
     }
-    let plugin = ns.core.plugins.PluginPackageInfo {
+    let plugin_with_aar = ns.core.plugins.PluginPackageInfo {
         name: "@nativescript/core",
         version: "9.0.0",
         package_dir: "/proj/node_modules/@nativescript/core",
         is_ns_plugin: true,
         has_android_native: true,
     }
+    let plugin_no_aar = ns.core.plugins.PluginPackageInfo {
+        name: "@acme/source-only",
+        version: "1.0.0",
+        package_dir: "/proj/node_modules/@acme/source-only",
+        is_ns_plugin: true,
+        has_android_native: true,
+    }
     let scan_report = ns.core.plugins.PluginScanReport {
-        included: [plugin],
+        included: [plugin_with_aar, plugin_no_aar],
     }
 
     let proc_state = std.sync.Shared.new_mutex(MockProcessLog {})
@@ -249,22 +296,32 @@ test "android_prepare_emits_schema_v1_gradle_facts_nshashes_and_plugin_build_loc
         MockProcessRunner(proc_state),
         MockConfigLoader(cfg),
         MockPackageManager,
-        MockProjectScanner(scan_report),
+        MockProjectScanner(scan_report, []),
         ns.platforms.driver.PlatformDriver.Live,
     } {
         std.sys.Fs.make_dir_all("/proj/platforms/android/app/src/main/res")?
         std.sys.Fs.make_dir_all("/proj/App_Resources/Android/src/main/res/values")?
         std.sys.write_text("/proj/App_Resources/Android/src/main/res/values/strings.xml", "<resources><string name=\"app_name\">Demo</string></resources>")?
         std.sys.write_text("/proj/App_Resources/Android/src/main/AndroidManifest.xml", "<manifest package=\"org.nativescript.demo\"></manifest>")?
+        std.sys.write_text("/proj/App_Resources/Android/before-plugins.gradle", "// before-plugins\n")?
+        std.sys.write_text("/proj/App_Resources/Android/settings.gradle", "// settings\n")?
+        std.sys.write_text("/proj/App_Resources/Android/config.gradle", "// config\n")?
         std.sys.Fs.make_dir_all("/proj/node_modules/@nativescript/android")?
         std.sys.write_text("/proj/node_modules/@nativescript/android/package.json", "{\"name\":\"@nativescript/android\",\"version\":\"9.1.0\"}")?
         std.sys.Fs.make_dir_all("/proj/node_modules/@nativescript/core/platforms/android/res")?
+        std.sys.write_text("/proj/node_modules/@nativescript/core/platforms/android/nativescript-core.aar", "REAL_AAR_BYTES")?
+        std.sys.Fs.make_dir_all("/proj/node_modules/@acme/source-only/platforms/android/res")?
 
         let out_dir = ns.core.ports.PlatformDriver.prepare(ns.core.ports.PrepareRequest {
             project_dir: "/proj",
             platform: .Android,
         })?
-        assert out_dir == "/proj/platforms/android"
+        assert ns.fs.normalize_slashes(out_dir) == "/proj/platforms/android"
+
+        // Modern App_Resources/Android sync copies before-plugins.gradle, settings.gradle, and config.gradle!
+        assert std.sys.Fs.exists("/proj/platforms/android/before-plugins.gradle")?
+        assert std.sys.Fs.exists("/proj/platforms/android/settings.gradle")?
+        assert std.sys.Fs.exists("/proj/platforms/android/config.gradle")?
 
         // Verify schema v1 nativescript-gradle.json
         let facts_json = std.sys.Fs.read_text("/proj/platforms/android/nativescript-gradle.json")?
@@ -273,6 +330,9 @@ test "android_prepare_emits_schema_v1_gradle_facts_nshashes_and_plugin_build_loc
         assert facts_json.contains("\"pluginBuildLocation\"")
         assert facts_json.contains("\"aarName\": \"nativescript-core\"")
         assert facts_json.contains("\"aar\": \"plugins/nativescript-core/nativescript-core.aar\"")
+        assert std.sys.Fs.exists("/proj/platforms/android/plugins/nativescript-core/nativescript-core.aar")?
+        // Never emit a fake nonexistent .aar path for source-only plugin without a built AAR!
+        assert !facts_json.contains("acme-source-only.aar")
         assert facts_json.contains("\"version\": \"9.1.0\"")
 
         // Verify dependencies.json SHA-256 matches facts.dependenciesJson.sha256
@@ -306,7 +366,40 @@ test "android_prepare_emits_schema_v1_gradle_facts_nshashes_and_plugin_build_loc
     }
 }
 
-test "platform_driver_with_hooks_ordering_and_forwarding" {
+test "platform_remove_rejects_build_path_escape_and_preserves_host_dirs" {
+    let evil_cfg = ns.core.config.NativeScriptConfig {
+        id: "org.nativescript.demo",
+        build_path: "../victim",
+    }
+    let proc_state = std.sync.Shared.new_mutex(MockProcessLog {})
+    defer std.sync.Shared.release_mutex(move proc_state)
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Empty,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        ns.core.progress.ProgressSink.Null,
+        MockProcessRunner(proc_state),
+        MockConfigLoader(evil_cfg),
+        MockPackageManager,
+        MockProjectScanner(ns.core.plugins.PluginScanReport {}, []),
+        ns.platforms.driver.PlatformDriver.Live,
+    } {
+        std.sys.Fs.make_dir_all("/victim/android")?
+        std.sys.write_text("/victim/android/important.txt", "KEEP")?
+
+        let res = try ns.core.ports.PlatformDriver.remove_platform("/proj", .Android)
+        assert res.is_err()
+        match res {
+            .Err(err) => assert err.code == "NS_PATH_ESCAPE"
+            .Ok(_) => assert false
+        }
+        assert std.sys.Fs.exists("/victim/android/important.txt")?
+    }
+}
+
+test "platform_driver_with_hooks_ordering_forwarding_and_secret_redaction" {
     let log = std.sync.Shared.new_mutex(HookCallLog {})
     defer std.sync.Shared.release_mutex(move log)
 
@@ -322,12 +415,17 @@ test "platform_driver_with_hooks_ordering_and_forwarding" {
         let _ = ns.core.ports.PlatformDriver.build(ns.core.ports.BuildRequest {
             project_dir: "/proj",
             platform: .Android,
+            key_store_path: .Some("/keys/prod.jks"),
+            key_store_alias: .Some("release"),
+            key_store_password: .Some("SUPER_SECRET_KS_PASS"),
+            key_store_alias_password: .Some("SUPER_SECRET_ALIAS_PASS"),
         })?
         let _ = ns.core.ports.PlatformDriver.list_platforms("/proj")?
         ns.core.ports.PlatformDriver.remove_platform("/proj", .Android)?
     }
 
     let events = log.with_mutex { mut l => l.events.clone() }
+    let payloads = log.with_mutex { mut l => l.payloads.clone() }
     assert events.len() == 8
     assert events[0] == "hook:before-prepare"
     assert events[1] == "inner:prepare:android"
@@ -337,9 +435,17 @@ test "platform_driver_with_hooks_ordering_and_forwarding" {
     assert events[5] == "hook:after-buildAndroid"
     assert events[6] == "inner:list_platforms"
     assert events[7] == "inner:remove_platform"
+
+    // Verify sanitized HookBuildPayload contains ZERO keystore passwords!
+    for payload in payloads {
+        assert !payload.contains("SUPER_SECRET_KS_PASS")
+        assert !payload.contains("SUPER_SECRET_ALIAS_PASS")
+        assert !payload.contains("key_store_password")
+        assert !payload.contains("key_store_alias_password")
+    }
 }
 
-test "android_build_live_invokes_gradle_and_honors_copy_to" {
+test "android_build_live_env_secrets_typings_format_and_list_platforms_delegation" {
     let cfg = ns.core.config.NativeScriptConfig {
         id: "org.nativescript.demo",
         project_name: "demo",
@@ -347,6 +453,15 @@ test "android_build_live_invokes_gradle_and_honors_copy_to" {
         app_resources_path: "App_Resources",
         build_path: "platforms",
     }
+    let expected_plats: Vec<ns.core.ports.InstalledPlatformSummary> = [
+        ns.core.ports.InstalledPlatformSummary {
+            platform: .Android,
+            runtime_package: "@nativescript/android",
+            runtime_version: .Some("9.1.0"),
+            prepared: true,
+            platform_dir: "/proj/platforms/android",
+        },
+    ]
     let proc_state = std.sync.Shared.new_mutex(MockProcessLog {})
     defer std.sync.Shared.release_mutex(move proc_state)
 
@@ -359,26 +474,51 @@ test "android_build_live_invokes_gradle_and_honors_copy_to" {
         MockProcessRunner(proc_state),
         MockConfigLoader(cfg),
         MockPackageManager,
-        MockProjectScanner(ns.core.plugins.PluginScanReport {}),
+        MockProjectScanner(ns.core.plugins.PluginScanReport {}, expected_plats),
         ns.platforms.driver.PlatformDriver.Live,
     } {
         std.sys.Fs.make_dir_all("/proj/platforms/android/app/build/outputs/apk/debug")?
         std.sys.write_text("/proj/platforms/android/app/build/outputs/apk/debug/app-debug.apk", "APKDATA")?
 
+        let listed = ns.core.ports.PlatformDriver.list_platforms("/proj")?
+        assert listed.len() == 1
+        assert listed[0].platform == .Android
+        assert listed[0].runtime_version == .Some("9.1.0")
+
         let res = ns.core.ports.PlatformDriver.build(ns.core.ports.BuildRequest {
             project_dir: "/proj",
             platform: .Android,
             gradle_path: .Some("/custom/gradle"),
+            key_store_password: .Some("env-ks-pass"),
+            key_store_alias_password: .Some("env-alias-pass"),
             copy_to: .Some("/dist/demo.apk"),
         })?
         assert res.platform == .Android
         assert res.build_mode == .Debug
         assert res.artifact_path == "/dist/demo.apk"
         assert std.sys.Fs.read_text("/dist/demo.apk")? == "APKDATA"
+
+        let typings_dir = ns.core.ports.PlatformDriver.generate_typings(
+            "/proj",
+            .Android,
+            .ModuleGlobalCompat,
+            [],
+            [],
+            .Some("/proj/out-typings"),
+            .None,
+        )?
+        assert typings_dir == "/proj/out-typings"
     }
 
-    let calls = proc_state.with_mutex { mut s => s.calls.clone() }
-    assert calls.len() == 1
-    assert calls[0].contains("/custom/gradle assembleDebug")
-    assert calls[0].contains("-Pnativescript.factsFile=nativescript-gradle.json")
+    let specs = proc_state.with_mutex { mut s => s.specs.clone() }
+    assert specs.len() == 2
+    assert specs[0].program == "/custom/gradle"
+    assert specs[0].args.contains("assembleDebug")
+    assert !specs[0].args.contains("-PksPassword=env-ks-pass")
+    assert !specs[0].args.contains("-Ppassword=env-alias-pass")
+    assert specs[0].env.get_view("ORG_GRADLE_PROJECT_ksPassword").map { move v => v.to_owned() } == .Some("env-ks-pass")
+    assert specs[0].env.get_view("ORG_GRADLE_PROJECT_password").map { move v => v.to_owned() } == .Some("env-alias-pass")
+
+    assert specs[1].program == "java"
+    assert specs[1].env.get_view("NS_TYPESCRIPT_DECLARATIONS_FORMAT").map { move v => v.to_owned() } == .Some("moduleGlobalCompat")
 }

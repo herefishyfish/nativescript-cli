@@ -42,12 +42,17 @@ priv layer StaticConfigLoader(cfg: ns.core.config.NativeScriptConfig): ns.core.p
     ) fails { ns.core.error.CliError } {}
 }
 
-test "bundler_detect_webpack_rspack_vite_and_custom" {
+test "bundler_detect_webpack_rspack_vite_and_explicit_override" {
     provide { std.sys.Fs = std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/p-vite")?
         std.sys.write_text("/p-vite/vite.config.ts", "export default {}")?
+        std.sys.write_text("/p-vite/package.json", "{\"devDependencies\":{\"@nativescript/vite\":\"^1.0.0\"}}")?
         let b_vite = detect_project_bundler("/p-vite", ns.core.config.NativeScriptConfig {})
         assert b_vite == .Vite
+
+        // Explicit bundler: 'webpack' must NEVER be overridden by vite.config.ts or @nativescript/vite!
+        let b_explicit_wp = detect_project_bundler("/p-vite", ns.core.config.NativeScriptConfig { bundler: .Some("webpack") })
+        assert b_explicit_wp == .Webpack
 
         std.sys.Fs.make_dir_all("/p-rspack")?
         std.sys.write_text("/p-rspack/package.json", "{\"devDependencies\":{\"@nativescript/rspack\":\"^1.0.0\"}}")?
@@ -57,10 +62,6 @@ test "bundler_detect_webpack_rspack_vite_and_custom" {
         let b_custom = detect_project_bundler("/p-vite", ns.core.config.NativeScriptConfig { bundler: .Some("esbuild") })
         assert b_custom == .Custom("esbuild")
 
-        // Explicit bundler: 'webpack' must NEVER be overridden by vite.config.ts
-        let b_explicit_wp = detect_project_bundler("/p-vite", ns.core.config.NativeScriptConfig { bundler: .Some("webpack") })
-        assert b_explicit_wp == .Webpack
-
         std.sys.Fs.make_dir_all("/p-wp")?
         std.sys.write_text("/p-wp/webpack.config.js", "module.exports = {}")?
         let b_wp = detect_project_bundler("/p-wp", ns.core.config.NativeScriptConfig {})
@@ -68,7 +69,42 @@ test "bundler_detect_webpack_rspack_vite_and_custom" {
     }
 }
 
-test "bundler_webpack_spec_sets_env_and_max_old_space" {
+test "bundler_env_json_deduplicates_keys_and_hmr_token_csprng_unique" {
+    let custom_env: Map<str, str> = Map.new()
+    custom_env.insert("hmr", "false")
+    custom_env.insert("android", "true")
+    custom_env.insert("customFlag", "hello")
+    let json_str = build_bundler_env_json(ns.core.ports.BundleRequest {
+        project_dir: "/proj",
+        platform: .Android,
+        bundler: .Webpack,
+        hmr: true,
+        release: true,
+        watch: true,
+        env_vars: custom_env,
+    })
+    // Valid JSON with zero duplicate keys and user override winning cleanly.
+    let parsed = std.json.Value.parse(json_str)?
+    assert parsed.get_view("hmr").map { move v => v.to_owned().as_bool() } == .Some(.Some(false))
+    assert parsed.get_view("watch").map { move v => v.to_owned().as_bool() } == .Some(.Some(true))
+    assert parsed.get_view("customFlag").map { move v => v.to_owned().as_str() } == .Some(.Some("hello"))
+    // Ensure "hmr" appears only once in the raw JSON string.
+    let parts = json_str.split("\"hmr\"")
+    assert parts.len() == 2
+
+    // CSPRNG HMR tokens are 32 lowercase hex chars and unique across invocations.
+    provide { std.sys.Random.Live } {
+        let t1 = generate_hmr_token()?
+        let t2 = generate_hmr_token()?
+        assert t1.len() == 32
+        assert t2.len() == 32
+        assert std.enc.is_lower_hex(t1)
+        assert std.enc.is_lower_hex(t2)
+        assert t1 != t2
+    }
+}
+
+test "bundler_webpack_spec_sets_env_max_old_space_and_watch_non_blocking" {
     let cfg = ns.core.config.NativeScriptConfig {
         webpack_package_name: .Some("@custom/webpack"),
         webpack_config_path: .Some("custom.webpack.js"),
@@ -79,6 +115,7 @@ test "bundler_webpack_spec_sets_env_and_max_old_space" {
         bundler: .Webpack,
         release: true,
         hmr: true,
+        watch: true,
     }
     provide { std.sys.Fs = std.sys.MemFs, std.sys.Env.Empty } {
         let spec = build_webpack_process_spec(req, cfg)
@@ -86,6 +123,8 @@ test "bundler_webpack_spec_sets_env_and_max_old_space" {
         assert spec.args.contains("custom.webpack.js")
         assert spec.args.contains("android")
         assert spec.args.contains("production")
+        // Initial compile must NOT pass blocking `--watch` flag that hangs prepare.
+        assert !spec.args.contains("--watch")
         assert spec.env.contains("NATIVESCRIPT_WEBPACK_ENV")
         assert spec.env.contains("NATIVESCRIPT_BUNDLER_ENV")
         assert spec.env.get_view("NATIVESCRIPT_WEBPACK_PACKAGE").map { move v => v.to_owned() } == .Some("@custom/webpack")
@@ -94,7 +133,7 @@ test "bundler_webpack_spec_sets_env_and_max_old_space" {
     }
 }
 
-test "bundler_vite_live_allocates_hmr_port_token_and_copies_staged_output" {
+test "bundler_vite_live_allocates_hmr_port_csprng_token_and_copies_staged_output" {
     let state = std.sync.Shared.new_mutex(RecordedBundleCalls {})
     defer std.sync.Shared.release_mutex(move state)
 
@@ -109,6 +148,7 @@ test "bundler_vite_live_allocates_hmr_port_token_and_copies_staged_output" {
         std.sys.Env.Empty,
         std.sys.Net.Live,
         std.sys.Clock.Fixed,
+        std.sys.Random.Live,
         ns.core.progress.ProgressSink.Null,
         RecordingProcessRunner(state),
         StaticConfigLoader(cfg),
@@ -122,6 +162,7 @@ test "bundler_vite_live_allocates_hmr_port_token_and_copies_staged_output" {
             platform: .Android,
             bundler: .Vite,
             hmr: true,
+            watch: true,
         })?
 
         assert res.bundler == .Vite
@@ -131,11 +172,13 @@ test "bundler_vite_live_allocates_hmr_port_token_and_copies_staged_output" {
         assert res.hmr_token.is_some()
         let tok = res.hmr_token ?? ""
         assert tok.len() == 32
+        assert std.enc.is_lower_hex(tok)
         assert std.sys.Fs.exists("/proj/platforms/android/app/src/main/assets/app/bundle.mjs")?
     }
 
     let specs = state.with_mutex { mut s => s.specs.clone() }
     assert specs.len() == 1
+    assert !specs[0].args.contains("--watch")
     assert specs[0].env.contains("NS_HMR_PORT")
     assert specs[0].env.contains("NS_HMR_TOKEN")
 }

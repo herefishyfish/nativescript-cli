@@ -3,6 +3,11 @@ namespace ns.platforms.devices
 priv struct MockAdbState {
     pub devices_stdout: str = ""
     pub apps_stdout: str = ""
+    pub avd_name_stdout: str = ""
+    pub pidof_stdout: str = ""
+    pub exec_out_stdout: str = ""
+    pub simctl_stdout: str = ""
+    pub devicectl_stdout: str = ""
     pub calls: Vec<str> = []
 }
 
@@ -12,6 +17,8 @@ priv layer MockAdbRunner(state: std.sync.Shared<std.sync.Mutex<MockAdbState>>): 
         state.with_mutex { mut s => s.calls.push("${spec.program} $joined") }
         let out = if joined.contains("pm list packages") {
             state.with_mutex { mut s => s.apps_stdout.clone() }
+        } else if joined.contains("exec-out") {
+            state.with_mutex { mut s => s.exec_out_stdout.clone() }
         } else {
             ""
         }
@@ -23,6 +30,14 @@ priv layer MockAdbRunner(state: std.sync.Shared<std.sync.Mutex<MockAdbState>>): 
         state.with_mutex { mut s => s.calls.push("${spec.program} $joined") }
         let out = if joined.contains("devices -l") {
             state.with_mutex { mut s => s.devices_stdout.clone() }
+        } else if joined.contains("emu avd name") {
+            state.with_mutex { mut s => s.avd_name_stdout.clone() }
+        } else if joined.contains("pidof") {
+            state.with_mutex { mut s => s.pidof_stdout.clone() }
+        } else if joined.contains("devicectl list devices") {
+            state.with_mutex { mut s => s.devicectl_stdout.clone() }
+        } else if joined.contains("simctl list") {
+            state.with_mutex { mut s => s.simctl_stdout.clone() }
         } else {
             ""
         }
@@ -127,10 +142,12 @@ test "devices_android_livesync_binary_frames_and_tcp_loopback" {
     }
 }
 
-test "devices_bridge_live_android_ops" {
+test "devices_adb_shell_injection_rejected_and_tokens_posix_quoted" {
     let st = std.sync.Shared.new_mutex(MockAdbState {
         devices_stdout: "List of devices attached\nemulator-5554 device model:Pixel_8\n",
         apps_stdout: "package:org.nativescript.demo\npackage:com.example.other\n",
+        pidof_stdout: "4242\n",
+        exec_out_stdout: "APP_FILE_CONTENT",
     })
     defer std.sync.Shared.release_mutex(move st)
 
@@ -141,15 +158,111 @@ test "devices_bridge_live_android_ops" {
         MockAdbRunner(st),
         DeviceBridge.Live,
     } {
-        let devs = ns.core.ports.DeviceBridge.list_devices(.Some(.Android), false)?
-        assert devs.len() == 1
-        assert devs[0].id == "emulator-5554"
+        // Reject shell injection payloads in app_id across all Android operations!
+        assert (try ns.core.ports.DeviceBridge.run_app("emulator-5554", .Android, "com.app; id", false)).is_err()
+        assert (try ns.core.ports.DeviceBridge.stop_app("emulator-5554", .Android, "com.app$(whoami)")).is_err()
+        assert (try ns.core.ports.DeviceBridge.uninstall_app("emulator-5554", .Android, "-rf")).is_err()
+        assert (try ns.core.ports.DeviceBridge.list_files("emulator-5554", .Android, "com.app`id`", ".")).is_err()
+        assert (try ns.core.ports.DeviceBridge.get_file("emulator-5554", .Android, "com.app;id", "files/a.txt", "/out.txt")).is_err()
+        assert (try ns.core.ports.DeviceBridge.put_file("emulator-5554", .Android, "com.app|id", "/in.txt", "files/a.txt")).is_err()
+        assert (try ns.core.ports.DeviceBridge.stream_logs("emulator-5554", .Android, .Some("com.app;id"))).is_err()
+        assert (try ns.core.ports.DeviceBridge.start_debug("emulator-5554", .Android, "com.app;id", 40000u16, true, true)).is_err()
 
-        let apps = ns.core.ports.DeviceBridge.list_applications("emulator-5554", .Android)?
-        assert apps.len() == 2
-        assert apps[0] == "org.nativescript.demo"
+        // Valid operations POSIX-quote every remote shell token and honor app_id!
+        let _ = ns.core.ports.DeviceBridge.list_files("emulator-5554", .Android, "org.nativescript.demo", "files/a;b'c")?
+        ns.core.ports.DeviceBridge.get_file("emulator-5554", .Android, "org.nativescript.demo", "files/data.json", "/local/data.json")?
+        assert std.sys.Fs.read_text("/local/data.json")? == "APP_FILE_CONTENT"
+
+        std.sys.write_text("/local/upload.txt", "UPLOAD")?
+        ns.core.ports.DeviceBridge.put_file("emulator-5554", .Android, "org.nativescript.demo", "/local/upload.txt", "files/upload.txt")?
+        ns.core.ports.DeviceBridge.stream_logs("emulator-5554", .Android, .Some("org.nativescript.demo"))?
 
         let dbg_url = ns.core.ports.DeviceBridge.start_debug("emulator-5554", .Android, "org.nativescript.demo", 40000u16, true, true)?
         assert dbg_url.contains("localhost:40000")
+    }
+
+    let calls = st.with_mutex { mut s => s.calls.clone() }
+    let saw_quoted_ls = false
+    let saw_exec_out_run_as = false
+    let saw_put_run_as = false
+    let saw_logcat_pid = false
+    let saw_quoted_broadcast = false
+    for c in calls {
+        if c.contains("'run-as' 'org.nativescript.demo' 'ls' '-1' 'files/a;b'\\''c'") {
+            saw_quoted_ls = true
+        }
+        if c.contains("exec-out 'run-as' 'org.nativescript.demo' 'cat' 'files/data.json'") {
+            saw_exec_out_run_as = true
+        }
+        if c.contains("shell 'run-as' 'org.nativescript.demo' 'cp'") {
+            saw_put_run_as = true
+        }
+        if c.contains("logcat -v time --pid=4242") {
+            saw_logcat_pid = true
+        }
+        if c.contains("shell 'am' 'broadcast' '-a' 'org.nativescript.demo-debug'") {
+            saw_quoted_broadcast = true
+        }
+    }
+    assert saw_quoted_ls
+    assert saw_exec_out_run_as
+    assert saw_put_run_as
+    assert saw_logcat_pid
+    assert saw_quoted_broadcast
+}
+
+test "devices_simulator_container_traversal_and_predicate_escaping" {
+    assert (try resolve_simulator_container_path("/sim/container", "../../etc/passwd", false)).is_err()
+    assert (try resolve_simulator_container_path("/sim/container", "/etc/passwd", false)).is_err()
+    assert (try resolve_simulator_container_path("/sim/container", "..", true)).is_err()
+    assert (try resolve_simulator_container_path("/sim/container", ".", false)).is_err()
+
+    let ok_path = resolve_simulator_container_path("/sim/container", "Documents/app.db", false)?
+    assert ns.fs.normalize_slashes(ok_path).ends_with("/sim/container/Documents/app.db")
+    let root_ok = resolve_simulator_container_path("/sim/container", "", true)?
+    assert root_ok == "/sim/container"
+
+    assert (try build_simctl_log_predicate("com.app' OR 1==1")).is_err()
+    assert build_simctl_log_predicate("org.nativescript.demo")? == "subsystem == 'org.nativescript.demo'"
+}
+
+test "devices_deduplicates_running_avds_and_wires_devicectl" {
+    let st = std.sync.Shared.new_mutex(MockAdbState {
+        devices_stdout: "List of devices attached\nemulator-5554 device model:Pixel_8_API_34\n",
+        avd_name_stdout: "Pixel_8_API_34\nOK\n",
+        simctl_stdout: "{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-18-0\":[{\"udid\":\"SIM-1\",\"name\":\"iPhone 16\",\"state\":\"Booted\",\"isAvailable\":true}]}}",
+        devicectl_stdout: "{\"result\":{\"devices\":[{\"identifier\":\"PHYS-1\",\"deviceProperties\":{\"name\":\"My iPhone\",\"osVersionNumber\":\"18.1\"},\"hardwareProperties\":{\"platform\":\"iOS\"},\"connectionProperties\":{\"tunnelState\":\"connected\"}}]}}",
+    })
+    defer std.sync.Shared.release_mutex(move st)
+
+    let env_map = std.sys.EnvMap.empty()
+        .set("ANDROID_AVD_HOME", "/avds")?
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move env_map),
+        ns.core.progress.ProgressSink.Null,
+        MockAdbRunner(st),
+        DeviceBridge.Live,
+    } {
+        std.sys.Fs.make_dir_all("/avds")?
+        std.sys.write_text("/avds/Pixel_8_API_34.ini", "target=android-34\n")?
+        std.sys.write_text("/avds/Pixel_7_Pro.ini", "target=android-33\n")?
+
+        let devs = ns.core.ports.DeviceBridge.list_devices(.Some(.Android), true)?
+        // Pixel_8_API_34 is running on emulator-5554 -> deduplicated! Only emulator-5554 + Pixel_7_Pro remain.
+        assert devs.len() == 2
+        assert devs[0].id == "emulator-5554"
+        assert devs[0].state == .EmulatorRunning
+        assert devs[1].id == "Pixel_7_Pro"
+        assert devs[1].state == .EmulatorAvailable
+
+        // Verify devicectl + simctl wiring returns both physical and simulator Apple devices!
+        let apple_devs = collect_apple_devices(.Some(.Ios), false)
+        assert apple_devs.len() == 2
+        assert apple_devs[0].id == "PHYS-1"
+        assert !apple_devs[0].is_emulator
+        assert apple_devs[1].id == "SIM-1"
+        assert apple_devs[1].is_emulator
     }
 }

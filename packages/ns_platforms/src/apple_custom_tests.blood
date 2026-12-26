@@ -20,35 +20,53 @@ test "apple_target_spec_table_ios_visionos_tvos" {
     assert tv.default_runtime_pkg == "@nativescript/tvos"
 }
 
-test "apple_podfile_and_xcodebuild_args" {
+test "apple_podfile_escaping_export_options_and_xcodebuild_args" {
     let spec = target_spec(.Ios)?
-    let podfile = render_podfile(spec, "DemoApp", ["pod 'AFNetworking', '~> 4.0'"], true)
-    assert podfile.contains("target 'DemoApp' do")
+    let podfile = render_podfile(spec, "O'Brien's App", ["pod 'AFNetworking', '~> 4.0'"], true)
+    assert podfile.contains("target 'O\\'Brien\\'s App' do")
     assert podfile.contains("platform :ios, '13.0'")
     assert podfile.contains("pod 'AFNetworking'")
     assert podfile.contains("overridePods enabled")
 
-    let args = build_xcodebuild_args(
-        ns.core.ports.BuildRequest {
-            project_dir: "/proj",
-            platform: .Ios,
-            release: true,
-            for_appstore: true,
-            team_id: .Some("TEAM123"),
-            provision: .Some("DistProfile"),
-        },
-        spec,
-        "DemoApp",
-        "/proj/platforms/ios",
-        true,
-    )
+    let req = ns.core.ports.BuildRequest {
+        project_dir: "/proj",
+        platform: .Ios,
+        release: true,
+        for_appstore: true,
+        team_id: .Some("TEAM&123"),
+        provision: .Some("Dist<Profile>"),
+    }
+    let args = build_xcodebuild_args(req, spec, "DemoApp", "/proj/platforms/ios", true)
     assert args.contains("-workspace")
     assert args.contains("-sdk")
     assert args.contains("iphoneos")
     assert args.contains("Release")
-    assert args.contains("DEVELOPMENT_TEAM=TEAM123")
-    assert args.contains("PROVISIONING_PROFILE_SPECIFIER=DistProfile")
     assert args.contains("archive")
+
+    let plist = render_export_options_plist(req, "org.nativescript.demo")
+    assert plist.contains("<string>app-store</string>")
+    assert plist.contains("<string>TEAM&amp;123</string>")
+    assert plist.contains("<string>Dist&lt;Profile&gt;</string>")
+
+    let exp_args = build_export_archive_args("/a.xcarchive", "/export", "/ExportOptions.plist")
+    assert exp_args.contains("-exportArchive")
+    assert exp_args.contains("-exportOptionsPlist")
+    assert exp_args.contains("/ExportOptions.plist")
+}
+
+test "apple_copy_artifact_supports_app_dir_bundle_and_ipa_file" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/build/DemoApp.app/Frameworks")?
+        std.sys.write_text("/build/DemoApp.app/Info.plist", "<plist/>")?
+        std.sys.write_text("/build/DemoApp.app/Frameworks/NativeScript.framework", "BIN")?
+        copy_apple_artifact("/build/DemoApp.app", "/dist/DemoApp.app")?
+        assert std.sys.Fs.read_text("/dist/DemoApp.app/Info.plist")? == "<plist/>"
+        assert std.sys.Fs.read_text("/dist/DemoApp.app/Frameworks/NativeScript.framework")? == "BIN"
+
+        std.sys.write_text("/build/DemoApp.ipa", "IPA_BYTES")?
+        copy_apple_artifact("/build/DemoApp.ipa", "/dist/DemoApp.ipa")?
+        assert std.sys.Fs.read_text("/dist/DemoApp.ipa")? == "IPA_BYTES"
+    }
 }
 
 test "apple_guard_returns_unsupported_on_non_macos" {
@@ -67,20 +85,32 @@ test "apple_guard_returns_unsupported_on_non_macos" {
     }
 }
 
-test "custom_platform_runtime_resolution" {
+test "custom_platform_runtime_resolution_and_containment" {
     let blocks: Map<str, str> = Map.new()
     blocks.insert("windows", "{\"runtimePackageName\":\"@myorg/ns-windows\"}")
     let cfg = ns.core.config.NativeScriptConfig { custom_blocks_raw_json: blocks }
     assert ns.platforms.custom_platform.resolve_custom_runtime_package(cfg, "windows") == "@myorg/ns-windows"
     assert ns.platforms.custom_platform.resolve_custom_runtime_package(cfg, "linux") == "@nativescript/linux"
+
+    assert (try ns.platforms.driver.resolve_platform_dir("/proj", "../escape", "windows")).is_err()
+    assert (try ns.platforms.driver.resolve_platform_dir("/proj", "/abs/path", "ios")).is_err()
+    assert (try ns.platforms.driver.resolve_platform_dir("/proj", "platforms", "../evil")).is_err()
 }
 
-test "assets_resolution_and_shell_arg_splitting" {
+test "assets_resolution_and_windows_shell_arg_splitting" {
     let toks = ns.platforms.assets.split_shell_args("--stacktrace -Pmsg=\"hello world\" 'single arg'")
     assert toks.len() == 3
     assert toks[0] == "--stacktrace"
     assert toks[1] == "-Pmsg=hello world"
     assert toks[2] == "single arg"
+
+    // Windows trailing backslashes & UNC paths inside double quotes
+    let win_toks = ns.platforms.assets.split_shell_args("-Pdir=\"C:\\Users\\dev\\\\\" --info \"\\\\server\\share\\dir\" -Pq=\"say \\\"hi\\\"\"")
+    assert win_toks.len() == 4
+    assert win_toks[0] == "-Pdir=C:\\Users\\dev\\"
+    assert win_toks[1] == "--info"
+    assert win_toks[2] == "\\\\server\\share\\dir"
+    assert win_toks[3] == "-Pq=say \"hi\""
 
     let env_map = std.sys.EnvMap.empty()
         .set("NS_CLI_ASSETS_DIR", "/override-assets")?
@@ -106,7 +136,24 @@ priv layer DummyAppStoreProc: ns.core.ports.ProcessRunner {
     fn which(program: str) -> Option<str> { .Some(program.clone()) }
 }
 
-test "appstore_parse_and_host_guard" {
+test "appstore_altool_uses_env_var_secrets_not_argv_and_host_guard" {
+    let spec = ns.platforms.appstore.build_altool_spec(
+        "--upload-app",
+        ["-f", "/dist/app.ipa", "-t", "ios"],
+        .Some("dev@example.com"),
+        .Some("TOP_SECRET_APPLE_PASS"),
+        .Some("SECRET_SESSION_B64"),
+        .Some("altool"),
+    )
+    assert spec.args.contains("@env:NS_APPLE_PASSWORD")
+    assert spec.args.contains("@env:NS_APPLE_SESSION_TOKEN")
+    for a in spec.args {
+        assert !a.contains("TOP_SECRET_APPLE_PASS")
+        assert !a.contains("SECRET_SESSION_B64")
+    }
+    assert spec.env.get_view("NS_APPLE_PASSWORD").map { move v => v.to_owned() } == .Some("TOP_SECRET_APPLE_PASS")
+    assert spec.env.get_view("NS_APPLE_SESSION_TOKEN").map { move v => v.to_owned() } == .Some("SECRET_SESSION_B64")
+
     let parsed = ns.platforms.appstore.parse_appstore_apps_output("# header\ncom.acme.one\n\ncom.acme.two\n")
     assert parsed.len() == 2
     assert parsed[0] == "com.acme.one"
