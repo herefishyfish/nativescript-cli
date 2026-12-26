@@ -195,3 +195,68 @@ test "ConfigLoaderLive set_config_value updates static configs and rejects callb
         }
     }
 }
+
+test "ConfigLoaderLive evaluates real dynamic ESM and CJS defineConfig via Node without duplicate identifier collision" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.SystemStdio,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerLive,
+        ns.infra.config_loader.ConfigLoaderLive,
+    } {
+        if ns.core.ports.ProcessRunner.which("node").is_none() {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ns-dyn-cfg-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let dir = tmp.path()
+        std.sys.write_text("$dir/package.json", "{\"name\":\"dynprobe\",\"version\":\"1.0.0\"}")?
+        std.sys.write_text(
+            "$dir/nativescript.config.ts",
+            """
+import { defineConfig, mergeConfig } from 'nativescript';
+import type { ConfigEnv } from 'nativescript';
+
+export default defineConfig((env: ConfigEnv) => mergeConfig(
+  { id: 'org.nativescript.dynprobe' },
+  { appPath: env.platform === 'ios' ? 'src-ios' : 'src-android' }
+));
+""",
+        )?
+
+        let ios_cfg = ns.core.ports.ConfigLoader.load_project_config(
+            dir,
+            ns.core.config.ConfigEnv { platform: .Some("ios"), project_dir: dir.clone() },
+            .None,
+        )?
+        assert ios_cfg.id == "org.nativescript.dynprobe"
+        assert ios_cfg.app_path == "src-ios"
+        assert ios_cfg.source_kind is .NodeDynamicEval
+
+        let and_cfg = ns.core.ports.ConfigLoader.load_project_config(
+            dir,
+            ns.core.config.ConfigEnv { platform: .Some("android"), project_dir: dir.clone() },
+            .None,
+        )?
+        assert and_cfg.app_path == "src-android"
+        assert and_cfg.source_kind is .NodeDynamicEval
+
+        // Also test CJS `const { defineConfig } = require('nativescript')`
+        std.sys.write_text(
+            "$dir/cjs.config.js",
+            "const { defineConfig } = require('nativescript');\nmodule.exports = defineConfig((env) => ({ id: 'org.nativescript.cjs', appPath: env.platform || 'src' }));\n",
+        )?
+        let cjs_cfg = ns.core.ports.ConfigLoader.load_project_config(
+            dir,
+            ns.core.config.ConfigEnv { platform: .Some("visionos"), project_dir: dir.clone() },
+            .Some("cjs.config.js"),
+        )?
+        assert cjs_cfg.id == "org.nativescript.cjs"
+        assert cjs_cfg.app_path == "visionos"
+        assert cjs_cfg.source_kind is .NodeDynamicEval
+    }
+}

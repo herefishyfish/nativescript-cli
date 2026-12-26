@@ -249,6 +249,37 @@ if (Test-Path $f4) {
     Write-Host "`n[5] Skipping missing fixture: $f4" -ForegroundColor DarkYellow
 }
 
+Write-Host "`n[6] Dynamic Config (NodeDynamicEval temp fixture)" -ForegroundColor Yellow
+$dynDir = Join-Path $env:TEMP ("ns-dyn-smoke-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+try {
+    New-Item -ItemType Directory -Force -Path $dynDir | Out-Null
+    Set-Content -Path (Join-Path $dynDir "package.json") -Value '{"name":"dynprobe","version":"1.0.0"}' -Encoding Ascii
+    $dynConfig = @"
+import { defineConfig, mergeConfig } from 'nativescript';
+
+export default defineConfig((env) => mergeConfig(
+  { id: 'org.nativescript.dynprobe' },
+  { appPath: env.platform === 'ios' ? 'src-ios' : 'src-android' }
+));
+"@
+    Set-Content -Path (Join-Path $dynDir "nativescript.config.ts") -Value $dynConfig -Encoding Ascii
+
+    $j = Assert-JsonOk "dynamic config list --platform ios --json" (Invoke-Ns @("config", "list", "--json", "--platform", "ios", "--no-local-cli", "--path", $dynDir))
+    if ($j) {
+        Assert-Check "dynamic config ios id == org.nativescript.dynprobe" ($j.data.id -eq "org.nativescript.dynprobe") "id=$($j.data.id)"
+        Assert-Check "dynamic config ios appPath == src-ios" ($j.data.appPath -eq "src-ios") "appPath=$($j.data.appPath)"
+        Assert-Check "dynamic config ios source_kind == NodeDynamicEval" ($j.data.source_kind -eq "NodeDynamicEval") "source_kind=$($j.data.source_kind)"
+    }
+
+    $j = Assert-JsonOk "dynamic config list --platform android --json" (Invoke-Ns @("config", "list", "--json", "--platform", "android", "--no-local-cli", "--path", $dynDir))
+    if ($j) {
+        Assert-Check "dynamic config android appPath == src-android" ($j.data.appPath -eq "src-android") "appPath=$($j.data.appPath)"
+        Assert-Check "dynamic config android source_kind == NodeDynamicEval" ($j.data.source_kind -eq "NodeDynamicEval") "source_kind=$($j.data.source_kind)"
+    }
+} finally {
+    if (Test-Path $dynDir) { Remove-Item -Recurse -Force $dynDir -ErrorAction SilentlyContinue }
+}
+
 Write-Host "`n==> Smoke Suite Summary: passed=$script:Passed failed=$script:Failed" -ForegroundColor Cyan
 if ($script:Failed -gt 0) { exit 1 }
 exit 0
