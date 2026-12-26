@@ -332,3 +332,74 @@ test "cli_end_to_end_plugins_hooks_devices_settings_doctor_and_help" {
         assert ok_env.contains("\"command\": \"info\"")
     }
 }
+
+test "cli_regressions_bom_json_and_non_platform_dirs" {
+    let fake = std.sync.Shared.new(std.sync.Mutex.new(make_test_fake()))
+    defer release_fake(move fake)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Empty,
+        std.sys.Clock.Fixed,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(fake),
+        ns.infra.settings.SettingsStoreLive(.Some("/profile")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+        ns.infra.hooks.HookRunnerLive(false),
+        ns.infra.extensions.ExtensionHostLive,
+        ns.infra.scanner.ProjectScannerLive,
+        ns.platforms.bundler.Bundler.Live,
+        ns.platforms.driver.PlatformDriver.Live,
+        ns.platforms.driver.PlatformDriver.WithHooks,
+        ns.platforms.devices.DeviceBridge.Live,
+        ns.platforms.doctor.DoctorService.Live,
+        ns.platforms.scaffold.ScaffoldService.Live,
+        ns.platforms.appstore.AppStoreService.Live,
+        ns.cli.dispatch.CommandExecutor.Live,
+    } {
+        seed_sample_project("/work/bom-demo")?
+        // Overwrite package.json with UTF-8 BOM (EF BB BF) as PowerShell 5.1 does
+        let bom_bytes = std.bytes.Bytes.new()
+        bom_bytes.push_byte(239u8)
+        bom_bytes.push_byte(187u8)
+        bom_bytes.push_byte(191u8)
+        bom_bytes.push_str("{\"name\":\"bom-app\",\"version\":\"1.0.0\",\"dependencies\":{\"@nativescript/core\":\"^9.0.0\"}}")
+        std.sys.Fs.write("/work/bom-demo/package.json", std.bytes.Bytes.into_vec(move bom_bytes))?
+
+        // Create staging subdirs under platforms/ that must NOT be reported as platforms
+        std.sys.Fs.make_dir_all("/work/bom-demo/platforms/tempPlugin")?
+        std.sys.Fs.make_dir_all("/work/bom-demo/platforms/compiled")?
+        // Remove .nshashes and leave legacy build.gradle to test prepared detection
+        std.sys.Fs.remove("/work/bom-demo/platforms/android/.nshashes")?
+        std.sys.write_text("/work/bom-demo/platforms/android/build.gradle", "// gradle\n")?
+
+        let g = ns.core.model.GlobalOptions {
+            project_path: .Some("/work/bom-demo"),
+            profile_dir: .Some("/profile"),
+        }
+
+        let info_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "info",
+            global: g.clone(),
+        })?
+        assert info_out.exit_code == 0
+        assert info_out.summary.contains("bom-app")
+        assert !info_out.summary.contains("tempplugin")
+        assert !info_out.summary.contains("compiled")
+
+        let plat_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "platform|*list",
+            global: g.clone(),
+        })?
+        assert plat_out.exit_code == 0
+        assert plat_out.summary.contains("android")
+        assert plat_out.summary.contains("prepared")
+        assert !plat_out.summary.contains("not prepared")
+        assert !plat_out.summary.contains("tempplugin")
+        assert !plat_out.summary.contains("compiled")
+    }
+}

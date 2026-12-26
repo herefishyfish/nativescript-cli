@@ -155,16 +155,28 @@ priv fn collect_platform_summaries(
         }
     }
 
-    // Also inspect subdirectories under `<buildPath>/`
+    // Also inspect subdirectories under `<buildPath>/` (ignoring staging dirs like `tempPlugin`, `compiled`)
     let platforms_root = ns.infra.join_path(project_dir, cfg.build_path)
     if ns.infra.is_dir(platforms_root) {
         if (try std.sys.Fs.list(platforms_root)).ok() is .Some(entries) {
             for e in entries {
-                if !(e.kind is .Dir) || e.name.starts_with(".") { continue }
+                if !(e.kind is .Dir) || ns.core.model.is_known_non_platform_dir(e.name) { continue }
                 let low = std.text.ascii_lower_str(e.name)
                 if !seen_names.contains(low) {
-                    let _ = seen_names.insert(low.clone())
-                    candidates.push(ns.core.model.PlatformKind.parse(low))
+                    let parsed_plat = ns.core.model.PlatformKind.parse(low)
+                    let is_real_custom = match parsed_plat {
+                        .Custom(cname) => {
+                            let pkg = "@nativescript/$cname"
+                            cfg.custom_blocks_raw_json.contains(cname)
+                                || has_dep(deps, dev_deps, pkg)
+                                || ns.infra.is_file(ns.infra.join_path(ns.infra.join_path(project_dir, "node_modules/$pkg"), "package.json"))
+                        }
+                        _ => true
+                    }
+                    if is_real_custom {
+                        let _ = seen_names.insert(low.clone())
+                        candidates.push(move parsed_plat)
+                    }
                 }
             }
         }

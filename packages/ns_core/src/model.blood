@@ -61,6 +61,19 @@ pub fn PlatformKind.app_resources_subdir(p: PlatformKind) -> str {
     }
 }
 
+/// Returns true for internal/staging subdirectories under `platforms/` that are NOT NativeScript platforms
+/// (such as `tempPlugin`, `compiled`, `temp`, `build`, `cache`, or dot-prefixed folders).
+pub fn is_known_non_platform_dir(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name.trim())
+    if low.is_empty() || low.starts_with(".") {
+        return true
+    }
+    match low {
+        "tempplugin" | "compiled" | "temp" | "tmp" | "build" | "cache" | "node_modules" => true
+        _ => false
+    }
+}
+
 /// Open-closed bundler identifier.
 @derive(Eq, Hash, Show, std.Json)
 pub enum BundlerKind {

@@ -384,7 +384,7 @@ pub fn route_args(reg: CommandRegistry, raw_args: Vec<str>, ctx: RouteContext) -
                 return .HelpRequested { command_id: .Some(cid) }
             }
             if cid == "tui" || cid == "start" {
-                if !ctx.no_tui {
+                if ctx.is_tty && !ctx.no_tui {
                     return .LaunchTui
                 }
             }

@@ -123,6 +123,12 @@ Assert-Check "unknown command exits 2 with fuzzy suggestion 'build android'" ($r
 $r = Invoke-Ns @("--complete", "powershell")
 Assert-Check "ns --complete powershell outputs completer" ($r.ExitCode -eq 0 -and $r.Stdout -match "Register-ArgumentCompleter") "exit=$($r.ExitCode)"
 
+$r = Invoke-Ns @("start")
+Assert-Check "non-TTY ns start exits 0 with helpful message" ($r.ExitCode -eq 0 -and $r.Stdout -match "interactive terminal") "exit=$($r.ExitCode) out=$($r.Stdout.Trim())"
+
+$r = Invoke-Ns @("tui")
+Assert-Check "non-TTY ns tui exits 0 with helpful message" ($r.ExitCode -eq 0 -and $r.Stdout -match "interactive terminal") "exit=$($r.ExitCode) out=$($r.Stdout.Trim())"
+
 # 2. Fixture 1: bluesky-nativescript (React)
 $f1 = Join-Path $FixturesRoot "bluesky-nativescript"
 if (Test-Path $f1) {
@@ -144,7 +150,13 @@ if (Test-Path $f1) {
     $null = Assert-JsonOk "bluesky plugin scan --json" (Invoke-Ns @("plugin", "scan", "--json", "--no-local-cli", "--path", $f1))
     $null = Assert-JsonOk "bluesky fonts --json" (Invoke-Ns @("fonts", "--json", "--no-local-cli", "--path", $f1))
     $null = Assert-JsonOk "bluesky hooks list --json" (Invoke-Ns @("hooks", "list", "--json", "--no-local-cli", "--path", $f1))
-    $null = Assert-JsonOk "bluesky platform list --json" (Invoke-Ns @("platform", "list", "--json", "--no-local-cli", "--path", $f1))
+    $j = Assert-JsonOk "bluesky platform list --json" (Invoke-Ns @("platform", "list", "--json", "--no-local-cli", "--path", $f1))
+    if ($j) {
+        $pnames = @($j.data | ForEach-Object { if ($_.platform -is [string]) { $_.platform } else { $_.platform.Custom.'0' } })
+        Assert-Check "bluesky platform list excludes tempplugin/compiled" (($pnames -notcontains "tempplugin") -and ($pnames -notcontains "compiled")) "platforms=$($pnames -join ',')"
+        $andPlat = $j.data | Where-Object { $_.platform -eq "Android" } | Select-Object -First 1
+        if ($andPlat) { Assert-Check "bluesky android platform reports prepared == true" ($andPlat.prepared -eq $true) "prepared=$($andPlat.prepared)" }
+    }
     $null = Assert-JsonOk "bluesky clean --dry-run --json" (Invoke-Ns @("clean", "--dry-run", "--json", "--no-local-cli", "--path", $f1))
 
     $after = Get-GitStatusSnapshot $f1
@@ -172,6 +184,13 @@ if (Test-Path $f2) {
     $j = Assert-JsonOk "fosi-audio plugin scan --json" (Invoke-Ns @("plugin", "scan", "--json", "--no-local-cli", "--path", $f2))
     if ($j) { Assert-Check "fosi-audio discovered native plugins (>= 5)" ($j.data.included.Count -ge 5) "count=$($j.data.included.Count)" }
 
+    $j = Assert-JsonOk "fosi-audio platform list --json" (Invoke-Ns @("platform", "list", "--json", "--no-local-cli", "--path", $f2))
+    if ($j) {
+        $pnames = @($j.data | ForEach-Object { if ($_.platform -is [string]) { $_.platform } else { $_.platform.Custom.'0' } })
+        Assert-Check "fosi-audio platform list excludes tempplugin/compiled" (($pnames -notcontains "tempplugin") -and ($pnames -notcontains "compiled")) "platforms=$($pnames -join ',')"
+        $andPlat = $j.data | Where-Object { $_.platform -eq "Android" } | Select-Object -First 1
+        if ($andPlat) { Assert-Check "fosi-audio android platform reports prepared == true" ($andPlat.prepared -eq $true) "prepared=$($andPlat.prepared)" }
+    }
     $null = Assert-JsonOk "fosi-audio fonts --json" (Invoke-Ns @("fonts", "--json", "--no-local-cli", "--path", $f2))
     $null = Assert-JsonOk "fosi-audio hooks list --json" (Invoke-Ns @("hooks", "list", "--json", "--no-local-cli", "--path", $f2))
 

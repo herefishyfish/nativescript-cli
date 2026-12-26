@@ -95,9 +95,19 @@ pub fn write_text_atomic(path: str, text: str) needs { std.sys.Fs } fails { ns.c
     }
 }
 
+/// Strips a leading UTF-8 BOM (`\uFEFF` / bytes EF BB BF) when present.
+pub fn strip_utf8_bom(text: str) -> str {
+    if text.len() >= 3 && text.byte(0) == 239u8 && text.byte(1) == 187u8 && text.byte(2) == 191u8 {
+        let rest: view str = text[3..]
+        rest.to_owned()
+    } else {
+        text.clone()
+    }
+}
+
 pub fn read_text_cli(path: str) -> str needs { std.sys.Fs } fails { ns.core.error.CliError } {
     try {
-        std.sys.Fs.read_text(path)?
+        strip_utf8_bom(std.sys.Fs.read_text(path)?)
     } catch {
         std.sys.IoError { path: ep, kind } => fail io_to_cli(path, std.sys.IoError { path: ep, kind })
         std.Malformed { .. } => fail ns.core.error.io_err(path, "invalid UTF-8")

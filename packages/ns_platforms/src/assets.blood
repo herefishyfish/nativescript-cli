@@ -117,9 +117,18 @@ pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+pub fn strip_utf8_bom(text: str) -> str {
+    if text.len() >= 3 && text.byte(0) == 239u8 && text.byte(1) == 187u8 && text.byte(2) == 191u8 {
+        let rest: view str = text[3..]
+        rest.to_owned()
+    } else {
+        text.clone()
+    }
+}
+
 pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     try {
-        .Some(std.sys.Fs.read_text(path)?)
+        .Some(strip_utf8_bom(std.sys.Fs.read_text(path)?))
     } catch {
         std.sys.IoError { .. } => .None
         std.Malformed { .. } => .None
@@ -128,7 +137,7 @@ pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
 
 pub fn read_text_cli(path: str) -> str needs { std.sys.Fs } fails { ns.core.error.CliError } {
     try {
-        std.sys.Fs.read_text(path)?
+        strip_utf8_bom(std.sys.Fs.read_text(path)?)
     } catch {
         std.sys.IoError { path: p, kind } => fail ns.core.error.io_err(p, "$kind")
         std.Malformed { .. } => fail ns.core.error.io_err(path, "file is not valid UTF-8")

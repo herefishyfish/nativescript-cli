@@ -69,7 +69,7 @@
 
 ## 4. Verification Tiers
 
-1. **Pure VM Unit Tests (`ns_core`):** `.\scripts\blood.ps1 test --engine vm`
+1. **Pure VM Unit Tests (`ns_core`):** `.\scripts\blood.ps1 test --engine vm -k ns.core`
 2. **Workspace Integration Tests (`ns_infra`, `ns_platforms`, `ns_cli`):** `.\scripts\test.ps1` (`blood check`, `blood lint` with 0 findings, native `blood test` using `MemFs`, `Env.Fixed`, `Stdio.Capture`, `ProcessRunnerFake`)
 3. **Deterministic TUI Tests (`ns_tui`):** `tui.TestApp<TuiMsg>` at `120x40` and `80x24`
 4. **Compiled Binary Read-Only Fixture Smoke Tests:** `.\scripts\build.ps1` + `.\scripts\smoke-fixtures.ps1`

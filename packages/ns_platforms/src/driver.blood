@@ -21,7 +21,7 @@ priv fn list_installed_platforms(
     }
     let entries = (try std.sys.Fs.list(build_root)).ok() ?? []
     for entry in entries {
-        if !(entry.kind is .Dir) {
+        if !(entry.kind is .Dir) || ns.core.model.is_known_non_platform_dir(entry.name) {
             continue
         }
         let platform = ns.core.model.PlatformKind.parse(entry.name)
@@ -35,12 +35,26 @@ priv fn list_installed_platforms(
         let runtime_ver = ns.platforms.assets.read_package_version(
             ns.platforms.assets.join_path3(project_dir, "node_modules/$runtime_pkg", "package.json"),
         )
+        let is_valid_platform = match platform {
+            .Custom(cname) => cfg.custom_blocks_raw_json.contains(cname) || runtime_ver.is_some()
+            _ => true
+        }
+        if !is_valid_platform {
+            continue
+        }
         let plat_dir = ns.platforms.assets.join_path(build_root, entry.name)
         let prepared = match platform {
             .Android => ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, "nativescript-gradle.json"))
                 || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, ".nshashes"))
+                || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, ".nsprepareinfo"))
+                || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, ".ns-prepare-info.json"))
+                || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, "build.gradle"))
+                || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, "app/build.gradle"))
             _ => ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, "app/package.json"))
                 || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, "Podfile"))
+                || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, ".nsprepareinfo"))
+                || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, ".ns-prepare-info.json"))
+                || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(plat_dir, ".nshashes"))
         }
         out.push(ns.core.ports.InstalledPlatformSummary {
             platform,

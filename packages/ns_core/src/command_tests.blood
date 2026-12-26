@@ -54,6 +54,18 @@ test "route_args_hierarchy_defaults_aliases_and_tty_tui" {
     assert route_args(reg, [], non_tty) is .HelpRequested { command_id: .None }
     assert route_args(reg, ["--version"], non_tty) is .VersionRequested
 
+    // `ns start` / `ns tui`: LaunchTui on TTY, clean Matched fallback on non-TTY
+    assert route_args(reg, ["start"], tty_on) is .LaunchTui
+    assert route_args(reg, ["tui"], tty_on) is .LaunchTui
+    match route_args(reg, ["start"], non_tty) {
+        .Matched { command_id, .. } => assert command_id == "start"
+        _ => assert false
+    }
+    match route_args(reg, ["tui"], non_tty) {
+        .Matched { command_id, .. } => assert command_id == "tui"
+        _ => assert false
+    }
+
     // `ns help build android` -> HelpRequested(Some("build|android"))
     match route_args(reg, ["help", "build", "android"], non_tty) {
         .HelpRequested { command_id } => assert command_id == .Some("build|android")
