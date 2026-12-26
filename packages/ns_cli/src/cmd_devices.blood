@@ -1,0 +1,211 @@
+namespace ns.cli.cmd_devices
+
+priv fn resolve_target_device(
+    parsed: ns.core.model.ParsedArgs,
+    platform_hint: Option<ns.core.model.PlatformKind>,
+) -> ns.core.ports.DeviceInfo needs { ns.core.ports.DeviceBridge } fails { ns.core.error.CliError } {
+    if parsed.flag_str("device") is .Some(id) {
+        let p = match platform_hint {
+            .Some(ph) => ph.clone()
+            .None => ns.core.model.PlatformKind.Android
+        }
+        return ns.core.ports.DeviceInfo {
+            id: id.clone(),
+            name: id,
+            platform: p,
+            os_version: "",
+            is_emulator: false,
+            state: .Connected,
+        }
+    }
+    let devs = ns.core.ports.DeviceBridge.list_devices(platform_hint, false)?
+    if devs.is_empty() {
+        fail ns.core.error.CliError.new(
+            .DeviceNotFound,
+            "NS_NO_DEVICE",
+            "No connected device or running emulator found.",
+        ).with_hint("Pass --device <id> or connect a device / boot an emulator.")
+    }
+    devs[0].clone()
+}
+
+priv fn state_label(s: ns.core.ports.DeviceState) -> str {
+    match s {
+        .Connected => "connected"
+        .EmulatorRunning => "emulator-running"
+        .EmulatorAvailable => "emulator-available"
+        .Offline => "offline"
+        .Unauthorized => "unauthorized"
+    }
+}
+
+priv fn handle_list_devices(
+    platform_filter: Option<ns.core.model.PlatformKind>,
+    parsed: ns.core.model.ParsedArgs,
+) -> ns.core.ports.CommandOutcome needs { ns.core.ports.DeviceBridge } fails { ns.core.error.CliError } {
+    let filter: Option<ns.core.model.PlatformKind> = match platform_filter {
+        .Some(p) => .Some(p.clone())
+        .None => match parsed.positional(0) {
+            .Some(raw) if !raw.trim().is_empty() => .Some(ns.core.model.PlatformKind.parse(raw))
+            _ => .None
+        }
+    }
+    let include_avail = parsed.flag_bool("available-devices", false)
+    let devs = ns.core.ports.DeviceBridge.list_devices(filter, include_avail)?
+    let b = std.bytes.Bytes.new()
+    if devs.is_empty() {
+        b.push_str("No devices found.")
+    } else {
+        b.push_str("Devices (${devs.len()}):")
+        for d in devs {
+            let kind = if d.is_emulator { "emulator" } else { "device" }
+            b.push_str("\n  - ${d.id}  |  ${d.name}  |  ${d.platform.canonical_name()} ${d.os_version}  |  $kind (${state_label(d.state)})")
+        }
+    }
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: b.to_str() ?? "",
+        data_json: .Some(std.json.encode(devs)),
+    }
+}
+
+priv fn resolve_app_id(
+    explicit: Option<str>,
+    platform: ns.core.model.PlatformKind,
+    global: ns.core.model.GlobalOptions,
+) -> str needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
+} fails { ns.core.error.CliError } {
+    if explicit is .Some(a) && !a.trim().is_empty() {
+        return a.clone()
+    }
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv { platform: .Some(platform.canonical_name()), project_dir: project_dir.clone() },
+        global.config_name,
+    )?
+    let id = ns.core.config.effective_app_id(cfg, platform)
+    if id.is_empty() {
+        fail ns.core.error.usage("Could not determine app ID; pass <appId> explicitly.")
+    }
+    id
+}
+
+pub fn dispatch(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.DeviceBridge,
+} fails { ns.core.error.CliError } {
+    match command_id {
+        "device|*list" | "devices|*list" => handle_list_devices(.None, parsed)?
+        "device|android" | "devices|android" => handle_list_devices(.Some(.Android), parsed)?
+        "device|ios" | "devices|ios" => handle_list_devices(.Some(.Ios), parsed)?
+        "device|log" => {
+            let dev = resolve_target_device(parsed, .None)?
+            ns.core.ports.DeviceBridge.stream_logs(dev.id, dev.platform, parsed.positional(0))?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Log stream finished for ${dev.id}.",
+                data_json: .Some("{\"device\":${std.json.encode(dev.id)}}"),
+            }
+        }
+        "device|run" => {
+            let dev = resolve_target_device(parsed, .None)?
+            let app_id = resolve_app_id(parsed.positional(0), dev.platform, global)?
+            ns.core.ports.DeviceBridge.run_app(dev.id, dev.platform, app_id, true)?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Launched $app_id on ${dev.id}.",
+                data_json: .Some("{\"device\":${std.json.encode(dev.id)},\"appId\":${std.json.encode(app_id)}}"),
+            }
+        }
+        "device|stop" => {
+            let dev = resolve_target_device(parsed, .None)?
+            let app_id = resolve_app_id(parsed.positional(0), dev.platform, global)?
+            ns.core.ports.DeviceBridge.stop_app(dev.id, dev.platform, app_id)?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Stopped $app_id on ${dev.id}.",
+                data_json: .Some("{\"device\":${std.json.encode(dev.id)},\"appId\":${std.json.encode(app_id)}}"),
+            }
+        }
+        "device|list-applications" => {
+            let dev = resolve_target_device(parsed, .None)?
+            let apps = ns.core.ports.DeviceBridge.list_applications(dev.id, dev.platform)?
+            let b = std.bytes.Bytes.new()
+            b.push_str("Installed applications on ${dev.id} (${apps.len()}):")
+            for a in apps { b.push_str("\n  - $a") }
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: b.to_str() ?? "",
+                data_json: .Some(std.json.encode(apps)),
+            }
+        }
+        "device|uninstall" => {
+            let dev = resolve_target_device(parsed, .None)?
+            let app_id = resolve_app_id(parsed.positional(0), dev.platform, global)?
+            ns.core.ports.DeviceBridge.uninstall_app(dev.id, dev.platform, app_id)?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Uninstalled $app_id from ${dev.id}.",
+                data_json: .Some("{\"device\":${std.json.encode(dev.id)},\"appId\":${std.json.encode(app_id)}}"),
+            }
+        }
+        "device|list-files" => {
+            let remote_path = match parsed.positional(0) {
+                .Some(p) => p
+                .None => fail ns.core.error.usage("Usage: ns device list-files <path> [appId] [--device <id>]")
+            }
+            let dev = resolve_target_device(parsed, .None)?
+            let app_id = resolve_app_id(parsed.positional(1), dev.platform, global)?
+            let files = ns.core.ports.DeviceBridge.list_files(dev.id, dev.platform, app_id, remote_path)?
+            let b = std.bytes.Bytes.new()
+            for f in files { b.push_str("$f\n") }
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: (b.to_str() ?? "").trim(),
+                data_json: .Some(std.json.encode(files)),
+            }
+        }
+        "device|get-file" => {
+            let remote_path = match parsed.positional(0) {
+                .Some(p) => p
+                .None => fail ns.core.error.usage("Usage: ns device get-file <path> [appId] [--file <dest>] [--device <id>]")
+            }
+            let dev = resolve_target_device(parsed, .None)?
+            let app_id = resolve_app_id(parsed.positional(1), dev.platform, global)?
+            let dest = parsed.flag_str("file") ?? ns.infra.file_basename(remote_path)
+            ns.core.ports.DeviceBridge.get_file(dev.id, dev.platform, app_id, remote_path, dest)?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Pulled $remote_path -> $dest.",
+                data_json: .Some("{\"remote\":${std.json.encode(remote_path)},\"local\":${std.json.encode(dest)}}"),
+            }
+        }
+        "device|put-file" => {
+            let local_src = match parsed.positional(0) {
+                .Some(p) => p
+                .None => fail ns.core.error.usage("Usage: ns device put-file <localPath> <devicePath> [appId] [--device <id>]")
+            }
+            let remote_path = match parsed.positional(1) {
+                .Some(p) => p
+                .None => fail ns.core.error.usage("Usage: ns device put-file <localPath> <devicePath> [appId] [--device <id>]")
+            }
+            let dev = resolve_target_device(parsed, .None)?
+            let app_id = resolve_app_id(parsed.positional(2), dev.platform, global)?
+            ns.core.ports.DeviceBridge.put_file(dev.id, dev.platform, app_id, local_src, remote_path)?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Pushed $local_src -> $remote_path.",
+                data_json: .Some("{\"local\":${std.json.encode(local_src)},\"remote\":${std.json.encode(remote_path)}}"),
+            }
+        }
+        _ => fail ns.core.error.unknown_command(command_id, .None)
+    }
+}

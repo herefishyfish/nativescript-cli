@@ -1,0 +1,494 @@
+namespace ns.cli.cmd_project
+
+priv fn resolve_template_flag(parsed: ns.core.model.ParsedArgs) -> str {
+    if parsed.flag_str("template") is .Some(t) {
+        return t
+    }
+    if parsed.flag_bool("ng", false) || parsed.flag_bool("angular", false) { return "ng" }
+    if parsed.flag_bool("vue", false) || parsed.flag_bool("vuejs", false) { return "vue" }
+    if parsed.flag_bool("react", false) || parsed.flag_bool("reactjs", false) { return "react" }
+    if parsed.flag_bool("svelte", false) { return "svelte" }
+    if parsed.flag_bool("solid", false) { return "solid" }
+    if parsed.flag_bool("vision-ng", false) { return "vision-ng" }
+    if parsed.flag_bool("vision-vue", false) { return "vision-vue" }
+    if parsed.flag_bool("vision-react", false) { return "vision-react" }
+    if parsed.flag_bool("vision-solid", false) { return "vision-solid" }
+    if parsed.flag_bool("vision-svelte", false) { return "vision-svelte" }
+    if parsed.flag_bool("vision", false) { return "vision" }
+    if parsed.flag_bool("js", false) || parsed.flag_bool("javascript", false) { return "javascript" }
+    "tsc"
+}
+
+priv fn handle_create(
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs { ns.core.ports.ScaffoldService } fails { ns.core.error.CliError } {
+    let name = match parsed.positional(0) {
+        .Some(n) if !n.trim().is_empty() => n
+        _ => fail ns.core.error.usage("Usage: ns create <projectName> [--template <name>] [--appid <id>]")
+    }
+    let base_dir = global.project_path.clone() ?? "."
+    let target_dir = ns.infra.join_path(base_dir, name)
+    let template = resolve_template_flag(parsed)
+    let created = ns.core.ports.ScaffoldService.create_project(ns.core.ports.CreateProjectRequest {
+        name: name.clone(),
+        target_dir,
+        template: template.clone(),
+        app_id: parsed.flag_str("appid"),
+        force: parsed.flag_bool("force", false),
+        ignore_scripts: parsed.flag_bool("ignore-scripts", false),
+        init_git: parsed.flag_bool("git", true),
+    })?
+    let data = "{\"projectDir\":${std.json.encode(created)},\"name\":${std.json.encode(name)},\"template\":${std.json.encode(template)}}"
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Created NativeScript project '$name' at $created (template: $template).",
+        data_json: .Some(data),
+    }
+}
+
+priv fn handle_clean(
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    std.sys.Fs,
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
+} fails { ns.core.error.CliError } {
+    let dry_run = parsed.flag_bool("dry-run", false)
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv { command: .Some("clean"), project_dir: project_dir.clone() },
+        global.config_name,
+    )?
+    let targets = ns.core.ports.ProjectScanner.clean_targets(project_dir, cfg)?
+    let existing: Vec<str> = []
+    let removed: Vec<str> = []
+    for t in targets {
+        if ns.infra.path_exists(t) {
+            existing.push(t.clone())
+            if !dry_run {
+                try {
+                    if ns.infra.is_dir(t) {
+                        std.sys.Fs.remove_tree(t)?
+                    } else {
+                        std.sys.Fs.remove(t)?
+                    }
+                    removed.push(t.clone())
+                } catch {
+                    std.sys.IoError { kind, .. } => fail ns.core.error.io_err(t, "failed to clean ($kind)")
+                }
+            }
+        }
+    }
+
+    let lines = std.bytes.Bytes.new()
+    if dry_run {
+        lines.push_str("Dry run — clean targets (${existing.len()}):")
+        for p in existing {
+            lines.push_str("\n  - $p")
+        }
+    } else if removed.is_empty() {
+        lines.push_str("Project is already clean (no matching build/cache paths found).")
+    } else {
+        lines.push_str("Cleaned ${removed.len()} path(s):")
+        for p in removed {
+            lines.push_str("\n  - $p")
+        }
+    }
+
+    let dry_s = if dry_run { "true" } else { "false" }
+    let data = "{\"projectDir\":${std.json.encode(project_dir)},\"dryRun\":$dry_s,\"targets\":${std.json.encode(existing)},\"removed\":${std.json.encode(removed)}}"
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: lines.to_str() ?? "",
+        data_json: .Some(data),
+    }
+}
+
+priv fn handle_config_list(
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
+} fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv {
+            command: .Some("config list"),
+            platform: parsed.flag_str("platform"),
+            project_dir: project_dir.clone(),
+        },
+        global.config_name,
+    )?
+    let raw = std.json.encode(cfg)
+    let pretty = (try std.json.format_pretty(raw)).ok() ?? raw
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: pretty.clone(),
+        data_json: .Some(raw),
+    }
+}
+
+priv fn handle_config_get(
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
+} fails { ns.core.error.CliError } {
+    let key = match parsed.positional(0) {
+        .Some(k) if !k.trim().is_empty() => k
+        _ => fail ns.core.error.usage("Usage: ns config get <key> [--platform <p>]")
+    }
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv {
+            command: .Some("config get"),
+            platform: parsed.flag_str("platform"),
+            project_dir: project_dir.clone(),
+        },
+        global.config_name,
+    )?
+    match ns.core.config.config_get_path(cfg, key) {
+        .Some(val) => {
+            let data = "{\"key\":${std.json.encode(key)},\"value\":${std.json.encode(val)}}"
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: val,
+                data_json: .Some(data),
+            }
+        }
+        .None => fail ns.core.error.config_invalid(key, "key not found in resolved nativescript.config")
+    }
+}
+
+priv fn handle_config_set(
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
+} fails { ns.core.error.CliError } {
+    let key = match parsed.positional(0) {
+        .Some(k) if !k.trim().is_empty() => k
+        _ => fail ns.core.error.usage("Usage: ns config set <key> <value>")
+    }
+    let val = match parsed.positional(1) {
+        .Some(v) => v
+        .None => fail ns.core.error.usage("Usage: ns config set <key> <value>")
+    }
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    ns.core.ports.ConfigLoader.set_config_value(project_dir, key, val, global.config_name)?
+    let data = "{\"key\":${std.json.encode(key)},\"value\":${std.json.encode(val)}}"
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Updated $key = $val",
+        data_json: .Some(data),
+    }
+}
+
+priv fn resolve_pm_override(parsed: ns.core.model.ParsedArgs) -> Option<ns.core.model.PackageManagerKind> {
+    if parsed.flag_bool("yarn2", false) { return .Some(.Yarn2) }
+    if parsed.flag_bool("yarn", false) { return .Some(.Yarn) }
+    if parsed.flag_bool("pnpm", false) { return .Some(.Pnpm) }
+    if parsed.flag_bool("bun", false) { return .Some(.Bun) }
+    .None
+}
+
+priv fn handle_install(
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.PackageManager,
+} fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), resolve_pm_override(parsed))?
+    let opts = ns.core.ports.InstallOptions {
+        ignore_scripts: parsed.flag_bool("ignore-scripts", false),
+        link: parsed.flag_bool("link", false),
+        dry_run: parsed.flag_bool("dry-run", false),
+    }
+    if parsed.positional(0) is .Some(mod_name) {
+        ns.core.ports.PackageManager.add_packages(project_dir, pm, [mod_name.clone()], opts)?
+        return ns.core.ports.CommandOutcome {
+            exit_code: 0,
+            summary: "Installed $mod_name using ${pm.canonical_name()}.",
+            data_json: .Some("{\"module\":${std.json.encode(mod_name)},\"packageManager\":${std.json.encode(pm.canonical_name())}}"),
+        }
+    }
+    if !parsed.flag_bool("disable-npm-install", false) {
+        ns.core.ports.PackageManager.install_all(project_dir, pm, opts)?
+    }
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Installed project dependencies using ${pm.canonical_name()}.",
+        data_json: .Some("{\"packageManager\":${std.json.encode(pm.canonical_name())}}"),
+    }
+}
+
+priv fn handle_migrate_or_update(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.PackageManager,
+} fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let snap = ns.core.ports.ProjectScanner.inspect_project(project_dir, global.config_name)?
+    let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), resolve_pm_override(parsed))?
+    let target_ver = parsed.positional(0) ?? "latest"
+    let packages: Vec<str> = ["@nativescript/core@$target_ver"]
+    let dev_packages: Vec<str> = []
+    if snap.dev_dependencies.contains("@nativescript/android") {
+        dev_packages.push("@nativescript/android@$target_ver")
+    }
+    if snap.dev_dependencies.contains("@nativescript/ios") {
+        dev_packages.push("@nativescript/ios@$target_ver")
+    }
+    if snap.dev_dependencies.contains("@nativescript/webpack") {
+        dev_packages.push("@nativescript/webpack@$target_ver")
+    }
+    let dry_run = parsed.flag_bool("dry-run", false)
+    if !dry_run {
+        ns.core.ports.PackageManager.add_packages(
+            project_dir,
+            pm,
+            packages,
+            ns.core.ports.InstallOptions { save_dev: false, ignore_scripts: parsed.flag_bool("ignore-scripts", false) },
+        )?
+        if !dev_packages.is_empty() {
+            ns.core.ports.PackageManager.add_packages(
+                project_dir,
+                pm,
+                dev_packages,
+                ns.core.ports.InstallOptions { save_dev: true, ignore_scripts: parsed.flag_bool("ignore-scripts", false) },
+            )?
+        }
+    }
+    let verb = if command_id == "migrate" { "Migrated" } else { "Updated" }
+    let data = "{\"action\":${std.json.encode(command_id)},\"targetVersion\":${std.json.encode(target_ver)},\"packages\":${std.json.encode(packages)},\"devPackages\":${std.json.encode(dev_packages)}}"
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "$verb project '${snap.name}' towards $target_ver via ${pm.canonical_name()}.",
+        data_json: .Some(data),
+    }
+}
+
+priv fn handle_info(
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs { ns.core.ports.ProjectScanner } fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let snap = ns.core.ports.ProjectScanner.inspect_project(project_dir, global.config_name)?
+    let b = std.bytes.Bytes.new()
+    b.push_str("NativeScript CLI: ${ns.core.model.CLI_VERSION} (compat ${ns.core.model.COMPAT_CLI_VERSION})\n")
+    b.push_str("Project:          ${snap.name} (${snap.version})\n")
+    b.push_str("App ID:           ${snap.config.id}\n")
+    b.push_str("Framework:        ${snap.framework.label()}\n")
+    b.push_str("App Path:         ${snap.config.app_path}\n")
+    b.push_str("Bundler:          ${snap.config.bundler}")
+    if snap.bundler_version is .Some(bv) {
+        b.push_str(" ($bv)")
+    }
+    let core_ver = snap.core_version.clone() ?? "not installed"
+    b.push_str("\n@nativescript/core: $core_ver")
+    if snap.local_cli_version is .Some(lv) {
+        b.push_str("\nLocal CLI:        $lv")
+    }
+    if !snap.platforms.is_empty() {
+        b.push_str("\nPlatforms:")
+        for p in snap.platforms {
+            let rv = p.runtime_version.clone() ?? "uninstalled"
+            let prep = if p.prepared { "prepared" } else { "not prepared" }
+            b.push_str("\n  - ${p.platform.canonical_name()} (${p.runtime_package} $rv, $prep)")
+        }
+    }
+    let data = std.json.encode(snap)
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: b.to_str() ?? "",
+        data_json: .Some(data),
+    }
+}
+
+priv fn handle_fonts(
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs { ns.core.ports.ProjectScanner } fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let snap = ns.core.ports.ProjectScanner.inspect_project(project_dir, global.config_name)?
+    let fonts = ns.core.ports.ProjectScanner.scan_fonts(project_dir, snap.config.app_path)?
+    let b = std.bytes.Bytes.new()
+    if fonts.is_empty() {
+        b.push_str("No custom .ttf/.otf fonts found in ${snap.config.app_path}/fonts.")
+    } else {
+        b.push_str("Fonts in ${snap.config.app_path}/fonts (${fonts.len()}):")
+        for f in fonts {
+            b.push_str("\n  ${f.file_name}  |  font-family: '${f.font_family}'; font-weight: ${f.css_weight}; (${f.font_subfamily})")
+        }
+    }
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: b.to_str() ?? "",
+        data_json: .Some(std.json.encode(fonts)),
+    }
+}
+
+priv fn handle_generate(
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ProcessRunner,
+} fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let args: Vec<str> = ["--yes", "@angular/cli", "generate"]
+    for a in parsed.raw_args {
+        args.push(a.clone())
+    }
+    let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
+        program: "npx",
+        args,
+        cwd: .Some(project_dir),
+        stream_tag: .Some("generate"),
+    })?
+    if code != 0 {
+        fail ns.core.error.process_failed("npx @angular/cli generate", code, "schematic generation failed")
+    }
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Schematic generation complete.",
+        data_json: .Some("{\"status\":\"ok\"}"),
+    }
+}
+
+priv fn handle_embed(
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.PlatformDriver,
+} fails { ns.core.error.CliError } {
+    let plat_raw = match parsed.positional(0) {
+        .Some(p) => p
+        .None => fail ns.core.error.usage("Usage: ns embed <platform> [hostProjectPath] [hostProjectModuleName]")
+    }
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv { command: .Some("embed"), platform: .Some(plat_raw.clone()), project_dir: project_dir.clone() },
+        global.config_name,
+    )?
+    let host_path = parsed.flag_str("host-project-path")
+        ?? parsed.positional(1)
+        ?? cfg.embed.host_project_path.clone()
+        ?? fail ns.core.error.usage("Specify host project path via positional arg, --host-project-path, or nativescript.config embed.hostProjectPath.")
+    let host_mod = parsed.flag_str("host-project-module-name")
+        ?? parsed.positional(2)
+        ?? cfg.embed.host_project_module_name.clone()
+        ?? "app"
+    let platform = ns.core.model.PlatformKind.parse(plat_raw)
+    ns.core.ports.PlatformDriver.embed(project_dir, platform, host_path, host_mod)?
+    let data = "{\"platform\":${std.json.encode(platform.canonical_name())},\"hostProjectPath\":${std.json.encode(host_path)},\"hostModule\":${std.json.encode(host_mod)}}"
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Embedded ${platform.canonical_name()} into $host_path (module: $host_mod).",
+        data_json: .Some(data),
+    }
+}
+
+priv fn handle_native_add(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ScaffoldService,
+} fails { ns.core.error.CliError } {
+    if command_id == "native|add" {
+        return ns.core.ports.CommandOutcome {
+            exit_code: 0,
+            summary: "Usage: ns native add <java|kotlin|swift|objective-c> <ClassName>",
+            data_json: .Some("{\"languages\":[\"java\",\"kotlin\",\"swift\",\"objective-c\"]}"),
+        }
+    }
+    let lang = match command_id {
+        "native|add|java" => "java"
+        "native|add|kotlin" => "kotlin"
+        "native|add|swift" => "swift"
+        "native|add|objective-c" => "objective-c"
+        _ => fail ns.core.error.usage("Unsupported native language: $command_id")
+    }
+    let class_name = match parsed.positional(0) {
+        .Some(c) if !c.trim().is_empty() => c
+        _ => fail ns.core.error.usage("Usage: ns native add $lang <ClassName>")
+    }
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let created = ns.core.ports.ScaffoldService.add_native_file(project_dir, lang, class_name)?
+    let joined = std.text.join(created, ", ")
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Created native $lang source: $joined",
+        data_json: .Some(std.json.encode(created)),
+    }
+}
+
+priv fn handle_widget_ios(
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ScaffoldService,
+} fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let widget_dir = ns.core.ports.ScaffoldService.add_ios_widget(project_dir, parsed.positionals)?
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Scaffolded iOS widget extension at $widget_dir",
+        data_json: .Some("{\"widgetDir\":${std.json.encode(widget_dir)}}"),
+    }
+}
+
+pub fn dispatch(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    std.sys.Fs,
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.PackageManager,
+    ns.core.ports.PlatformDriver,
+    ns.core.ports.ScaffoldService,
+    ns.core.ports.ProcessRunner,
+} fails { ns.core.error.CliError } {
+    match command_id {
+        "create" => handle_create(parsed, global)?
+        "clean" => handle_clean(parsed, global)?
+        "config|*list" => handle_config_list(parsed, global)?
+        "config|get" => handle_config_get(parsed, global)?
+        "config|set" => handle_config_set(parsed, global)?
+        "install" => handle_install(parsed, global)?
+        "migrate" | "update" => handle_migrate_or_update(command_id, parsed, global)?
+        "info" => handle_info(global)?
+        "fonts" => handle_fonts(global)?
+        "generate" => handle_generate(parsed, global)?
+        "embed" => handle_embed(parsed, global)?
+        "native|add" | "native|add|java" | "native|add|kotlin" | "native|add|swift" | "native|add|objective-c" => {
+            handle_native_add(command_id, parsed, global)?
+        }
+        "widget|ios" => handle_widget_ios(parsed, global)?
+        "start" | "tui" => ns.core.ports.CommandOutcome {
+            exit_code: 0,
+            summary: "TUI mode requires an interactive terminal (run without --no-tui).",
+            data_json: .Some("{\"tui\":false}"),
+        }
+        _ => fail ns.core.error.unknown_command(command_id, .None)
+    }
+}

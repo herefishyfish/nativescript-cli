@@ -1,0 +1,235 @@
+<#
+.SYNOPSIS
+    Read-only Tier 4 smoke test suite for compiled target/ns.exe against real NativeScript projects.
+.DESCRIPTION
+    Verifies target/ns.exe against global commands and the 4 real read-only NativeScript projects
+    on disk without modifying any fixture directory.
+#>
+[CmdletBinding()]
+param(
+    [string]$Binary = (Join-Path (Split-Path -Parent $PSScriptRoot) "target\ns.exe"),
+    [string]$FixturesRoot = "D:\Code\NativeScript"
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+if (-not (Test-Path -LiteralPath $Binary)) {
+    throw "Compiled binary not found at $Binary. Run .\scripts\build.ps1 first."
+}
+
+$script:Passed = 0
+$script:Failed = 0
+
+function Invoke-Ns {
+    param(
+        [string[]]$NsArgs,
+        [string]$WorkDir = ""
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Binary
+    $escaped = $NsArgs | ForEach-Object {
+        if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+    }
+    $psi.Arguments = ($escaped -join ' ')
+    if ($WorkDir) { $psi.WorkingDirectory = $WorkDir }
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $stdout = $proc.StandardOutput.ReadToEnd()
+    $stderr = $proc.StandardError.ReadToEnd()
+    $proc.WaitForExit()
+    return [PSCustomObject]@{
+        ExitCode = $proc.ExitCode
+        Stdout   = $stdout
+        Stderr   = $stderr
+    }
+}
+
+function Assert-Check {
+    param(
+        [string]$Name,
+        [bool]$Condition,
+        [string]$Detail = ""
+    )
+    if ($Condition) {
+        $script:Passed++
+        Write-Host "  [PASS] $Name" -ForegroundColor Green
+    } else {
+        $script:Failed++
+        Write-Host "  [FAIL] $Name :: $Detail" -ForegroundColor Red
+    }
+}
+
+function Assert-JsonOk {
+    param(
+        [string]$Name,
+        [PSCustomObject]$Res
+    )
+    if ($Res.ExitCode -ne 0) {
+        Assert-Check $Name $false "exit=$($Res.ExitCode) stderr=$($Res.Stderr.Trim()) stdout=$($Res.Stdout.Trim())"
+        return $null
+    }
+    try {
+        $parsed = $Res.Stdout | ConvertFrom-Json
+        Assert-Check $Name ($parsed.ok -eq $true) "ok=$($parsed.ok)"
+        return $parsed
+    } catch {
+        Assert-Check $Name $false "invalid JSON: $($_.Exception.Message) :: raw=$($Res.Stdout.Trim())"
+        return $null
+    }
+}
+
+function Get-GitStatusSnapshot {
+    param([string]$Dir)
+    if (-not (Test-Path (Join-Path $Dir ".git"))) { return "" }
+    $out = & git -C $Dir status --porcelain 2>$null
+    return ($out -join "`n")
+}
+
+Write-Host "==> Smoke Testing: $Binary" -ForegroundColor Cyan
+
+# 1. Global / No-Project Commands
+Write-Host "`n[1] Global Commands" -ForegroundColor Yellow
+
+$r = Invoke-Ns @("--version")
+Assert-Check "ns --version exits 0 and prints 9.2.2-blood" ($r.ExitCode -eq 0 -and $r.Stdout.Trim() -eq "9.2.2-blood") "exit=$($r.ExitCode) out=$($r.Stdout.Trim())"
+
+$r = Invoke-Ns @("--version", "--json")
+$j = Assert-JsonOk "ns --version --json" $r
+if ($j) { Assert-Check "version json engine == blood" ($j.data.engine -eq "blood") "engine=$($j.data.engine)" }
+
+$r = Invoke-Ns @("--help")
+Assert-Check "ns --help lists 110 registered commands" ($r.ExitCode -eq 0 -and $r.Stdout -match "110 registered") "exit=$($r.ExitCode)"
+
+$r = Invoke-Ns @("help", "build", "android")
+Assert-Check "ns help build android" ($r.ExitCode -eq 0 -and $r.Stdout -match "ns build android") "exit=$($r.ExitCode)"
+
+$r = Invoke-Ns @("doctor", "android", "--json", "--no-local-cli")
+Assert-Check "ns doctor android --json emits valid JSON envelope" ($r.Stdout -match '"ok":' -and $r.Stdout -match '"checks":') "exit=$($r.ExitCode)"
+
+$r = Invoke-Ns @("device", "android", "--available-devices", "--json", "--no-local-cli")
+$j = Assert-JsonOk "ns device android --available-devices --json" $r
+
+$r = Invoke-Ns @("autocomplete", "status", "--json", "--no-local-cli")
+$j = Assert-JsonOk "ns autocomplete status --json" $r
+
+$r = Invoke-Ns @("bild", "androd", "--no-local-cli")
+Assert-Check "unknown command exits 2 with fuzzy suggestion 'build android'" ($r.ExitCode -eq 2 -and $r.Stderr -match "build android") "exit=$($r.ExitCode) stderr=$($r.Stderr.Trim())"
+
+$r = Invoke-Ns @("--complete", "powershell")
+Assert-Check "ns --complete powershell outputs completer" ($r.ExitCode -eq 0 -and $r.Stdout -match "Register-ArgumentCompleter") "exit=$($r.ExitCode)"
+
+# 2. Fixture 1: bluesky-nativescript (React)
+$f1 = Join-Path $FixturesRoot "bluesky-nativescript"
+if (Test-Path $f1) {
+    Write-Host "`n[2] Fixture: bluesky-nativescript (React)" -ForegroundColor Yellow
+    $before = Get-GitStatusSnapshot $f1
+
+    $j = Assert-JsonOk "bluesky info --json" (Invoke-Ns @("info", "--json", "--no-local-cli", "--path", $f1))
+    if ($j) {
+        Assert-Check "bluesky framework == React" ($j.data.framework -eq "React") "framework=$($j.data.framework)"
+        Assert-Check "bluesky appPath == app" ($j.data.config.appPath -eq "app") "appPath=$($j.data.config.appPath)"
+        Assert-Check "bluesky id == org.nativescript.bluesky" ($j.data.config.id -eq "org.nativescript.bluesky") "id=$($j.data.config.id)"
+        Assert-Check "bluesky config parsed natively (NativeStaticTs)" ($j.data.config.source_kind -eq "NativeStaticTs") "source_kind=$($j.data.config.source_kind)"
+    }
+
+    $j = Assert-JsonOk "bluesky config get android.v8Flags" (Invoke-Ns @("config", "get", "android.v8Flags", "--json", "--no-local-cli", "--path", $f1))
+    if ($j) { Assert-Check "bluesky v8Flags == --expose_gc" ($j.data.value -eq "--expose_gc") "val=$($j.data.value)" }
+
+    $null = Assert-JsonOk "bluesky plugin list --json" (Invoke-Ns @("plugin", "list", "--json", "--no-local-cli", "--path", $f1))
+    $null = Assert-JsonOk "bluesky plugin scan --json" (Invoke-Ns @("plugin", "scan", "--json", "--no-local-cli", "--path", $f1))
+    $null = Assert-JsonOk "bluesky fonts --json" (Invoke-Ns @("fonts", "--json", "--no-local-cli", "--path", $f1))
+    $null = Assert-JsonOk "bluesky hooks list --json" (Invoke-Ns @("hooks", "list", "--json", "--no-local-cli", "--path", $f1))
+    $null = Assert-JsonOk "bluesky platform list --json" (Invoke-Ns @("platform", "list", "--json", "--no-local-cli", "--path", $f1))
+    $null = Assert-JsonOk "bluesky clean --dry-run --json" (Invoke-Ns @("clean", "--dry-run", "--json", "--no-local-cli", "--path", $f1))
+
+    $after = Get-GitStatusSnapshot $f1
+    Assert-Check "bluesky fixture remained 100% read-only" ($before -eq $after) "git status changed!"
+} else {
+    Write-Host "`n[2] Skipping missing fixture: $f1" -ForegroundColor DarkYellow
+}
+
+# 3. Fixture 2: fosi-audio (Vue 3 + custom android.release.pluginReplacements)
+$f2 = Join-Path $FixturesRoot "fosi-audio"
+if (Test-Path $f2) {
+    Write-Host "`n[3] Fixture: fosi-audio (Vue 3 + augmentations + heavy plugins)" -ForegroundColor Yellow
+    $before = Get-GitStatusSnapshot $f2
+
+    $j = Assert-JsonOk "fosi-audio info --json" (Invoke-Ns @("info", "--json", "--no-local-cli", "--path", $f2))
+    if ($j) {
+        Assert-Check "fosi-audio framework == Vue" ($j.data.framework -eq "Vue") "framework=$($j.data.framework)"
+        Assert-Check "fosi-audio id == org.nativescript.fosiaudio" ($j.data.config.id -eq "org.nativescript.fosiaudio") "id=$($j.data.config.id)"
+        Assert-Check "fosi-audio parsed natively (NativeStaticTs)" ($j.data.config.source_kind -eq "NativeStaticTs") "source_kind=$($j.data.config.source_kind)"
+    }
+
+    $j = Assert-JsonOk "fosi-audio config get android.release.pluginReplacements.@nativescript/localize" (Invoke-Ns @("config", "get", "android.release.pluginReplacements.@nativescript/localize", "--json", "--no-local-cli", "--path", $f2))
+    if ($j) { Assert-Check "fosi-audio custom android.release augmentation preserved" ($j.data.value -eq "./app/compat/localize-release.ts") "val=$($j.data.value)" }
+
+    $j = Assert-JsonOk "fosi-audio plugin scan --json" (Invoke-Ns @("plugin", "scan", "--json", "--no-local-cli", "--path", $f2))
+    if ($j) { Assert-Check "fosi-audio discovered native plugins (>= 5)" ($j.data.included.Count -ge 5) "count=$($j.data.included.Count)" }
+
+    $null = Assert-JsonOk "fosi-audio fonts --json" (Invoke-Ns @("fonts", "--json", "--no-local-cli", "--path", $f2))
+    $null = Assert-JsonOk "fosi-audio hooks list --json" (Invoke-Ns @("hooks", "list", "--json", "--no-local-cli", "--path", $f2))
+
+    $after = Get-GitStatusSnapshot $f2
+    Assert-Check "fosi-audio fixture remained 100% read-only" ($before -eq $after) "git status changed!"
+} else {
+    Write-Host "`n[3] Skipping missing fixture: $f2" -ForegroundColor DarkYellow
+}
+
+# 4. Fixture 3: guitar-tuner (Angular + multi-flag v8Flags + top-level packageManager)
+$f3 = Join-Path $FixturesRoot "guitar-tuner"
+if (Test-Path $f3) {
+    Write-Host "`n[4] Fixture: guitar-tuner (Angular)" -ForegroundColor Yellow
+    $before = Get-GitStatusSnapshot $f3
+
+    $j = Assert-JsonOk "guitar-tuner info --json" (Invoke-Ns @("info", "--json", "--no-local-cli", "--path", $f3))
+    if ($j) {
+        Assert-Check "guitar-tuner framework == Angular" ($j.data.framework -eq "Angular") "framework=$($j.data.framework)"
+        Assert-Check "guitar-tuner appPath == src" ($j.data.config.appPath -eq "src") "appPath=$($j.data.config.appPath)"
+    }
+
+    $j = Assert-JsonOk "guitar-tuner config get android.v8Flags" (Invoke-Ns @("config", "get", "android.v8Flags", "--json", "--no-local-cli", "--path", $f3))
+    if ($j) { Assert-Check "guitar-tuner multi-flag v8Flags preserved" ($j.data.value -match "--turbo-fast-api-calls") "val=$($j.data.value)" }
+
+    $j = Assert-JsonOk "guitar-tuner package-manager get" (Invoke-Ns @("package-manager", "get", "--json", "--no-local-cli", "--path", $f3))
+    if ($j) { Assert-Check "guitar-tuner packageManager == npm" ($j.data.packageManager -eq "npm") "pm=$($j.data.packageManager)" }
+
+    $null = Assert-JsonOk "guitar-tuner clean --dry-run --json" (Invoke-Ns @("clean", "--dry-run", "--json", "--no-local-cli", "--path", $f3))
+
+    $after = Get-GitStatusSnapshot $f3
+    Assert-Check "guitar-tuner fixture remained 100% read-only" ($before -eq $after) "git status changed!"
+} else {
+    Write-Host "`n[4] Skipping missing fixture: $f3" -ForegroundColor DarkYellow
+}
+
+# 5. Fixture 4: nativescript-windows-pokedex (Vue + windows:{} + local-CLI delegation)
+$f4 = Join-Path $FixturesRoot "nativescript-windows-pokedex"
+if (Test-Path $f4) {
+    Write-Host "`n[5] Fixture: nativescript-windows-pokedex (Vue + Windows + Local CLI)" -ForegroundColor Yellow
+    $before = Get-GitStatusSnapshot $f4
+
+    $j = Assert-JsonOk "windows-pokedex info --json --no-local-cli" (Invoke-Ns @("info", "--json", "--no-local-cli", "--path", $f4))
+    if ($j) {
+        Assert-Check "windows-pokedex framework == Vue" ($j.data.framework -eq "Vue") "framework=$($j.data.framework)"
+        Assert-Check "windows-pokedex id == org.nativescript.nsPokedex" ($j.data.config.id -eq "org.nativescript.nsPokedex") "id=$($j.data.config.id)"
+    }
+
+    $j = Assert-JsonOk "windows-pokedex config get windows" (Invoke-Ns @("config", "get", "windows", "--json", "--no-local-cli", "--path", $f4))
+    if ($j) { Assert-Check "windows-pokedex custom windows:{} block preserved" ($j.data.value -eq "{}") "val=$($j.data.value)" }
+
+    $null = Assert-JsonOk "windows-pokedex plugin list --json" (Invoke-Ns @("plugin", "list", "--json", "--no-local-cli", "--path", $f4))
+
+    $after = Get-GitStatusSnapshot $f4
+    Assert-Check "windows-pokedex fixture remained 100% read-only" ($before -eq $after) "git status changed!"
+} else {
+    Write-Host "`n[5] Skipping missing fixture: $f4" -ForegroundColor DarkYellow
+}
+
+Write-Host "`n==> Smoke Suite Summary: passed=$script:Passed failed=$script:Failed" -ForegroundColor Cyan
+if ($script:Failed -gt 0) { exit 1 }
+exit 0

@@ -1,0 +1,334 @@
+namespace ns.cli.tests
+
+priv fn release_fake(move s: std.sync.Shared<std.sync.Mutex<ns.infra.process.FakeProcessState>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv fn seed_sample_project(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/src/fonts")?
+    std.sys.Fs.make_dir_all("$root/App_Resources/Android/src/main/java")?
+    std.sys.Fs.make_dir_all("$root/App_Resources/iOS/src")?
+    std.sys.Fs.make_dir_all("$root/hooks/before-prepare")?
+    std.sys.Fs.make_dir_all("$root/platforms/android")?
+    std.sys.Fs.make_dir_all("$root/node_modules/@nativescript/core/platforms/android")?
+    std.sys.Fs.make_dir_all("$root/node_modules/@nativescript/android")?
+    std.sys.Fs.make_dir_all("$root/node_modules/@nativescript/webpack")?
+
+    std.sys.write_text("$root/package.json", """
+{
+  "name": "demo-app",
+  "version": "1.2.3",
+  "dependencies": {
+    "@nativescript/core": "^9.0.0",
+    "nativescript-vue": "^3.0.0"
+  },
+  "devDependencies": {
+    "@nativescript/android": "^9.0.0",
+    "@nativescript/webpack": "^5.0.0"
+  }
+}
+""")?
+    std.sys.write_text("$root/nativescript.config.ts", """
+import { NativeScriptConfig } from '@nativescript/core';
+
+export default {
+  id: 'org.nativescript.demo',
+  appPath: 'src',
+  appResourcesPath: 'App_Resources',
+  android: {
+    v8Flags: '--expose_gc',
+    markingMode: 'none',
+  },
+  windows: {},
+} as NativeScriptConfig;
+""")?
+    std.sys.write_text("$root/node_modules/@nativescript/core/package.json", """
+{
+  "name": "@nativescript/core",
+  "version": "9.0.1",
+  "nativescript": { "platforms": { "android": "9.0.0" } }
+}
+""")?
+    std.sys.write_text("$root/node_modules/@nativescript/android/package.json", """
+{
+  "name": "@nativescript/android",
+  "version": "9.0.2"
+}
+""")?
+    std.sys.write_text("$root/node_modules/@nativescript/webpack/package.json", """
+{
+  "name": "@nativescript/webpack",
+  "version": "5.0.22"
+}
+""")?
+    std.sys.write_text("$root/hooks/before-prepare/10-check.js", "module.exports = function() {};\n")?
+    std.sys.write_text("$root/platforms/android/.nshashes", "{}\n")?
+}
+
+priv fn make_test_fake() -> ns.infra.process.FakeProcessState {
+    let st = ns.infra.process.FakeProcessState.new()
+    st.on_which("adb", "adb")
+    st.on_which("node", "node")
+    st.on_which("npm", "npm")
+    st.on_which("java", "java")
+    st.on_cmd("adb", "devices", ns.core.ports.ProcessOutput {
+        exit_code: 0,
+        stdout: "List of devices attached\nemulator-5554\tdevice product:sdk_gphone model:Pixel_8\n",
+        stderr: "",
+    })
+    st.on_cmd("node", "--version", ns.core.ports.ProcessOutput {
+        exit_code: 0,
+        stdout: "v22.14.0\n",
+        stderr: "",
+    })
+    st.on_cmd("npm", "--version", ns.core.ports.ProcessOutput {
+        exit_code: 0,
+        stdout: "10.9.0\n",
+        stderr: "",
+    })
+    st.on_cmd("java", "-version", ns.core.ports.ProcessOutput {
+        exit_code: 0,
+        stdout: "",
+        stderr: "openjdk version \"17.0.12\"\n",
+    })
+    st
+}
+
+test "cli_end_to_end_project_config_info_clean_and_native_add" {
+    let fake = std.sync.Shared.new(std.sync.Mutex.new(make_test_fake()))
+    defer release_fake(move fake)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Empty,
+        std.sys.Clock.Fixed,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(fake),
+        ns.infra.settings.SettingsStoreLive(.Some("/profile")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+        ns.infra.hooks.HookRunnerLive(false),
+        ns.infra.extensions.ExtensionHostLive,
+        ns.infra.scanner.ProjectScannerLive,
+        ns.platforms.bundler.Bundler.Live,
+        ns.platforms.driver.PlatformDriver.Live,
+        ns.platforms.driver.PlatformDriver.WithHooks,
+        ns.platforms.devices.DeviceBridge.Live,
+        ns.platforms.doctor.DoctorService.Live,
+        ns.platforms.scaffold.ScaffoldService.Live,
+        ns.platforms.appstore.AppStoreService.Live,
+        ns.cli.dispatch.CommandExecutor.Live,
+    } {
+        seed_sample_project("/work/demo")?
+        let g = ns.core.model.GlobalOptions {
+            project_path: .Some("/work/demo"),
+            profile_dir: .Some("/profile"),
+            output_mode: .Json,
+        }
+
+        // info
+        let info_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "info",
+            global: g.clone(),
+        })?
+        assert info_out.exit_code == 0
+        assert info_out.summary.contains("org.nativescript.demo")
+        assert info_out.summary.contains("Vue")
+
+        // config get (typed & custom windows block)
+        let v8_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "config|get",
+            args: ["android.v8Flags"],
+            global: g.clone(),
+        })?
+        assert v8_out.summary == "--expose_gc"
+
+        let win_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "config|get",
+            args: ["windows"],
+            global: g.clone(),
+        })?
+        assert win_out.summary == "{}"
+
+        // clean --dry-run (does not delete platforms!)
+        let clean_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "clean",
+            args: ["--dry-run"],
+            global: g.clone(),
+        })?
+        assert clean_out.exit_code == 0
+        assert clean_out.summary.contains("Dry run")
+        assert std.sys.Fs.exists("/work/demo/platforms")?
+
+        // platform list
+        let plat_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "platform|*list",
+            global: g.clone(),
+        })?
+        assert plat_out.summary.contains("android")
+
+        // native add kotlin
+        let kt_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "native|add|kotlin",
+            args: ["SensorHelper"],
+            global: g.clone(),
+        })?
+        assert kt_out.exit_code == 0
+        assert kt_out.summary.contains("SensorHelper.kt")
+    }
+}
+
+test "cli_end_to_end_plugins_hooks_devices_settings_doctor_and_help" {
+    let fake = std.sync.Shared.new(std.sync.Mutex.new(make_test_fake()))
+    defer release_fake(move fake)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Empty,
+        std.sys.Clock.Fixed,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(fake),
+        ns.infra.settings.SettingsStoreLive(.Some("/profile")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+        ns.infra.hooks.HookRunnerLive(false),
+        ns.infra.extensions.ExtensionHostLive,
+        ns.infra.scanner.ProjectScannerLive,
+        ns.platforms.bundler.Bundler.Live,
+        ns.platforms.driver.PlatformDriver.Live,
+        ns.platforms.driver.PlatformDriver.WithHooks,
+        ns.platforms.devices.DeviceBridge.Live,
+        ns.platforms.doctor.DoctorService.Live,
+        ns.platforms.scaffold.ScaffoldService.Live,
+        ns.platforms.appstore.AppStoreService.Live,
+        ns.cli.dispatch.CommandExecutor.Live,
+    } {
+        seed_sample_project("/work/demo")?
+        let g = ns.core.model.GlobalOptions {
+            project_path: .Some("/work/demo"),
+            profile_dir: .Some("/profile"),
+        }
+
+        // plugin list + scan
+        let plist = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "plugin|*list",
+            global: g.clone(),
+        })?
+        assert plist.summary.contains("@nativescript/core")
+
+        let pscan = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "plugin|scan",
+            global: g.clone(),
+        })?
+        assert pscan.summary.contains("1 included")
+
+        // hooks list -> lock -> verify
+        let hlist = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "hooks|*list",
+            global: g.clone(),
+        })?
+        assert hlist.summary.contains("10-check.js")
+
+        let hlock = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "hooks|lock",
+            global: g.clone(),
+        })?
+        assert hlock.summary.contains("Locked 1")
+
+        let hverify = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "hooks|verify",
+            global: g.clone(),
+        })?
+        assert hverify.exit_code == 0
+        assert hverify.summary.contains("verified cleanly")
+
+        // devices list (singular & plural)
+        let dlist = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "devices|android",
+            global: g.clone(),
+        })?
+        assert dlist.summary.contains("emulator-5554")
+
+        // package-manager set/get, proxy set/get/clear, autocomplete enable/status, usage-reporting
+        let _ = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "package-manager|set",
+            args: ["pnpm"],
+            global: g.clone(),
+        })?
+        let pm_get = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "package-manager|*get",
+            global: g.clone(),
+        })?
+        assert pm_get.summary == "pnpm"
+
+        let _ = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "proxy|set",
+            args: ["http://localhost:8080"],
+            global: g.clone(),
+        })?
+        let pget = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "proxy|*get",
+            global: g.clone(),
+        })?
+        assert pget.summary.contains("http://localhost:8080")
+
+        let _ = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "proxy|clear",
+            global: g.clone(),
+        })?
+        let pget2 = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "proxy|*get",
+            global: g.clone(),
+        })?
+        assert pget2.summary.contains("No proxy configured")
+
+        let _ = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "autocomplete|enable",
+            args: ["bash"],
+            global: g.clone(),
+        })?
+        let ac_st = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "autocomplete|status",
+            global: g.clone(),
+        })?
+        assert ac_st.summary.contains("enabled")
+
+        let _ = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "usage-reporting",
+            args: ["disable"],
+            global: g.clone(),
+        })?
+        let ur = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "usage-reporting",
+            args: ["status"],
+            global: g.clone(),
+        })?
+        assert ur.summary.contains("disabled")
+
+        // doctor
+        let doc = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "doctor|android",
+            global: g.clone(),
+        })?
+        assert doc.summary.contains("NativeScript Doctor")
+
+        // help
+        let hlp = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "help",
+            args: ["build|android"],
+            global: g.clone(),
+        })?
+        assert hlp.summary.contains("ns build android")
+
+        // JSON envelope formatting
+        let ok_env = ns.cli.output.format_json_ok("info", "{\"ok\":1}")
+        assert ok_env.contains("\"ok\": true")
+        assert ok_env.contains("\"command\": \"info\"")
+    }
+}

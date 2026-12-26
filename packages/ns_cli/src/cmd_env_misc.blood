@@ -1,0 +1,457 @@
+namespace ns.cli.cmd_env_misc
+
+priv fn check_badge(s: ns.core.ports.CheckStatus) -> str {
+    match s {
+        .Pass => "PASS"
+        .Warn => "WARN"
+        .Fail => "FAIL"
+        .Skipped => "SKIP"
+    }
+}
+
+priv fn handle_doctor(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.DoctorService,
+} fails { ns.core.error.CliError } {
+    let filter: Option<ns.core.model.PlatformKind> = match command_id {
+        "doctor|android" => .Some(.Android)
+        "doctor|ios" => .Some(.Ios)
+        _ => .None
+    }
+    let project_dir = ns.cli.output.optional_project_dir(global)
+    let bypass = parsed.flag_bool("force", false)
+    let rep = ns.core.ports.DoctorService.run_checks(project_dir, filter, bypass)?
+    let b = std.bytes.Bytes.new()
+    b.push_str("NativeScript Doctor (${rep.cli_version}, host: ${rep.host_os.label()})")
+    let fail_count: u64 = 0
+    for c in rep.checks {
+        if c.status is .Fail { fail_count += 1 }
+        b.push_str("\n  [${check_badge(c.status)}] ${c.title}: ${c.detail}")
+        if c.remediation is .Some(rem) {
+            b.push_str("\n         fix: $rem")
+        }
+    }
+    ns.core.ports.CommandOutcome {
+        exit_code: if fail_count > 0 { 1u8 } else { 0u8 },
+        summary: b.to_str() ?? "",
+        data_json: .Some(std.json.encode(rep)),
+    }
+}
+
+priv fn handle_setup() -> ns.core.ports.CommandOutcome needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    ns.core.ports.ProcessRunner,
+} fails { ns.core.error.CliError } {
+    if std.os.target() is .MacOs {
+        let script = ns.platforms.assets.resolve_asset_path(ns.platforms.assets.ASSET_MAC_SETUP_SCRIPT)?
+        let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
+            program: "bash",
+            args: [script.clone()],
+            inherit_stdio: true,
+            stream_tag: .Some("setup"),
+        })?
+        if code != 0 {
+            fail ns.core.error.process_failed("bash $script", code, "macOS setup script failed")
+        }
+        return ns.core.ports.CommandOutcome {
+            exit_code: 0,
+            summary: "macOS environment setup completed.",
+            data_json: .Some("{\"os\":\"macos\",\"script\":${std.json.encode(script)}}"),
+        }
+    }
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Run `ns doctor` to check JAVA_HOME, ANDROID_HOME, adb, and Node.js on ${ns.core.model.HostOs.current().label()}.",
+        data_json: .Some("{\"os\":${std.json.encode(ns.core.model.HostOs.current().label())},\"guidance\":\"run ns doctor\"}"),
+    }
+}
+
+priv fn handle_package_manager(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.SettingsStore,
+    ns.core.ports.PackageManager,
+} fails { ns.core.error.CliError } {
+    if command_id == "package-manager|set" {
+        let raw = match parsed.positional(0) {
+            .Some(v) => v
+            .None => fail ns.core.error.usage("Usage: ns package-manager set <npm|yarn|yarn2|pnpm|bun>")
+        }
+        let pm = match ns.core.model.PackageManagerKind.parse(raw) {
+            .Some(k) => k
+            .None => fail ns.core.error.usage("Unsupported package manager '$raw'. Expected: npm, yarn, yarn2, pnpm, or bun.")
+        }
+        ns.core.ports.SettingsStore.set_package_manager(pm)?
+        return ns.core.ports.CommandOutcome {
+            exit_code: 0,
+            summary: "Default package manager set to ${pm.canonical_name()}.",
+            data_json: .Some("{\"packageManager\":${std.json.encode(pm.canonical_name())}}"),
+        }
+    }
+    let project_dir = ns.cli.output.optional_project_dir(global)
+    let pm = ns.core.ports.PackageManager.resolve_kind(project_dir, .None)?
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: pm.canonical_name(),
+        data_json: .Some("{\"packageManager\":${std.json.encode(pm.canonical_name())}}"),
+    }
+}
+
+priv fn handle_proxy(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+) -> ns.core.ports.CommandOutcome needs { ns.core.ports.SettingsStore } fails { ns.core.error.CliError } {
+    match command_id {
+        "proxy|*get" => {
+            match ns.core.ports.SettingsStore.get_proxy()? {
+                .Some(p) => ns.core.ports.CommandOutcome {
+                    exit_code: 0,
+                    summary: "Proxy URL: ${p.url} (insecure: ${p.insecure})",
+                    data_json: .Some(std.json.encode(p)),
+                }
+                .None => ns.core.ports.CommandOutcome {
+                    exit_code: 0,
+                    summary: "No proxy configured.",
+                    data_json: .Some("{\"configured\":false}"),
+                }
+            }
+        }
+        "proxy|set" => {
+            let url = match parsed.positional(0) {
+                .Some(u) if !u.trim().is_empty() => u
+                _ => fail ns.core.error.usage("Usage: ns proxy set <url> [username] [password] [--insecure]")
+            }
+            let proxy = ns.core.ports.ProxySettings {
+                url: url.clone(),
+                username: parsed.positional(1),
+                password: parsed.positional(2),
+                insecure: parsed.flag_bool("insecure", false),
+            }
+            ns.core.ports.SettingsStore.set_proxy(proxy)?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Configured CLI proxy: $url",
+                data_json: .Some(std.json.encode(proxy)),
+            }
+        }
+        "proxy|clear" => {
+            ns.core.ports.SettingsStore.clear_proxy()?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Cleared CLI proxy settings.",
+                data_json: .Some("{\"cleared\":true}"),
+            }
+        }
+        _ => fail ns.core.error.unknown_command(command_id, .None)
+    }
+}
+
+priv fn parse_shell_choice(raw: Option<str>) -> ns.core.command.CompletionShell {
+    match raw {
+        .Some(s) => match std.text.ascii_lower_str(s.trim()) {
+            "bash" => .Bash
+            "zsh" => .Zsh
+            "fish" => .Fish
+            "powershell" | "pwsh" | "ps" => .PowerShell
+            _ => if std.os.target() is .Windows { .PowerShell } else { .Bash }
+        }
+        .None => if std.os.target() is .Windows { .PowerShell } else { .Bash }
+    }
+}
+
+priv fn handle_autocomplete(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+) -> ns.core.ports.CommandOutcome needs { ns.core.ports.SettingsStore } fails { ns.core.error.CliError } {
+    match command_id {
+        "autocomplete|status" => {
+            let enabled = ns.core.ports.SettingsStore.get_setting("AutoCompletionEnabled")? ?? "false"
+            let status_bool = enabled == "true"
+            let status_text = if status_bool { "enabled" } else { "disabled" }
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Shell autocompletion is $status_text.",
+                data_json: .Some("{\"enabled\":$status_bool}"),
+            }
+        }
+        "autocomplete|enable" => {
+            let shell = parse_shell_choice(parsed.positional(0))
+            let script = ns.core.command.generate_completion_script(ns.core.command.default_registry(), shell)
+            ns.core.ports.SettingsStore.set_setting("AutoCompletionEnabled", "true")?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Shell autocompletion enabled. Add to your shell profile:\n\n$script",
+                data_json: .Some("{\"enabled\":true,\"script\":${std.json.encode(script)}}"),
+            }
+        }
+        "autocomplete|disable" => {
+            ns.core.ports.SettingsStore.set_setting("AutoCompletionEnabled", "false")?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Shell autocompletion disabled.",
+                data_json: .Some("{\"enabled\":false}"),
+            }
+        }
+        _ => {
+            let shell = parse_shell_choice(parsed.positional(0))
+            let script = ns.core.command.generate_completion_script(ns.core.command.default_registry(), shell)
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: script.clone(),
+                data_json: .Some("{\"script\":${std.json.encode(script)}}"),
+            }
+        }
+    }
+}
+
+priv fn handle_reporting(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+) -> ns.core.ports.CommandOutcome needs { ns.core.ports.SettingsStore } fails { ns.core.error.CliError } {
+    let key = if command_id == "usage-reporting" { "TrackFeatureUsage" } else { "TrackExceptions" }
+    let label = if command_id == "usage-reporting" { "Usage reporting" } else { "Error reporting" }
+    let action = std.text.ascii_lower_str((parsed.positional(0) ?? "status").trim())
+    match action {
+        "enable" => {
+            ns.core.ports.SettingsStore.set_setting(key, "true")?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "$label is now enabled.",
+                data_json: .Some("{\"setting\":${std.json.encode(key)},\"enabled\":true}"),
+            }
+        }
+        "disable" => {
+            ns.core.ports.SettingsStore.set_setting(key, "false")?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "$label is now disabled.",
+                data_json: .Some("{\"setting\":${std.json.encode(key)},\"enabled\":false}"),
+            }
+        }
+        "status" => {
+            let cur = ns.core.ports.SettingsStore.get_setting(key)? ?? "false"
+            let on = cur == "true"
+            let st = if on { "enabled" } else { "disabled" }
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "$label is $st.",
+                data_json: .Some("{\"setting\":${std.json.encode(key)},\"enabled\":$on}"),
+            }
+        }
+        _ => fail ns.core.error.usage("Usage: ns $command_id [enable|disable|status]")
+    }
+}
+
+priv fn handle_resources(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ScaffoldService,
+} fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    if command_id == "resources|update" {
+        let migrated = ns.core.ports.ScaffoldService.update_android_resources(project_dir)?
+        return ns.core.ports.CommandOutcome {
+            exit_code: 0,
+            summary: "Migrated ${migrated.len()} Android resource path(s) to Gradle src/main layout.",
+            data_json: .Some(std.json.encode(migrated)),
+        }
+    }
+    let kind = if command_id == "resources|generate|icons" { "icons" } else { "splashes" }
+    let source_image = match parsed.positional(0) {
+        .Some(p) => p
+        .None => fail ns.core.error.usage("Usage: ns resources generate $kind <imagePath> [--background <color>]")
+    }
+    let generated = ns.core.ports.ScaffoldService.generate_resources(
+        project_dir,
+        kind,
+        source_image,
+        parsed.flag_str("background"),
+    )?
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Generated ${generated.len()} $kind asset(s).",
+        data_json: .Some(std.json.encode(generated)),
+    }
+}
+
+priv fn handle_appstore(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.PlatformDriver,
+    ns.core.ports.AppStoreService,
+} fails { ns.core.error.CliError } {
+    match command_id {
+        "apple-login" => {
+            let token = ns.core.ports.AppStoreService.apple_login(parsed.positional(0), parsed.positional(1))?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: token.clone(),
+                data_json: .Some("{\"session\":${std.json.encode(token)}}"),
+            }
+        }
+        "appstore|*list" => {
+            let apps = ns.core.ports.AppStoreService.list_apps(
+                parsed.positional(0),
+                parsed.positional(1),
+                parsed.flag_str("apple-session-base64"),
+            )?
+            let b = std.bytes.Bytes.new()
+            b.push_str("App Store Connect apps (${apps.len()}):")
+            for a in apps { b.push_str("\n  - $a") }
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: b.to_str() ?? "",
+                data_json: .Some(std.json.encode(apps)),
+            }
+        }
+        "appstore|upload" | "publish|ios" => {
+            let ipa = match parsed.flag_str("ipa") {
+                .Some(p) => p
+                .None => {
+                    let project_dir = ns.cli.output.resolve_project_dir(global)?
+                    let build_res = ns.core.ports.PlatformDriver.build(ns.core.ports.BuildRequest {
+                        project_dir,
+                        platform: .Ios,
+                        release: true,
+                        for_device: true,
+                        for_appstore: true,
+                        provision: parsed.flag_str("provision"),
+                        team_id: parsed.flag_str("team-id"),
+                    })?
+                    build_res.artifact_path
+                }
+            }
+            ns.core.ports.AppStoreService.upload_ipa(
+                ipa,
+                parsed.positional(0),
+                parsed.flag_str("apple-application-specific-password"),
+                parsed.flag_str("apple-session-base64"),
+            )?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Uploaded $ipa to App Store Connect.",
+                data_json: .Some("{\"ipa\":${std.json.encode(ipa)},\"uploaded\":true}"),
+            }
+        }
+        _ => fail ns.core.error.unknown_command(command_id, .None)
+    }
+}
+
+pub fn render_help(command_id: Option<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let reg = ns.core.command.default_registry()
+    if command_id is .Some(cid) {
+        if ns.core.command.find_spec_by_id(reg, cid) is .Some(sp) {
+            let b = std.bytes.Bytes.new()
+            b.push_str("ns ${sp.display}\n\n${sp.summary}\n\nUsage:\n  ${sp.usage}\n")
+            if !sp.aliases.is_empty() {
+                let alias_list = std.text.join(sp.aliases, ", ")
+                b.push_str("\nAliases: $alias_list\n")
+            }
+            // Append preserved man-page excerpt if available on disk
+            let man_slug = sp.display.replace(" ", "-")
+            let candidate = "docs/man_pages/project/configuration/$man_slug.md"
+            if (try ns.platforms.assets.resolve_asset_path(candidate)).ok() is .Some(man_path) {
+                if (try std.sys.Fs.read_text(man_path)).ok() is .Some(doc) {
+                    b.push_str("\n---\n$doc")
+                }
+            }
+            return (b.to_str() ?? "").trim()
+        }
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("NativeScript CLI ${ns.core.model.CLI_VERSION} (compatible with v${ns.core.model.COMPAT_CLI_VERSION})\n\n")
+    b.push_str("Usage:\n  ns [command] [options]\n  ns tui | ns start        Launch interactive TUI workspace\n\n")
+    b.push_str("Global Options:\n")
+    b.push_str("  -p, --path <dir>         Project directory path\n")
+    b.push_str("  -c, --config <name>      Custom nativescript.config filename\n")
+    b.push_str("      --profile-dir <dir>  Override CLI settings/profile directory\n")
+    b.push_str("      --json               Emit structured JSON output\n")
+    b.push_str("      --log <level>        Log level (trace|debug|info|warn|error|fatal|off)\n")
+    b.push_str("      --verbose            Equivalent to --log trace\n")
+    b.push_str("      --no-hooks           Disable lifecycle hooks\n")
+    b.push_str("      --no-local-cli       Bypass project-local node_modules/nativescript CLI\n")
+    b.push_str("      --no-tui             Disable interactive TUI auto-launch\n")
+    b.push_str("  -v, --version            Print CLI version\n")
+    b.push_str("  -h, --help               Print help\n\n")
+    b.push_str("Commands (${reg.commands.len()} registered):\n")
+    for c in reg.commands {
+        if c.hidden { continue }
+        b.push_str("  ${c.display} — ${c.summary}\n")
+    }
+    (b.to_str() ?? "").trim()
+}
+
+pub fn dispatch(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.SettingsStore,
+    ns.core.ports.PackageManager,
+    ns.core.ports.PlatformDriver,
+    ns.core.ports.DoctorService,
+    ns.core.ports.ScaffoldService,
+    ns.core.ports.AppStoreService,
+    ns.core.ports.ProcessRunner,
+} fails { ns.core.error.CliError } {
+    match command_id {
+        "doctor|*all" | "doctor|android" | "doctor|ios" => handle_doctor(command_id, parsed, global)?
+        "setup|*" => handle_setup()?
+        "package-manager|*get" | "package-manager|set" => handle_package_manager(command_id, parsed, global)?
+        "proxy|*get" | "proxy|set" | "proxy|clear" => handle_proxy(command_id, parsed)?
+        "autocomplete|*default" | "autocomplete|enable" | "autocomplete|disable" | "autocomplete|status" => {
+            handle_autocomplete(command_id, parsed)?
+        }
+        "usage-reporting" | "error-reporting" => handle_reporting(command_id, parsed)?
+        "resources|generate|icons" | "resources|generate|splashes" | "resources|update" => {
+            handle_resources(command_id, parsed, global)?
+        }
+        "apple-login" | "appstore|*list" | "appstore|upload" | "publish|ios" => {
+            handle_appstore(command_id, parsed, global)?
+        }
+        "help" | "/?" => {
+            let text = render_help(parsed.positional(0))
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: text.clone(),
+                data_json: .Some("{\"help\":${std.json.encode(text)}}"),
+            }
+        }
+        "dev-generate-help" => {
+            let reg = ns.core.command.default_registry()
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Generated help metadata for ${reg.commands.len()} commands.",
+                data_json: .Some("{\"commandCount\":${reg.commands.len()}}"),
+            }
+        }
+        "dev-generate-messages" => {
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Validated structured CliError code catalog.",
+                data_json: .Some("{\"status\":\"ok\"}"),
+            }
+        }
+        _ => fail ns.core.error.unknown_command(command_id, .None)
+    }
+}

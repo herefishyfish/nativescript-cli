@@ -1,0 +1,296 @@
+namespace ns.cli.cmd_plugins_hooks
+
+priv fn handle_plugin_list(
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
+} fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv { command: .Some("plugin list"), project_dir: project_dir.clone() },
+        global.config_name,
+    )?
+    let report = ns.core.ports.ProjectScanner.scan_plugins(project_dir, cfg)?
+    let b = std.bytes.Bytes.new()
+    if report.included.is_empty() {
+        b.push_str("No NativeScript plugins found in node_modules.")
+    } else {
+        b.push_str("NativeScript plugins (${report.included.len()}):")
+        for p in report.included {
+            let flags: Vec<str> = []
+            if p.has_android_native { flags.push("android") }
+            if p.has_ios_native { flags.push("ios") }
+            if p.has_visionos_native { flags.push("visionos") }
+            if p.has_tvos_native { flags.push("tvos") }
+            if p.has_hooks { flags.push("hooks") }
+            let tag = if flags.is_empty() { "js" } else { std.text.join(flags, ",") }
+            b.push_str("\n  - ${p.name}@${p.version} [$tag]")
+        }
+    }
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: b.to_str() ?? "",
+        data_json: .Some(std.json.encode(report.included)),
+    }
+}
+
+priv fn handle_plugin_scan(
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
+} fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv { command: .Some("plugin scan"), project_dir: project_dir.clone() },
+        global.config_name,
+    )?
+    let report = ns.core.ports.ProjectScanner.scan_plugins(project_dir, cfg)?
+    let b = std.bytes.Bytes.new()
+    b.push_str("Plugin Scan: ${report.included.len()} included, ${report.excluded_by_config.len()} excluded, ${report.native_capable_not_included.len()} unincluded native-capable")
+    for p in report.included {
+        b.push_str("\n  [included] ${p.name}@${p.version}")
+    }
+    for p in report.excluded_by_config {
+        b.push_str("\n  [excluded] ${p.name}@${p.version}")
+    }
+    for w in report.warnings {
+        b.push_str("\n  [warn] $w")
+    }
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: b.to_str() ?? "",
+        data_json: .Some(std.json.encode(report)),
+    }
+}
+
+priv fn handle_plugin_mutate(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.PackageManager,
+} fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), .None)?
+    if parsed.positionals.is_empty() {
+        fail ns.core.error.usage("Usage: ns plugin <add|remove|update> <plugin...>")
+    }
+    let opts = ns.core.ports.InstallOptions {
+        ignore_scripts: parsed.flag_bool("ignore-scripts", false),
+        link: parsed.flag_bool("link", false),
+    }
+    match command_id {
+        "plugin|add" | "plugin|install" => {
+            ns.core.ports.PackageManager.add_packages(project_dir, pm, parsed.positionals, opts)?
+            let joined = std.text.join(parsed.positionals, ", ")
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Added plugin(s): $joined",
+                data_json: .Some(std.json.encode(parsed.positionals)),
+            }
+        }
+        "plugin|remove" => {
+            ns.core.ports.PackageManager.remove_packages(project_dir, pm, parsed.positionals)?
+            let joined = std.text.join(parsed.positionals, ", ")
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Removed plugin(s): $joined",
+                data_json: .Some(std.json.encode(parsed.positionals)),
+            }
+        }
+        "plugin|update" => {
+            ns.core.ports.PackageManager.remove_packages(project_dir, pm, parsed.positionals)?
+            ns.core.ports.PackageManager.add_packages(project_dir, pm, parsed.positionals, opts)?
+            let joined = std.text.join(parsed.positionals, ", ")
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Updated plugin(s): $joined",
+                data_json: .Some(std.json.encode(parsed.positionals)),
+            }
+        }
+        _ => fail ns.core.error.unknown_command(command_id, .None)
+    }
+}
+
+priv fn handle_plugin_build(
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs { ns.core.ports.PlatformDriver } fails { ns.core.error.CliError } {
+    let dir = parsed.positional(0) ?? global.project_path.clone() ?? "."
+    let aar = ns.core.ports.PlatformDriver.build_plugin_aar(
+        dir,
+        parsed.flag_str("gradle-path"),
+        parsed.flag_str("gradle-args"),
+    )?
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Built plugin AAR: $aar",
+        data_json: .Some("{\"aar\":${std.json.encode(aar)}}"),
+    }
+}
+
+priv fn handle_plugin_create(
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs { ns.core.ports.ScaffoldService } fails { ns.core.error.CliError } {
+    let name = parsed.positional(0) ?? parsed.flag_str("plugin-name") ?? "nativescript-plugin"
+    let base = global.project_path.clone() ?? "."
+    let target = ns.infra.join_path(base, name)
+    let created = ns.core.ports.ScaffoldService.create_plugin(name, target, parsed.flag_str("template"))?
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Created plugin '$name' at $created.",
+        data_json: .Some("{\"pluginDir\":${std.json.encode(created)},\"name\":${std.json.encode(name)}}"),
+    }
+}
+
+priv fn handle_hooks(
+    command_id: str,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.HookRunner,
+} fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    match command_id {
+        "hooks|*list" => {
+            let hooks = ns.core.ports.HookRunner.list_hooks(project_dir)?
+            let b = std.bytes.Bytes.new()
+            if hooks.is_empty() {
+                b.push_str("No hooks found in project.")
+            } else {
+                b.push_str("Project hooks (${hooks.len()}):")
+                for h in hooks {
+                    let short_hash = if h.sha256.len() >= 12 {
+                        let v: view str = h.sha256[0..12]
+                        v.to_owned()
+                    } else {
+                        h.sha256.clone()
+                    }
+                    b.push_str("\n  - [${h.hook_type}] ${h.name} (${h.source}, sha256:$short_hash)")
+                }
+            }
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: b.to_str() ?? "",
+                data_json: .Some(std.json.encode(hooks)),
+            }
+        }
+        "hooks|install" => {
+            ns.core.ports.HookRunner.install_plugin_hooks(project_dir)?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Installed plugin hooks.",
+                data_json: .Some("{\"installed\":true}"),
+            }
+        }
+        "hooks|lock" => {
+            let count = ns.core.ports.HookRunner.lock_hooks(project_dir)?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Locked $count hook(s) into .ns-hooks.lock.json.",
+                data_json: .Some("{\"lockedCount\":$count}"),
+            }
+        }
+        "hooks|verify" => {
+            let res = ns.core.ports.HookRunner.verify_hooks(project_dir)?
+            if !res.ok {
+                let detail = "mismatched=${res.mismatched.len()}, missing=${res.missing.len()}, unlocked=${res.unlocked.len()}"
+                fail ns.core.error.CliError.new(
+                    .HookVerifyFailed,
+                    "NS_HOOK_VERIFY_FAILED",
+                    "Hook verification failed ($detail).",
+                ).with_hint("Run `ns hooks lock` after auditing modified hook scripts.")
+            }
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "All ${res.matched} hook(s) verified cleanly.",
+                data_json: .Some(std.json.encode(res)),
+            }
+        }
+        _ => fail ns.core.error.unknown_command(command_id, .None)
+    }
+}
+
+priv fn handle_extensions(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+) -> ns.core.ports.CommandOutcome needs { ns.core.ports.ExtensionHost } fails { ns.core.error.CliError } {
+    match command_id {
+        "extension|*list" => {
+            let exts = ns.core.ports.ExtensionHost.list_extensions()?
+            let b = std.bytes.Bytes.new()
+            if exts.is_empty() {
+                b.push_str("No CLI extensions installed.")
+            } else {
+                b.push_str("Installed extensions (${exts.len()}):")
+                for e in exts {
+                    let cmds = std.text.join(e.commands, ", ")
+                    b.push_str("\n  - ${e.name}@${e.version} (${e.kind}) [$cmds]")
+                }
+            }
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: b.to_str() ?? "",
+                data_json: .Some(std.json.encode(exts)),
+            }
+        }
+        "extension|install" => {
+            let name = match parsed.positional(0) {
+                .Some(n) => n
+                .None => fail ns.core.error.usage("Usage: ns extension install <extensionName>")
+            }
+            ns.core.ports.ExtensionHost.install_extension(name)?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Installed CLI extension '$name'.",
+                data_json: .Some("{\"extension\":${std.json.encode(name)},\"action\":\"install\"}"),
+            }
+        }
+        "extension|uninstall" => {
+            let name = match parsed.positional(0) {
+                .Some(n) => n
+                .None => fail ns.core.error.usage("Usage: ns extension uninstall <extensionName>")
+            }
+            ns.core.ports.ExtensionHost.uninstall_extension(name)?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Uninstalled CLI extension '$name'.",
+                data_json: .Some("{\"extension\":${std.json.encode(name)},\"action\":\"uninstall\"}"),
+            }
+        }
+        _ => fail ns.core.error.unknown_command(command_id, .None)
+    }
+}
+
+pub fn dispatch(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.PackageManager,
+    ns.core.ports.PlatformDriver,
+    ns.core.ports.ScaffoldService,
+    ns.core.ports.HookRunner,
+    ns.core.ports.ExtensionHost,
+} fails { ns.core.error.CliError } {
+    match command_id {
+        "plugin|*list" => handle_plugin_list(global)?
+        "plugin|scan" => handle_plugin_scan(global)?
+        "plugin|add" | "plugin|install" | "plugin|remove" | "plugin|update" => {
+            handle_plugin_mutate(command_id, parsed, global)?
+        }
+        "plugin|build" => handle_plugin_build(parsed, global)?
+        "plugin|create" => handle_plugin_create(parsed, global)?
+        "hooks|*list" | "hooks|install" | "hooks|lock" | "hooks|verify" => handle_hooks(command_id, global)?
+        "extension|*list" | "extension|install" | "extension|uninstall" => handle_extensions(command_id, parsed)?
+        _ => fail ns.core.error.unknown_command(command_id, .None)
+    }
+}

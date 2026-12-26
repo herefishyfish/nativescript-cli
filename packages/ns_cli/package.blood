@@ -3,7 +3,7 @@ Package {
     entry: "ns.cli.main"
     src: "src"
     caps: [.Fs, .Env, .Stdio, .Process, .Tty, .Net, .Clock, .Random, .Scheduler]
-    test_caps: [.Fs, .Env, .Stdio, .Process, .Clock]
+    test_caps: [.Fs, .Env, .Stdio, .Process, .Net, .Clock]
     ffi: Ffi {}
     deps: [
         Dep { name: "ns_core" },

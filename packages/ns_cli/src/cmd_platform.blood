@@ -1,0 +1,119 @@
+namespace ns.cli.cmd_platform
+
+priv fn split_platform_spec(raw: str) -> (ns.core.model.PlatformKind, Option<str>) {
+    let at_pos: Option<u64> = (try raw.find("@")).ok()
+    match at_pos {
+        .Some(pos) if pos > 0 => {
+            let name = {
+                let nv: view str = raw[0..pos]
+                nv.to_owned()
+            }
+            let ver = {
+                let vv: view str = raw[pos + 1..]
+                vv.to_owned()
+            }
+            (ns.core.model.PlatformKind.parse(name), if ver.is_empty() { .None } else { .Some(ver) })
+        }
+        _ => (ns.core.model.PlatformKind.parse(raw), .None)
+    }
+}
+
+pub fn dispatch(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.PlatformDriver,
+} fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    match command_id {
+        "platform|*list" => {
+            let plats = ns.core.ports.PlatformDriver.list_platforms(project_dir)?
+            let b = std.bytes.Bytes.new()
+            if plats.is_empty() {
+                b.push_str("No platforms installed. Run `ns platform add android` or `ns platform add ios`.")
+            } else {
+                b.push_str("Installed platforms (${plats.len()}):")
+                for p in plats {
+                    let ver = p.runtime_version.clone() ?? "unknown"
+                    let prep = if p.prepared { "prepared" } else { "not prepared" }
+                    b.push_str("\n  - ${p.platform.canonical_name()} (${p.runtime_package}@$ver, $prep)")
+                }
+            }
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: b.to_str() ?? "",
+                data_json: .Some(std.json.encode(plats)),
+            }
+        }
+        "platform|add" => {
+            let spec_raw = match parsed.positional(0) {
+                .Some(p) => p
+                .None => fail ns.core.error.usage("Usage: ns platform add <platform[@version]> [--framework-path <path>]")
+            }
+            let (platform, version) = split_platform_spec(spec_raw)
+            let fw_path = parsed.flag_str("framework-path")
+            ns.core.ports.PlatformDriver.add_platform(project_dir, platform, version, fw_path)?
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Platform ${platform.canonical_name()} added successfully.",
+                data_json: .Some("{\"platform\":${std.json.encode(platform.canonical_name())},\"action\":\"add\"}"),
+            }
+        }
+        "platform|remove" => {
+            if parsed.positionals.is_empty() {
+                fail ns.core.error.usage("Usage: ns platform remove <platform...>")
+            }
+            let removed: Vec<str> = []
+            for p_raw in parsed.positionals {
+                let platform = ns.core.model.PlatformKind.parse(p_raw)
+                ns.core.ports.PlatformDriver.remove_platform(project_dir, platform)?
+                removed.push(platform.canonical_name())
+            }
+            let joined = std.text.join(removed, ", ")
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Removed platform(s): $joined",
+                data_json: .Some(std.json.encode(removed)),
+            }
+        }
+        "platform|update" => {
+            if parsed.positionals.is_empty() {
+                fail ns.core.error.usage("Usage: ns platform update <platform[@version]...>")
+            }
+            let fw_path = parsed.flag_str("framework-path")
+            let updated: Vec<str> = []
+            for p_raw in parsed.positionals {
+                let (platform, version) = split_platform_spec(p_raw)
+                ns.core.ports.PlatformDriver.update_platform(project_dir, platform, version, fw_path)?
+                updated.push(platform.canonical_name())
+            }
+            let joined = std.text.join(updated, ", ")
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Updated platform(s): $joined",
+                data_json: .Some(std.json.encode(updated)),
+            }
+        }
+        "platform|clean" => {
+            if parsed.positionals.is_empty() {
+                fail ns.core.error.usage("Usage: ns platform clean <platform...>")
+            }
+            let fw_path = parsed.flag_str("framework-path")
+            let cleaned: Vec<str> = []
+            for p_raw in parsed.positionals {
+                let platform = ns.core.model.PlatformKind.parse(p_raw)
+                ns.core.ports.PlatformDriver.clean_platform(project_dir, platform, fw_path)?
+                cleaned.push(platform.canonical_name())
+            }
+            let joined = std.text.join(cleaned, ", ")
+            ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Cleaned platform(s): $joined",
+                data_json: .Some(std.json.encode(cleaned)),
+            }
+        }
+        _ => fail ns.core.error.unknown_command(command_id, .None)
+    }
+}

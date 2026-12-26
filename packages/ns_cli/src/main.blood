@@ -1,17 +1,384 @@
-namespace ns.cli.main
+namespace ns.cli
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    let ver = ns.core.cli_version()
-    let ready = ns.infra.infra_ready() && ns.platforms.platforms_ready() && ns.tui.tui_ready()
-    if ready {
-        try {
-            std.sys.Stdio.write_out("ns $ver\n")?
+priv struct PreparsedCli {
+    pub global: ns.core.model.GlobalOptions
+    pub remaining: Vec<str>
+    pub complete_shell: Option<str> = .None
+}
+
+priv fn split_eq(tok: str) -> (str, Option<str>) {
+    match (try tok.find("=")).ok() {
+        .Some(pos) => {
+            let left = {
+                let v: view str = tok[0..pos]
+                v.to_owned()
+            }
+            let right = {
+                let v: view str = tok[pos + 1..]
+                v.to_owned()
+            }
+            (left, .Some(right))
+        }
+        .None => (tok.clone(), .None)
+    }
+}
+
+priv fn extract_global_options(raw_args: Vec<str>) -> PreparsedCli {
+    let global = ns.core.model.GlobalOptions {}
+    let rem: Vec<str> = []
+    let complete_shell: Option<str> = .None
+    let i: u64 = 0
+    let passthrough = false
+
+    while i < raw_args.len() {
+        let tok = raw_args[i]
+        if passthrough {
+            rem.push(tok.clone())
+            i += 1
+            continue
+        }
+        if tok == "--" {
+            passthrough = true
+            rem.push(tok.clone())
+            i += 1
+            continue
+        }
+
+        let (flag, inline_val) = split_eq(tok)
+        match flag {
+            "--json" => {
+                global.output_mode = .Json
+                i += 1
+            }
+            "--verbose" => {
+                global.verbose = true
+                global.log_level = .Trace
+                i += 1
+            }
+            "--no-hooks" => {
+                global.no_hooks = true
+                i += 1
+            }
+            "--no-local-cli" => {
+                global.no_local_cli = true
+                i += 1
+            }
+            "--no-tui" => {
+                global.no_tui = true
+                i += 1
+            }
+            "--log" => {
+                let val: Option<str> = match inline_val {
+                    .Some(v) => .Some(v)
+                    .None => if i + 1 < raw_args.len() { i += 1; .Some(raw_args[i].clone()) } else { .None }
+                }
+                if val is .Some(lv) {
+                    if ns.core.model.LogLevel.parse(lv) is .Some(parsed_lvl) {
+                        global.log_level = parsed_lvl
+                        if parsed_lvl is .Trace { global.verbose = true }
+                    }
+                }
+                i += 1
+            }
+            "--profile-dir" => {
+                let val: Option<str> = match inline_val {
+                    .Some(v) => .Some(v)
+                    .None => if i + 1 < raw_args.len() { i += 1; .Some(raw_args[i].clone()) } else { .None }
+                }
+                global.profile_dir = val
+                i += 1
+            }
+            "--path" | "-p" => {
+                let val: Option<str> = match inline_val {
+                    .Some(v) => .Some(v)
+                    .None => if i + 1 < raw_args.len() { i += 1; .Some(raw_args[i].clone()) } else { .None }
+                }
+                global.project_path = val
+                i += 1
+            }
+            "--config" | "-c" => {
+                let val: Option<str> = match inline_val {
+                    .Some(v) => .Some(v)
+                    .None => if i + 1 < raw_args.len() { i += 1; .Some(raw_args[i].clone()) } else { .None }
+                }
+                global.config_name = val
+                i += 1
+            }
+            "--analytics-client" => {
+                let val: Option<str> = match inline_val {
+                    .Some(v) => .Some(v)
+                    .None => if i + 1 < raw_args.len() { i += 1; .Some(raw_args[i].clone()) } else { .None }
+                }
+                global.analytics_client = val
+                i += 1
+            }
+            "--complete" => {
+                let val: Option<str> = match inline_val {
+                    .Some(v) => .Some(v)
+                    .None => if i + 1 < raw_args.len() { i += 1; .Some(raw_args[i].clone()) } else { .None }
+                }
+                complete_shell = val
+                i += 1
+            }
+            _ => {
+                rem.push(tok.clone())
+                i += 1
+            }
+        }
+    }
+
+    PreparsedCli { global, remaining: rem, complete_shell }
+}
+
+priv fn env_flag_set(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let low = std.text.ascii_lower_str(v.trim())
+            !low.is_empty() && low != "0" && low != "false"
+        }
+        .None => false
+    }
+}
+
+/// Local-CLI delegation guard: if the target project installs a project-local `nativescript`
+/// package in `node_modules/nativescript`, delegates unless opted out via `--no-local-cli`,
+/// `NS_CLI_NO_LOCAL=1`, `NS_CLI_LOCAL_DELEGATED=1`, or `NS_CLI_PREFER_BLOOD=1`.
+priv fn maybe_delegate_local_cli(
+    raw_args: Vec<str>,
+    global: ns.core.model.GlobalOptions,
+) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if global.no_local_cli
+        || env_flag_set("NS_CLI_NO_LOCAL")
+        || env_flag_set("NS_CLI_LOCAL_DELEGATED")
+        || env_flag_set("NS_CLI_PREFER_BLOOD")
+    {
+        return .None
+    }
+    let base_dir = global.project_path.clone() ?? "."
+    let local_pkg = ns.infra.join_path(base_dir, "node_modules/nativescript/package.json")
+    if !ns.infra.is_file(local_pkg) {
+        return .None
+    }
+    let local_bin = ns.infra.join_path(base_dir, "node_modules/nativescript/bin/tns")
+    if !ns.infra.is_file(local_bin) {
+        return .None
+    }
+    ns.cli.output.write_stderr_line("Detected project-local NativeScript CLI at $local_bin; delegating (pass --no-local-cli to use native Blood ns).")
+    let cmd = std.sys.command("node")
+    std.sys.arg(mut cmd, local_bin)
+    for a in raw_args {
+        std.sys.arg(mut cmd, a)
+    }
+    let env_vars: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        env_vars.push("${pair.0}=${pair.1}")
+    }
+    env_vars.push("NS_CLI_LOCAL_DELEGATED=1")
+    cmd.env = .Some(env_vars)
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        let code: u8 = match out.status {
+            .Code { code: c } => c
+            _ => 1u8
+        }
+        .Some(code)
+    } catch {
+        std.sys.IoError { .. } => {
+            ns.cli.output.write_stderr_line("warn: failed to launch local Node CLI; continuing with native Blood ns.")
+            .None
+        }
+    }
+}
+
+priv fn dispatch_wired(
+    pre: PreparsedCli,
+    is_tty: bool,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.DeviceBridge,
+    ns.core.ports.HookRunner,
+    ns.core.ports.DoctorService,
+    ns.core.ports.ExtensionHost,
+    ns.core.ports.CommandExecutor,
+} {
+    let reg = ns.core.command.default_registry()
+    let mode = pre.global.output_mode
+
+    if pre.complete_shell is .Some(shell_name) {
+        let sh = match std.text.ascii_lower_str(shell_name.trim()) {
+            "bash" => ns.core.command.CompletionShell.Bash
+            "zsh" => ns.core.command.CompletionShell.Zsh
+            "fish" => ns.core.command.CompletionShell.Fish
+            _ => ns.core.command.CompletionShell.PowerShell
+        }
+        let script = ns.core.command.generate_completion_script(reg, sh)
+        ns.cli.output.write_stdout_line(script)
+        return 0u8
+    }
+
+    let route = ns.core.command.route_args(
+        reg,
+        pre.remaining,
+        ns.core.command.RouteContext { is_tty, no_tui: pre.global.no_tui },
+    )
+
+    match route {
+        .VersionRequested => {
+            if mode is .Json {
+                let data = "{\"version\":${std.json.encode(ns.core.model.CLI_VERSION)},\"compatVersion\":${std.json.encode(ns.core.model.COMPAT_CLI_VERSION)},\"engine\":\"blood\"}"
+                ns.cli.output.write_stdout_line(ns.cli.output.format_json_ok("version", data))
+            } else {
+                ns.cli.output.write_stdout_line(ns.core.model.CLI_VERSION)
+            }
             0u8
-        } catch {
-            std.sys.IoError { .. } => 1u8
+        }
+        .HelpRequested { command_id } => {
+            let text = ns.cli.cmd_env_misc.render_help(command_id)
+            if mode is .Json {
+                let data = "{\"help\":${std.json.encode(text)}}"
+                ns.cli.output.write_stdout_line(ns.cli.output.format_json_ok("help", data))
+            } else {
+                ns.cli.output.write_stdout_line(text)
+            }
+            0u8
+        }
+        .LaunchTui => {
+            ns.tui.app.run_tui(pre.global.project_path, .Overview)
+        }
+        .Matched { command_id, remaining_args } => {
+            let req = ns.core.ports.CommandRequest {
+                command_id: command_id.clone(),
+                args: remaining_args,
+                global: pre.global.clone(),
+            }
+            match try ns.core.ports.CommandExecutor.execute(req) {
+                .Ok(outcome) => {
+                    ns.cli.output.print_outcome(command_id, outcome.clone(), mode)
+                    outcome.exit_code
+                }
+                .Err(err) => {
+                    ns.cli.output.print_error(err.clone(), mode)
+                    err.exit_code
+                }
+            }
+        }
+        .Unknown { attempted, suggestions } => {
+            let project_dir = ns.cli.output.optional_project_dir(pre.global)
+            let ext_key = attempted.replace(" ", "|")
+            match try ns.core.ports.ExtensionHost.dispatch_extension(ext_key, pre.remaining, project_dir) {
+                .Ok(.Some(code)) => return code
+                .Ok(.None) => {}
+                .Err(err) => {
+                    ns.cli.output.print_error(err, mode)
+                    return err.exit_code
+                }
+            }
+            let top: Option<str> = if !suggestions.is_empty() { .Some(suggestions[0].clone()) } else { .None }
+            let err = ns.core.error.unknown_command(attempted, top)
+            ns.cli.output.print_error(err, mode)
+            err.exit_code
+        }
+    }
+}
+
+priv fn run_with_live_layers(
+    pre: PreparsedCli,
+    is_tty: bool,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Clock,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+} {
+    let profile_override = pre.global.profile_dir.clone()
+    let no_hooks = pre.global.no_hooks
+    let verbose = pre.global.verbose
+    let json_mode = pre.global.output_mode is .Json
+
+    if json_mode {
+        provide {
+            ns.cli.output.ProgressSink.Jsonl,
+            ns.infra.process.ProcessRunnerLive,
+            ns.infra.settings.SettingsStoreLive(profile_override),
+            ns.infra.config_loader.ConfigLoaderLive,
+            ns.infra.package_manager.PackageManagerLive,
+            ns.infra.hooks.HookRunnerLive(no_hooks),
+            ns.infra.extensions.ExtensionHostLive,
+            ns.infra.scanner.ProjectScannerLive,
+            ns.platforms.bundler.Bundler.Live,
+            ns.platforms.driver.PlatformDriver.Live,
+            ns.platforms.driver.PlatformDriver.WithHooks,
+            ns.platforms.devices.DeviceBridge.Live,
+            ns.platforms.doctor.DoctorService.Live,
+            ns.platforms.scaffold.ScaffoldService.Live,
+            ns.platforms.appstore.AppStoreService.Live,
+            ns.cli.dispatch.CommandExecutor.Live,
+        } {
+            dispatch_wired(pre, is_tty)
         }
     } else {
-        std.sys.Stdio.eprintln("ns workspace scaffold check failed")
-        1u8
+        provide {
+            ns.cli.output.ProgressSink.Console(verbose),
+            ns.infra.process.ProcessRunnerLive,
+            ns.infra.settings.SettingsStoreLive(profile_override),
+            ns.infra.config_loader.ConfigLoaderLive,
+            ns.infra.package_manager.PackageManagerLive,
+            ns.infra.hooks.HookRunnerLive(no_hooks),
+            ns.infra.extensions.ExtensionHostLive,
+            ns.infra.scanner.ProjectScannerLive,
+            ns.platforms.bundler.Bundler.Live,
+            ns.platforms.driver.PlatformDriver.Live,
+            ns.platforms.driver.PlatformDriver.WithHooks,
+            ns.platforms.devices.DeviceBridge.Live,
+            ns.platforms.doctor.DoctorService.Live,
+            ns.platforms.scaffold.ScaffoldService.Live,
+            ns.platforms.appstore.AppStoreService.Live,
+            ns.cli.dispatch.CommandExecutor.Live,
+        } {
+            dispatch_wired(pre, is_tty)
+        }
+    }
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Clock,
+} {
+    let raw_args = std.os.args()
+    let pre = extract_global_options(raw_args)
+
+    if maybe_delegate_local_cli(raw_args, pre.global) is .Some(code) {
+        return code
+    }
+
+    let is_tty = std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(1i32) && !env_flag_set("CI")
+
+    provide {
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        std.os.Libc,
+        std.os.ExitCleanup,
+    } {
+        run_with_live_layers(pre, is_tty)
     }
 }

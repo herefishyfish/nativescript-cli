@@ -1,0 +1,428 @@
+namespace ns.cli.cmd_build_run
+
+priv fn platform_from_suffix(command_id: str) -> ns.core.model.PlatformKind {
+    if command_id.ends_with("|android") { return .Android }
+    if command_id.ends_with("|ios") { return .Ios }
+    if command_id.ends_with("|vision") || command_id.ends_with("|visionos") { return .VisionOs }
+    if command_id.ends_with("|tvos") { return .Tvos }
+    .Android
+}
+
+priv fn make_build_request(
+    project_dir: str,
+    platform: ns.core.model.PlatformKind,
+    parsed: ns.core.model.ParsedArgs,
+) -> ns.core.ports.BuildRequest {
+    let compile_sdk: Option<u32> = match parsed.flag_u64("compile-sdk") {
+        .Some(v) => .Some(v.to_u32())
+        .None => .None
+    }
+    ns.core.ports.BuildRequest {
+        project_dir: project_dir.clone(),
+        platform: platform.clone(),
+        release: parsed.flag_bool("release", false),
+        aab: parsed.flag_bool("aab", false),
+        for_device: parsed.flag_bool("for-device", false),
+        for_appstore: parsed.flag_bool("for-appstore", false),
+        clean: parsed.flag_bool("clean", false),
+        copy_to: parsed.flag_str("copy-to"),
+        gradle_flavor: parsed.flag_str("gradle-flavor"),
+        gradle_path: parsed.flag_str("gradle-path"),
+        gradle_args: parsed.flag_str("gradle-args"),
+        compile_sdk,
+        key_store_path: parsed.flag_str("key-store-path"),
+        key_store_password: parsed.flag_str("key-store-password"),
+        key_store_alias: parsed.flag_str("key-store-alias"),
+        key_store_alias_password: parsed.flag_str("key-store-alias-password"),
+        provision: parsed.flag_str("provision"),
+        team_id: parsed.flag_str("team-id"),
+        env_vars: parsed.env_vars.clone(),
+    }
+}
+
+priv fn pick_device(
+    platform: ns.core.model.PlatformKind,
+    parsed: ns.core.model.ParsedArgs,
+) -> ns.core.ports.DeviceInfo needs { ns.core.ports.DeviceBridge } fails { ns.core.error.CliError } {
+    if parsed.flag_str("device") is .Some(explicit_id) {
+        return ns.core.ports.DeviceInfo {
+            id: explicit_id.clone(),
+            name: explicit_id,
+            platform: platform.clone(),
+            os_version: "",
+            is_emulator: parsed.flag_bool("emulator", false) || parsed.flag_bool("simulator", false),
+            state: .Connected,
+        }
+    }
+    let devs = ns.core.ports.DeviceBridge.list_devices(.Some(platform.clone()), false)?
+    if devs.is_empty() {
+        fail ns.core.error.CliError.new(
+            .DeviceNotFound,
+            "NS_NO_DEVICE",
+            "No connected ${platform.canonical_name()} device or running emulator found.",
+        ).with_hint("Connect a device, start an emulator, or pass --device <id>.")
+    }
+    devs[0].clone()
+}
+
+priv fn handle_prepare(
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.Bundler,
+    ns.core.ports.PlatformDriver,
+} fails { ns.core.error.CliError } {
+    let plat_raw = match parsed.positional(0) {
+        .Some(p) => p
+        .None => fail ns.core.error.usage("Usage: ns prepare <platform> [--release] [--skip-native]")
+    }
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let platform = ns.core.model.PlatformKind.parse(plat_raw)
+    let release = parsed.flag_bool("release", false)
+    let watch = parsed.flag_bool("watch", false)
+    let hmr = parsed.flag_bool("hmr", false) && !release
+
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv {
+            command: .Some("prepare"),
+            platform: .Some(platform.canonical_name()),
+            release,
+            project_dir: project_dir.clone(),
+        },
+        global.config_name,
+    )?
+    let bundler_kind = ns.core.ports.Bundler.detect_bundler(project_dir, cfg)?
+    let _ = ns.core.ports.Bundler.compile(ns.core.ports.BundleRequest {
+        project_dir: project_dir.clone(),
+        platform: platform.clone(),
+        bundler: bundler_kind,
+        config_path: cfg.bundler_config_path.clone(),
+        release,
+        watch,
+        hmr,
+        env_vars: parsed.env_vars.clone(),
+    })?
+
+    let out_dir = ns.core.ports.PlatformDriver.prepare(ns.core.ports.PrepareRequest {
+        project_dir,
+        platform: platform.clone(),
+        release,
+        watch,
+        hmr,
+        skip_native: parsed.flag_bool("skip-native", false),
+        force: parsed.flag_bool("force", false),
+        env_vars: parsed.env_vars.clone(),
+    })?
+
+    let data = "{\"platform\":${std.json.encode(platform.canonical_name())},\"outputDir\":${std.json.encode(out_dir)}}"
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Prepared ${platform.canonical_name()} in $out_dir.",
+        data_json: .Some(data),
+    }
+}
+
+priv fn handle_build(
+    platform: ns.core.model.PlatformKind,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.PlatformDriver,
+} fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let req = make_build_request(project_dir, platform, parsed)
+    let res = ns.core.ports.PlatformDriver.build(req)?
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Built ${res.platform.canonical_name()} artifact: ${res.artifact_path}",
+        data_json: .Some(std.json.encode(res)),
+    }
+}
+
+priv fn handle_deploy(
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.PlatformDriver,
+    ns.core.ports.DeviceBridge,
+} fails { ns.core.error.CliError } {
+    let plat_raw = match parsed.positional(0) {
+        .Some(p) => p
+        .None => fail ns.core.error.usage("Usage: ns deploy <platform> [--device <id>] [--release]")
+    }
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let platform = ns.core.model.PlatformKind.parse(plat_raw)
+    let build_res = ns.core.ports.PlatformDriver.build(make_build_request(project_dir, platform, parsed))?
+    let dev = pick_device(platform, parsed)?
+    ns.core.ports.DeviceBridge.install_app(dev.id, platform, build_res.artifact_path)?
+    let data = "{\"platform\":${std.json.encode(platform.canonical_name())},\"device\":${std.json.encode(dev.id)},\"artifact\":${std.json.encode(build_res.artifact_path)}}"
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Deployed ${platform.canonical_name()} to ${dev.name} (${dev.id}).",
+        data_json: .Some(data),
+    }
+}
+
+priv fn run_single_platform(
+    project_dir: str,
+    platform: ns.core.model.PlatformKind,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.PlatformDriver,
+    ns.core.ports.DeviceBridge,
+} fails { ns.core.error.CliError } {
+    let release = parsed.flag_bool("release", false)
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv {
+            command: .Some("run"),
+            platform: .Some(platform.canonical_name()),
+            release,
+            project_dir: project_dir.clone(),
+        },
+        global.config_name,
+    )?
+    let app_id = ns.core.config.effective_app_id(cfg, platform)
+    let build_res = ns.core.ports.PlatformDriver.build(make_build_request(project_dir, platform, parsed))?
+    let dev = pick_device(platform, parsed)?
+    ns.core.ports.DeviceBridge.install_app(dev.id, platform, build_res.artifact_path)?
+    let just_launch = parsed.flag_bool("justlaunch", false)
+    ns.core.ports.DeviceBridge.run_app(dev.id, platform, app_id, just_launch)?
+    let data = "{\"platform\":${std.json.encode(platform.canonical_name())},\"device\":${std.json.encode(dev.id)},\"appId\":${std.json.encode(app_id)},\"artifact\":${std.json.encode(build_res.artifact_path)}}"
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Running $app_id on ${dev.name} (${dev.id}).",
+        data_json: .Some(data),
+    }
+}
+
+priv fn handle_run(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.PlatformDriver,
+    ns.core.ports.DeviceBridge,
+} fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    if command_id == "run|*all" {
+        let target: ns.core.model.PlatformKind = if std.os.target() is .MacOs {
+            let installed = ns.core.ports.PlatformDriver.list_platforms(project_dir)?
+            if !installed.is_empty() { installed[0].platform.clone() } else { .Android }
+        } else {
+            .Android
+        }
+        return run_single_platform(project_dir, target, parsed, global)?
+    }
+    let platform = platform_from_suffix(command_id)
+    run_single_platform(project_dir, platform, parsed, global)?
+}
+
+priv fn handle_debug(
+    platform: ns.core.model.PlatformKind,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.PlatformDriver,
+    ns.core.ports.DeviceBridge,
+} fails { ns.core.error.CliError } {
+    if parsed.flag_bool("release", false) {
+        fail ns.core.error.usage("Cannot debug a --release build. Omit --release to attach a debugger.")
+    }
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv { command: .Some("debug"), platform: .Some(platform.canonical_name()), project_dir: project_dir.clone() },
+        global.config_name,
+    )?
+    let app_id = ns.core.config.effective_app_id(cfg, platform)
+    if !parsed.flag_bool("start", false) {
+        let build_res = ns.core.ports.PlatformDriver.build(make_build_request(project_dir, platform, parsed))?
+        let dev = pick_device(platform, parsed)?
+        ns.core.ports.DeviceBridge.install_app(dev.id, platform, build_res.artifact_path)?
+    }
+    let dev = pick_device(platform, parsed)?
+    let port: u16 = match parsed.flag_u64("debug-port") {
+        .Some(p) => p.to_u16()
+        .None => 40000u16
+    }
+    let brk = parsed.flag_bool("debug-brk", false)
+    let inspector = parsed.flag_bool("inspector", false)
+    let url = ns.core.ports.DeviceBridge.start_debug(dev.id, platform, app_id, port, brk, inspector)?
+    let data = "{\"platform\":${std.json.encode(platform.canonical_name())},\"device\":${std.json.encode(dev.id)},\"appId\":${std.json.encode(app_id)},\"debugUrl\":${std.json.encode(url)}}"
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Debugger listening: $url",
+        data_json: .Some(data),
+    }
+}
+
+priv fn handle_open(
+    platform: ns.core.model.PlatformKind,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.PlatformDriver,
+} fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    ns.core.ports.PlatformDriver.open_ide(project_dir, platform)?
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Opened ${platform.canonical_name()} native project in IDE.",
+        data_json: .Some("{\"platform\":${std.json.encode(platform.canonical_name())}}"),
+    }
+}
+
+priv fn handle_preview_or_live(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ProcessRunner,
+} fails { ns.core.error.CliError } {
+    let cwd = ns.cli.output.optional_project_dir(global)
+    let pkg = if command_id == "live" { "@nativescript/edge-cli@latest" } else { "@nativescript/preview-cli" }
+    let args: Vec<str> = ["--yes", pkg.clone()]
+    for a in parsed.raw_args {
+        args.push(a.clone())
+    }
+    let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
+        program: "npx",
+        args,
+        cwd,
+        inherit_stdio: true,
+        stream_tag: .Some(command_id.clone()),
+    })?
+    if code != 0 {
+        fail ns.core.error.process_failed("npx $pkg", code, "delegated command failed")
+    }
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "",
+        data_json: .Some("{\"delegated\":${std.json.encode(pkg)}}"),
+    }
+}
+
+priv fn handle_test(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ScaffoldService,
+    ns.core.ports.ProcessRunner,
+} fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    if command_id == "test|init" {
+        let fw = parsed.flag_str("framework") ?? "vitest"
+        let disable_install = parsed.flag_bool("disable-npm-install", false)
+        let files = ns.core.ports.ScaffoldService.init_tests(project_dir, fw, disable_install)?
+        return ns.core.ports.CommandOutcome {
+            exit_code: 0,
+            summary: "Initialized $fw unit testing (${files.len()} file(s) created).",
+            data_json: .Some(std.json.encode(files)),
+        }
+    }
+    let platform = platform_from_suffix(command_id)
+    let watch = parsed.flag_bool("watch", false)
+    let args: Vec<str> = ["vitest"]
+    if !watch { args.push("run") }
+    let env: Map<str, str> = Map.new()
+    env.insert("NS_TEST_PLATFORM", platform.canonical_name())
+    let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
+        program: "npx",
+        args,
+        cwd: .Some(project_dir),
+        env,
+        stream_tag: .Some("test"),
+    })?
+    if code != 0 {
+        fail ns.core.error.process_failed("vitest", code, "unit tests failed on ${platform.canonical_name()}")
+    }
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Unit tests passed on ${platform.canonical_name()}.",
+        data_json: .Some("{\"platform\":${std.json.encode(platform.canonical_name())},\"passed\":true}"),
+    }
+}
+
+priv fn handle_typings(
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.PlatformDriver,
+} fails { ns.core.error.CliError } {
+    let plat_raw = match parsed.positional(0) {
+        .Some(p) => p
+        .None => fail ns.core.error.usage("Usage: ns typings <platform> [--format <modules|global|moduleGlobalCompat>] [--jar ...] [--aar ...]")
+    }
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let platform = ns.core.model.PlatformKind.parse(plat_raw)
+    let format = parsed.flag_str("format") ?? "modules"
+    let jars = parsed.flag_list("jar")
+    let aars = parsed.flag_list("aar")
+    let out_dir = ns.core.ports.PlatformDriver.generate_typings(
+        project_dir,
+        platform,
+        format,
+        jars,
+        aars,
+        parsed.flag_str("copy-to"),
+        parsed.flag_str("filter"),
+    )?
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Generated ${platform.canonical_name()} TypeScript declarations in $out_dir.",
+        data_json: .Some("{\"platform\":${std.json.encode(platform.canonical_name())},\"outputDir\":${std.json.encode(out_dir)}}"),
+    }
+}
+
+pub fn dispatch(
+    command_id: str,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.Bundler,
+    ns.core.ports.PlatformDriver,
+    ns.core.ports.DeviceBridge,
+    ns.core.ports.ScaffoldService,
+    ns.core.ports.ProcessRunner,
+} fails { ns.core.error.CliError } {
+    match command_id {
+        "prepare" => handle_prepare(parsed, global)?
+        "build|android" | "build|ios" | "build|vision" | "build|visionos" | "build|tvos" => {
+            handle_build(platform_from_suffix(command_id), parsed, global)?
+        }
+        "deploy" => handle_deploy(parsed, global)?
+        "run|*all" | "run|android" | "run|ios" | "run|vision" | "run|visionos" | "run|tvos" => {
+            handle_run(command_id, parsed, global)?
+        }
+        "debug|android" | "debug|ios" | "debug|vision" | "debug|visionos" => {
+            handle_debug(platform_from_suffix(command_id), parsed, global)?
+        }
+        "open|android" | "open|ios" | "open|vision" | "open|visionos" => {
+            handle_open(platform_from_suffix(command_id), global)?
+        }
+        "preview" | "live" => handle_preview_or_live(command_id, parsed, global)?
+        "test|init" | "test|android" | "test|ios" | "test|vision" | "test|visionos" | "test|tvos" => {
+            handle_test(command_id, parsed, global)?
+        }
+        "typings" => handle_typings(parsed, global)?
+        _ => fail ns.core.error.unknown_command(command_id, .None)
+    }
+}
