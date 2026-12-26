@@ -134,3 +134,67 @@ test "parse_command_args_preserves_dash_values_for_known_value_flags" {
     let jars = parsed.flag_list("jar")
     assert jars.len() == 2 && jars[0] == "a.jar" && jars[1] == "b.jar"
 }
+
+test "route_args_supports_custom_build_and_run_platforms_without_breaking_registry_or_help" {
+    let reg = default_registry()
+    let non_tty = RouteContext { is_tty: false, no_tui: false }
+
+    assert reg.commands.len() == 110
+    assert find_spec_by_id(reg, "build|custom").is_some()
+    assert find_spec_by_id(reg, "run|custom").is_some()
+
+    // Custom platform build & run
+    match route_args(reg, ["build", "windows", "--release"], non_tty) {
+        .Matched { command_id, remaining_args } => {
+            assert command_id == "build|custom"
+            assert remaining_args.len() == 2
+            assert remaining_args[0] == "windows"
+            assert remaining_args[1] == "--release"
+        }
+        _ => assert false
+    }
+    match route_args(reg, ["run", "windows", "--device", "win-1"], non_tty) {
+        .Matched { command_id, remaining_args } => {
+            assert command_id == "run|custom"
+            assert remaining_args.len() == 3
+            assert remaining_args[0] == "windows"
+            assert remaining_args[1] == "--device"
+            assert remaining_args[2] == "win-1"
+        }
+        _ => assert false
+    }
+
+    // Built-in platforms and `run all` / bare `run` remain exact
+    match route_args(reg, ["build", "android", "--release"], non_tty) {
+        .Matched { command_id, remaining_args } => {
+            assert command_id == "build|android"
+            assert remaining_args.len() == 1 && remaining_args[0] == "--release"
+        }
+        _ => assert false
+    }
+    match route_args(reg, ["run", "all"], non_tty) {
+        .Matched { command_id, remaining_args } => {
+            assert command_id == "run|*all"
+            assert remaining_args.is_empty()
+        }
+        _ => assert false
+    }
+    match route_args(reg, ["run", "--release"], non_tty) {
+        .Matched { command_id, remaining_args } => {
+            assert command_id == "run|*all"
+            assert remaining_args.len() == 1 && remaining_args[0] == "--release"
+        }
+        _ => assert false
+    }
+
+    // Help and typos remain intact
+    assert route_args(reg, ["build", "--help"], non_tty) is .HelpRequested { command_id: .None }
+    assert route_args(reg, ["build", "windows", "--help"], non_tty) is .HelpRequested { command_id: .Some("build|custom") }
+    match route_args(reg, ["bild", "androd"], non_tty) {
+        .Unknown { suggestions, .. } => {
+            assert !suggestions.is_empty()
+            assert suggestions[0] == "build android"
+        }
+        _ => assert false
+    }
+}

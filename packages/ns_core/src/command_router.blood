@@ -116,6 +116,12 @@ pub fn route_args(reg: CommandRegistry, raw_args: Vec<str>, ctx: RouteContext) -
         try_len -= 1
     }
 
+    let verb = std.text.ascii_lower_str(front_words[0])
+    if (verb == "build" || verb == "run") && front_words.len() >= 2 && matched_word_count < 2 {
+        matched_id = .Some(if verb == "build" { "build|custom" } else { "run|custom" })
+        matched_word_count = 1
+    }
+
     match matched_id {
         .Some(cid) => {
             if has_help && cid != "help" && cid != "/?" {

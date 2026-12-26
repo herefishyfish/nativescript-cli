@@ -135,3 +135,71 @@ test "PackageManagerLive rejects flag-injection package specs" {
     let calls = std.sync.Shared.with_mutex(shared_proc, |mut st| st.calls.len())
     assert calls == 0
 }
+
+test "PackageManagerLive applies proxy env vars with percent-encoded auth and insecure TLS flag" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    fake_state.on_cmd(
+        "npm",
+        "view",
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "9.2.2\n", stderr: "" },
+    )
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.settings.SettingsStoreLive(.Some("/pm-prof-proxy")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+    } {
+        ns.core.ports.SettingsStore.set_proxy(ns.core.ports.ProxySettings {
+            url: "http://proxy.corp:8080",
+            username: .Some("alice"),
+            password: .Some("p@ss:word/1"),
+            insecure: true,
+        })?
+
+        ns.core.ports.PackageManager.install_all("/app", .Npm, ns.core.ports.InstallOptions {})?
+        let ver = ns.core.ports.PackageManager.view_latest_version(.Npm, "nativescript")?
+        assert ver == .Some("9.2.2")
+
+        // Without credentials and with insecure=false, NODE_TLS_REJECT_UNAUTHORIZED must not be set.
+        ns.core.ports.SettingsStore.set_proxy(ns.core.ports.ProxySettings {
+            url: "https://proxy.corp:8443",
+        })?
+        ns.core.ports.PackageManager.install_all("/app", .Pnpm, ns.core.ports.InstallOptions {})?
+
+        // Pre-embedded userinfo must not be duplicated.
+        ns.core.ports.SettingsStore.set_proxy(ns.core.ports.ProxySettings {
+            url: "http://pre:set@proxy.corp:8080",
+            username: .Some("ignored"),
+            password: .Some("secret"),
+        })?
+        ns.core.ports.PackageManager.install_all("/app", .Yarn, ns.core.ports.InstallOptions {})?
+    }
+
+    let ok = std.sync.Shared.with_mutex(shared_proc, |mut st| {
+        if st.calls.len() != 4 { return false }
+        let expected_auth = "http://alice:p%40ss%3Aword%2F1@proxy.corp:8080"
+        let e0 = st.calls[0].env.clone()
+        let e1 = st.calls[1].env.clone()
+        let e2 = st.calls[2].env.clone()
+        let e3 = st.calls[3].env.clone()
+        let c0 = match e0.get_view("HTTP_PROXY") { .Some(v) => v.to_owned(), .None => "" } == expected_auth
+            && match e0.get_view("HTTPS_PROXY") { .Some(v) => v.to_owned(), .None => "" } == expected_auth
+            && match e0.get_view("http_proxy") { .Some(v) => v.to_owned(), .None => "" } == expected_auth
+            && match e0.get_view("https_proxy") { .Some(v) => v.to_owned(), .None => "" } == expected_auth
+            && match e0.get_view("NODE_TLS_REJECT_UNAUTHORIZED") { .Some(v) => v.to_owned(), .None => "" } == "0"
+        let c1 = match e1.get_view("HTTP_PROXY") { .Some(v) => v.to_owned(), .None => "" } == expected_auth
+            && match e1.get_view("HTTPS_PROXY") { .Some(v) => v.to_owned(), .None => "" } == expected_auth
+            && match e1.get_view("NODE_TLS_REJECT_UNAUTHORIZED") { .Some(v) => v.to_owned(), .None => "" } == "0"
+        let c2 = match e2.get_view("HTTP_PROXY") { .Some(v) => v.to_owned(), .None => "" } == "https://proxy.corp:8443"
+            && e2.get_view("NODE_TLS_REJECT_UNAUTHORIZED").is_none()
+        let c3 = match e3.get_view("HTTP_PROXY") { .Some(v) => v.to_owned(), .None => "" } == "http://pre:set@proxy.corp:8080"
+        c0 && c1 && c2 && c3
+    })
+    assert ok
+}

@@ -222,3 +222,93 @@ test "ProjectScannerLive enforces containment in clean_targets and extracts raw 
         assert match vars.get_view("RETRIES") { .Some(v) => v.to_owned(), .None => "" } == "3"
     }
 }
+
+test "ProjectScannerLive detects devDependencies bundler configs, vite mjs, and SPMPackages without transitive dev walk" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.scanner.ProjectScannerLive,
+    } {
+        std.sys.Fs.make_dir_all("/dproj/node_modules/@nativescript/tailwind")?
+        std.sys.Fs.make_dir_all("/dproj/node_modules/vite-plugin-ns")?
+        std.sys.Fs.make_dir_all("/dproj/node_modules/spm-plugin")?
+        std.sys.Fs.make_dir_all("/dproj/node_modules/dev-ignored/platforms/android")?
+        std.sys.Fs.make_dir_all("/dproj/node_modules/dev-nested-should-skip/platforms/android")?
+
+        std.sys.write_text(
+            "/dproj/package.json",
+            "{\"name\":\"dev-app\",\"dependencies\":{},\"devDependencies\":{\"@nativescript/tailwind\":\"2.1.0\",\"vite-plugin-ns\":\"1.0.0\",\"spm-plugin\":\"1.0.0\",\"dev-ignored\":\"1.0.0\"}}",
+        )?
+        std.sys.write_text(
+            "/dproj/node_modules/@nativescript/tailwind/package.json",
+            "{\"name\":\"@nativescript/tailwind\",\"version\":\"2.1.0\",\"dependencies\":{\"dev-nested-should-skip\":\"1.0.0\"}}",
+        )?
+        std.sys.write_text("/dproj/node_modules/@nativescript/tailwind/nativescript.webpack.js", "module.exports = () => {};\n")?
+
+        std.sys.write_text(
+            "/dproj/node_modules/vite-plugin-ns/package.json",
+            "{\"name\":\"vite-plugin-ns\",\"version\":\"1.0.0\"}",
+        )?
+        std.sys.write_text("/dproj/node_modules/vite-plugin-ns/nativescript.vite.mjs", "export default {};\n")?
+
+        std.sys.write_text(
+            "/dproj/node_modules/spm-plugin/package.json",
+            "{\"name\":\"spm-plugin\",\"version\":\"1.0.0\"}",
+        )?
+        std.sys.write_text(
+            "/dproj/node_modules/spm-plugin/nativescript.config.ts",
+            "export default { ios: { SPMPackages: [{ name: 'Alamofire' }] } };\n",
+        )?
+
+        std.sys.write_text(
+            "/dproj/node_modules/dev-ignored/package.json",
+            "{\"name\":\"dev-ignored\",\"version\":\"1.0.0\"}",
+        )?
+        std.sys.write_text(
+            "/dproj/node_modules/dev-nested-should-skip/package.json",
+            "{\"name\":\"dev-nested-should-skip\",\"version\":\"1.0.0\",\"nativescript\":{\"platforms\":{\"android\":\"9.0.0\"}}}",
+        )?
+
+        let cfg = ns.core.config.NativeScriptConfig {
+            id: "org.dev",
+            ignored_native_dependencies: ["dev-ignored"],
+        }
+        let rep = ns.core.ports.ProjectScanner.scan_plugins("/dproj", cfg)?
+
+        // Included: @nativescript/tailwind (webpack), spm-plugin (SPMPackages -> iOS), vite-plugin-ns (vite.mjs)
+        // Excluded: dev-ignored
+        // NOT included: dev-nested-should-skip (single-level devDependencies only!)
+        assert rep.included.len() == 3
+        let saw_tw = false
+        let saw_vite = false
+        let saw_spm = false
+        let saw_nested = false
+        for p in rep.included {
+            if p.name == "@nativescript/tailwind" && p.has_bundler_config {
+                saw_tw = true
+            }
+            if p.name == "vite-plugin-ns" && p.has_bundler_config {
+                saw_vite = true
+            }
+            if p.name == "spm-plugin" && p.has_ios_native {
+                saw_spm = true
+            }
+            if p.name == "dev-nested-should-skip" {
+                saw_nested = true
+            }
+        }
+        assert saw_tw
+        assert saw_vite
+        assert saw_spm
+        assert !saw_nested
+        assert rep.excluded_by_config.len() == 1
+        assert rep.excluded_by_config[0].name == "dev-ignored"
+    }
+}

@@ -414,25 +414,12 @@ priv fn handle_appstore(
     }
 }
 
-/// Recursively searches all subdirectories under `docs/man_pages/` for `<slug>.md`.
+/// Recursively searches `docs/man_pages/` (on disk or embedded in memory) for `<slug>.md`.
 priv fn find_man_page_text(slug: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let .Some(man_root) = (try ns.fs.resolve_asset_path(ns.fs.ASSET_MAN_PAGES_DIR)).ok() else {
+    let .Some(rel_path) = ns.fs.find_asset_file_in_dir(ns.fs.ASSET_MAN_PAGES_DIR, "$slug.md") else {
         return .None
     }
-    let target_name = std.text.ascii_lower_str("$slug.md")
-    let stack: Vec<str> = [man_root]
-    while (try stack.pop()).ok() is .Some(cur_dir) {
-        let .Some(entries) = (try ns.fs.list_dir_cli(cur_dir)).ok() else { continue }
-        for entry in entries {
-            let full = ns.fs.join_path(cur_dir, entry.name)
-            if entry.kind is .Dir {
-                stack.push(full)
-            } else if entry.kind is .File && std.text.ascii_lower_str(entry.name) == target_name {
-                return ns.fs.read_text_opt(full)
-            }
-        }
-    }
-    .None
+    (try ns.fs.read_asset_text(rel_path)).ok()
 }
 
 priv fn find_help_spec(reg: ns.core.command.CommandRegistry, query: str) -> Option<ns.core.command.CommandSpec> {

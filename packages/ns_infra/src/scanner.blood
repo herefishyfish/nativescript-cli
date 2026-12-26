@@ -284,6 +284,18 @@ priv fn inspect_plugin_package(pkg_name: str, pkg_dir: str) -> Option<ns.core.pl
     let has_bundler_config = ns.infra.is_file(ns.infra.join_path(pkg_dir, "nativescript.webpack.js"))
         || ns.infra.is_file(ns.infra.join_path(pkg_dir, "nativescript.rspack.js"))
         || ns.infra.is_file(ns.infra.join_path(pkg_dir, "nativescript.vite.js"))
+        || ns.infra.is_file(ns.infra.join_path(pkg_dir, "nativescript.vite.mjs"))
+    if !has_ios {
+        let plugin_ns_cfg = ns.infra.join_path(pkg_dir, "nativescript.config.ts")
+        if ns.fs.read_text_opt(plugin_ns_cfg) is .Some(cfg_text) {
+            if cfg_text.contains("SPMPackages") {
+                has_ios = true
+            }
+        }
+    }
+    if has_bundler_config {
+        is_ns_plugin = true
+    }
     let has_hooks = has_ns_hooks_decl || ns.infra.is_dir(ns.infra.join_path(pkg_dir, "hooks"))
 
     let deps_map = extract_string_map(val, "dependencies")
@@ -446,6 +458,24 @@ pub layer ProjectScannerLive: ns.core.ports.ProjectScanner needs {
                     queue_names.push(child_dep.clone())
                     queue_parents.push(.Some(pkg_dir.clone()))
                 }
+            }
+            discovered.push(move info)
+        }
+
+        // Single-level inspection of direct devDependencies (no transitive expansion or canonicalize)
+        let root_dev_deps = extract_string_map(pkg_val, "devDependencies")
+        let dev_names: Vec<str> = []
+        root_dev_deps.for_each { k, _v => dev_names.push(k.clone()) }
+        for dev_name in dev_names {
+            if visited.contains(dev_name) {
+                continue
+            }
+            let _ = visited.insert(dev_name.clone())
+            let .Some(pkg_dir) = find_node_module_dir(project_dir, .None, dev_name) else {
+                continue
+            }
+            let .Some(info) = inspect_plugin_package(dev_name, pkg_dir) else {
+                continue
             }
             discovered.push(move info)
         }

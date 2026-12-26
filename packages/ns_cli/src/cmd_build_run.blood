@@ -300,9 +300,10 @@ priv fn handle_debug(
         }
         .None => 40000u16
     }
+    let attach_only = parsed.flag_bool("start", false)
     let project_dir = ns.cli.output.resolve_project_dir(global)?
     let dev = pick_device(platform, parsed)?
-    let app_id: str = if !parsed.flag_bool("start", false) {
+    let app_id: str = if !attach_only {
         let req = make_build_request(project_dir, platform, parsed)?
         let (cfg, _out_dir) = bundle_and_prepare(project_dir, platform, "debug", .None, parsed, global)?
         let build_res = ns.core.ports.PlatformDriver.build(req)?
@@ -319,6 +320,9 @@ priv fn handle_debug(
     let brk = parsed.flag_bool("debug-brk", false)
     let inspector = parsed.flag_bool("inspector", false)
     let url = ns.core.ports.DeviceBridge.start_debug(dev.id, platform, app_id, port, brk, inspector)?
+    if !attach_only {
+        ns.core.ports.DeviceBridge.run_app(dev.id, platform, app_id, true)?
+    }
     let data = "{\"platform\":${std.json.encode(platform.canonical_name())},\"device\":${std.json.encode(dev.id)},\"appId\":${std.json.encode(app_id)},\"debugUrl\":${std.json.encode(url)}}"
     ns.core.ports.CommandOutcome {
         exit_code: 0,
@@ -504,6 +508,16 @@ priv fn handle_typings(
     }
 }
 
+priv fn parse_custom_platform_arg(
+    parsed: ns.core.model.ParsedArgs,
+    usage_msg: str,
+) -> ns.core.model.PlatformKind fails { ns.core.error.CliError } {
+    match parsed.positional(0) {
+        .Some(p) if !p.trim().is_empty() => ns.core.model.PlatformKind.parse(p)
+        _ => fail ns.core.error.usage(usage_msg)
+    }
+}
+
 pub fn dispatch(
     command_id: str,
     parsed: ns.core.model.ParsedArgs,
@@ -523,9 +537,18 @@ pub fn dispatch(
         "build|android" | "build|ios" | "build|vision" | "build|visionos" | "build|tvos" => {
             handle_build(platform_from_suffix(command_id), parsed, global)?
         }
+        "build|custom" => {
+            let platform = parse_custom_platform_arg(parsed, "Usage: ns build <platform> [--release] [--copy-to <path>]")?
+            handle_build(platform, parsed, global)?
+        }
         "deploy" => handle_deploy(parsed, global)?
         "run|*all" | "run|android" | "run|ios" | "run|vision" | "run|visionos" | "run|tvos" => {
             handle_run(command_id, parsed, global)?
+        }
+        "run|custom" => {
+            let platform = parse_custom_platform_arg(parsed, "Usage: ns run <platform> [--device <id>] [--release]")?
+            let project_dir = ns.cli.output.resolve_project_dir(global)?
+            run_single_platform(project_dir, platform, parsed, global)?
         }
         "debug|android" | "debug|ios" | "debug|vision" | "debug|visionos" => {
             handle_debug(platform_from_suffix(command_id), parsed, global)?

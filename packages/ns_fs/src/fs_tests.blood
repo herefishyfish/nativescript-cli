@@ -89,3 +89,61 @@ test "atomic_write_bom_read_copy_and_asset_locator" {
         assert normalize_slashes(resolved) == "/cli-assets/vendor/gradle-plugin"
     }
 }
+
+test "embedded_assets_lookup_and_idempotent_materialization" {
+    let .Some(img_bytes) = lookup_embedded_file(ASSET_IMAGE_DEFINITIONS)? else {
+        fail ns.core.error.io_err(ASSET_IMAGE_DEFINITIONS, "missing embedded image-definitions.json")
+    }
+    let img_text = std.text.from_utf8(img_bytes)?
+    let img_json = std.json.Value.parse(img_text)?
+    assert img_json.get_view("android").is_some()
+
+    let .Some(img_backslash) = lookup_embedded_file("resources\\assets\\image-definitions.json")? else {
+        fail ns.core.error.io_err("resources\\assets\\image-definitions.json", "backslash normalization failed")
+    }
+    assert !img_backslash.is_empty()
+
+    let .Some(man_bytes) = lookup_embedded_file("docs/man_pages/project/testing/build-android.md")? else {
+        fail ns.core.error.io_err("docs/man_pages/project/testing/build-android.md", "missing embedded man page")
+    }
+    let man_text = std.text.from_utf8(man_bytes)?
+    assert !man_text.trim().is_empty()
+
+    let empty_env = std.sys.EnvMap.empty()
+        .set("XDG_CACHE_HOME", "/cache")?
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Fixed(move empty_env),
+        std.sys.Process.Test,
+    } {
+        // In-memory read does not extract assets to disk
+        let found_man = find_asset_file_in_dir(ASSET_MAN_PAGES_DIR, "build-android.md")
+        assert found_man == .Some("docs/man_pages/project/testing/build-android.md")
+        let read_man = read_asset_text("docs/man_pages/project/testing/build-android.md")?
+        assert !read_man.trim().is_empty()
+        assert !path_exists("/cache/nativescript-cli/assets")
+
+        // Missing asset does not materialize cache directory
+        assert (try resolve_asset_path("does/not/exist.txt")).is_err()
+        assert !path_exists("/cache/nativescript-cli/assets")
+
+        // Materialize extracts gradle plugin and writes .complete atomically last
+        let out1 = materialize_embedded_assets("/mat-cache")?
+        let gradle_file = join_path(out1, "vendor/gradle-plugin/build.gradle")
+        let marker = join_path(out1, ".complete")
+        assert is_file(gradle_file)
+        assert is_file(marker)
+        assert read_text_cli(marker)? == EMBEDDED_ASSETS_HASH
+
+        // Second call is idempotent (leaves .complete and existing files intact without re-extracting)
+        write_text_atomic(gradle_file, "// sentinel")?
+        let out2 = materialize_embedded_assets("/mat-cache")?
+        assert out2 == out1
+        assert read_text_cli(gradle_file)? == "// sentinel"
+
+        // resolve_asset_path falls back to per-user cache dir when no on-disk assets exist
+        let resolved_gp = resolve_asset_path(ASSET_GRADLE_PLUGIN_DIR)?
+        assert is_file(join_path(resolved_gp, "build.gradle"))
+        assert normalize_slashes(resolved_gp).starts_with("/cache/nativescript-cli/assets/$EMBEDDED_ASSETS_HASH/")
+    }
+}

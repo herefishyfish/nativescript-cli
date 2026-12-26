@@ -260,10 +260,11 @@ if (Test-Path $f4) {
     Write-Host "`n[5] Skipping missing fixture: $f4" -ForegroundColor DarkYellow
 }
 
-Write-Host "`n[6] Dynamic Config (NodeDynamicEval temp fixture)" -ForegroundColor Yellow
+Write-Host "`n[6] Dynamic Config (NativeStaticTs arrow callback + NodeDynamicEval temp fixtures)" -ForegroundColor Yellow
 $dynDir = Join-Path $env:TEMP ("ns-dyn-smoke-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+$trulyDynDir = Join-Path $env:TEMP ("ns-trulydyn-smoke-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 try {
-    New-Item -ItemType Directory -Force -Path $dynDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $dynDir, $trulyDynDir | Out-Null
     Set-Content -Path (Join-Path $dynDir "package.json") -Value '{"name":"dynprobe","version":"1.0.0"}' -Encoding Ascii
     $dynConfig = @"
 import { defineConfig, mergeConfig } from 'nativescript';
@@ -275,20 +276,39 @@ export default defineConfig((env) => mergeConfig(
 "@
     Set-Content -Path (Join-Path $dynDir "nativescript.config.ts") -Value $dynConfig -Encoding Ascii
 
-    $j = Assert-JsonOk "dynamic config list --platform ios --json" (Invoke-Ns @("config", "list", "--json", "--platform", "ios", "--no-local-cli", "--path", $dynDir))
+    $j = Assert-JsonOk "arrow-callback config list --platform ios --json" (Invoke-Ns @("config", "list", "--json", "--platform", "ios", "--no-local-cli", "--path", $dynDir))
     if ($j) {
-        Assert-Check "dynamic config ios id == org.nativescript.dynprobe" ($j.data.id -eq "org.nativescript.dynprobe") "id=$($j.data.id)"
-        Assert-Check "dynamic config ios appPath == src-ios" ($j.data.appPath -eq "src-ios") "appPath=$($j.data.appPath)"
-        Assert-Check "dynamic config ios source_kind == NodeDynamicEval" ($j.data.source_kind -eq "NodeDynamicEval") "source_kind=$($j.data.source_kind)"
+        Assert-Check "arrow-callback config ios id == org.nativescript.dynprobe" ($j.data.id -eq "org.nativescript.dynprobe") "id=$($j.data.id)"
+        Assert-Check "arrow-callback config ios appPath == src-ios" ($j.data.appPath -eq "src-ios") "appPath=$($j.data.appPath)"
+        Assert-Check "arrow-callback config ios evaluated natively (NativeStaticTs)" ($j.data.source_kind -eq "NativeStaticTs") "source_kind=$($j.data.source_kind)"
     }
 
-    $j = Assert-JsonOk "dynamic config list --platform android --json" (Invoke-Ns @("config", "list", "--json", "--platform", "android", "--no-local-cli", "--path", $dynDir))
+    $j = Assert-JsonOk "arrow-callback config list --platform android --json" (Invoke-Ns @("config", "list", "--json", "--platform", "android", "--no-local-cli", "--path", $dynDir))
     if ($j) {
-        Assert-Check "dynamic config android appPath == src-android" ($j.data.appPath -eq "src-android") "appPath=$($j.data.appPath)"
-        Assert-Check "dynamic config android source_kind == NodeDynamicEval" ($j.data.source_kind -eq "NodeDynamicEval") "source_kind=$($j.data.source_kind)"
+        Assert-Check "arrow-callback config android appPath == src-android" ($j.data.appPath -eq "src-android") "appPath=$($j.data.appPath)"
+        Assert-Check "arrow-callback config android evaluated natively (NativeStaticTs)" ($j.data.source_kind -eq "NativeStaticTs") "source_kind=$($j.data.source_kind)"
+    }
+
+    Set-Content -Path (Join-Path $trulyDynDir "package.json") -Value '{"name":"trulydyn","version":"1.0.0"}' -Encoding Ascii
+    $trulyDynConfig = @"
+import { defineConfig, mergeConfig } from 'nativescript';
+
+const suffix = [1, 2, 3].map((x) => x * 2).join('-');
+export default defineConfig((env) => mergeConfig(
+  { id: 'org.nativescript.trulydyn' },
+  { appPath: (env.platform === 'ios' ? 'src-ios-' : 'src-android-') + suffix }
+));
+"@
+    Set-Content -Path (Join-Path $trulyDynDir "nativescript.config.ts") -Value $trulyDynConfig -Encoding Ascii
+
+    $j = Assert-JsonOk "truly dynamic config list --platform ios --json" (Invoke-Ns @("config", "list", "--json", "--platform", "ios", "--no-local-cli", "--path", $trulyDynDir))
+    if ($j) {
+        Assert-Check "truly dynamic config ios appPath == src-ios-2-4-6" ($j.data.appPath -eq "src-ios-2-4-6") "appPath=$($j.data.appPath)"
+        Assert-Check "truly dynamic config ios source_kind == NodeDynamicEval" ($j.data.source_kind -eq "NodeDynamicEval") "source_kind=$($j.data.source_kind)"
     }
 } finally {
     if (Test-Path $dynDir) { Remove-Item -Recurse -Force $dynDir -ErrorAction SilentlyContinue }
+    if (Test-Path $trulyDynDir) { Remove-Item -Recurse -Force $trulyDynDir -ErrorAction SilentlyContinue }
 }
 
 Write-Host "`n[7] Security & Bug Regression Assertions (isolated temp dirs)" -ForegroundColor Yellow
@@ -313,6 +333,8 @@ try {
     $rGet = Invoke-Ns @("proxy", "get", "--json", "--profile-dir", $secProfile, "--no-local-cli")
     $null = Assert-JsonOk "proxy get --json exits 0" $rGet
     Assert-Check "proxy get --json redacts plaintext password" ($rGet.Stdout -notmatch "supersecret") "stdout leaked password!"
+    $rClr = Invoke-Ns @("proxy", "clear", "--json", "--profile-dir", $secProfile, "--no-local-cli")
+    $null = Assert-JsonOk "proxy clear --json exits 0" $rClr
 
     # 7c. `ns create` writes <tmp>\myapp\package.json and NEVER double-nests <tmp>\myapp\myapp
     $r = Invoke-Ns @("create", "myapp", "--ignore-scripts", "--no-git", "--path", $createRoot, "--profile-dir", $secProfile, "--no-local-cli")

@@ -8,6 +8,102 @@ priv fn validate_package_spec(raw: str) -> str fails { ns.core.error.CliError } 
     trimmed
 }
 
+priv fn upper_hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+priv fn is_unreserved_uri_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '.'
+        || b == '_'
+        || b == '~'
+}
+
+priv fn percent_encode_userinfo(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if is_unreserved_uri_byte(c) {
+            b.push_byte(c)
+        } else {
+            b.push_byte('%')
+            b.push_byte(upper_hex_nibble(c / 16u8))
+            b.push_byte(upper_hex_nibble(c % 16u8))
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn authority_has_userinfo(rest: str) -> bool {
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '@' {
+            return true
+        }
+        if c == '/' || c == '?' || c == '#' {
+            return false
+        }
+    }
+    false
+}
+
+priv fn build_proxy_url(proxy: ns.core.ports.ProxySettings) -> str {
+    let raw_url = proxy.url.trim()
+    if raw_url.is_empty() {
+        return ""
+    }
+    let user = proxy.username.clone() ?? ""
+    let pass = proxy.password.clone() ?? ""
+    if user.is_empty() && pass.is_empty() {
+        return raw_url
+    }
+    let userinfo = if !pass.is_empty() {
+        "${percent_encode_userinfo(user)}:${percent_encode_userinfo(pass)}@"
+    } else {
+        "${percent_encode_userinfo(user)}@"
+    }
+    match (try raw_url.find("://")).ok() {
+        .Some(pos) => {
+            let split_at = pos + 3
+            let prefix_v: view str = raw_url[0..split_at]
+            let rest_v: view str = raw_url[split_at..]
+            let rest = rest_v.to_owned()
+            if authority_has_userinfo(rest) {
+                raw_url
+            } else {
+                "${prefix_v.to_owned()}$userinfo$rest"
+            }
+        }
+        .None => {
+            if authority_has_userinfo(raw_url) {
+                raw_url
+            } else {
+                "$userinfo$raw_url"
+            }
+        }
+    }
+}
+
+priv fn apply_proxy_env(mut env: Map<str, str>) needs { ns.core.ports.SettingsStore } fails { ns.core.error.CliError } {
+    let .Some(proxy) = ns.core.ports.SettingsStore.get_proxy()? else {
+        return
+    }
+    let proxy_url = build_proxy_url(proxy)
+    if proxy_url.is_empty() {
+        return
+    }
+    env.insert("HTTP_PROXY", proxy_url.clone())
+    env.insert("HTTPS_PROXY", proxy_url.clone())
+    env.insert("http_proxy", proxy_url.clone())
+    env.insert("https_proxy", proxy_url)
+    if proxy.insecure {
+        env.insert("NODE_TLS_REJECT_UNAUTHORIZED", "0")
+    }
+}
+
 priv fn run_pm_streaming(
     project_dir: str,
     pm: ns.core.model.PackageManagerKind,
@@ -15,6 +111,7 @@ priv fn run_pm_streaming(
     dry_run: bool,
 ) needs {
     ns.core.ports.ProcessRunner,
+    ns.core.ports.SettingsStore,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
     let prog = ns.core.model.PackageManagerKind.program_name(pm)
@@ -27,10 +124,13 @@ priv fn run_pm_streaming(
         })
         return
     }
+    let env: Map<str, str> = Map.new()
+    apply_proxy_env(mut env)?
     let spec = ns.core.ports.ProcessSpec {
         program: prog.clone(),
         args: args.clone(),
         cwd: .Some(project_dir.clone()),
+        env,
         stream_tag: .Some(prog.clone()),
     }
     let code = ns.core.ports.ProcessRunner.run_streaming(spec)?
@@ -209,9 +309,12 @@ pub layer PackageManagerLive: ns.core.ports.PackageManager needs {
             .Yarn => ["info", safe_pkg, "version", "--silent"]
             .Yarn2 => ["npm", "info", safe_pkg, "--fields", "version", "--json"]
         }
+        let env: Map<str, str> = Map.new()
+        apply_proxy_env(mut env)?
         let spec = ns.core.ports.ProcessSpec {
             program: prog,
             args,
+            env,
         }
         let out = ns.core.ports.ProcessRunner.run_status(spec)?
         if out.exit_code != 0 {

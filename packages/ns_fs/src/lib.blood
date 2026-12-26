@@ -486,32 +486,145 @@ pub fn find_assets_root() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sy
     .None
 }
 
-/// Resolves a specific preserved runtime asset path (e.g. `ASSET_GRADLE_PLUGIN_DIR`).
-pub fn resolve_asset_path(rel_path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ns.core.error.CliError } {
-    if std.sys.Env.var("NS_CLI_ASSETS_DIR") is .Some(override_dir) {
-        let trimmed = override_dir.trim()
-        if !trimmed.is_empty() {
-            let candidate = join_path(trimmed, rel_path)
-            if path_exists(candidate) {
-                return candidate
-            }
-        }
-    }
-
-    if find_assets_root() is .Some(root) {
-        let candidate = join_path(root, rel_path)
-        if path_exists(candidate) {
-            return candidate
-        }
-    }
-
-    if path_exists(rel_path) {
-        return rel_path.clone()
-    }
-
-    fail ns.core.error.CliError.new(
+priv fn missing_asset_error(rel_path: str) -> ns.core.error.CliError {
+    ns.core.error.CliError.new(
         .Io,
         "NS_ASSET_MISSING",
         "Required NativeScript CLI runtime asset not found: $rel_path",
     ).with_hint("Set NS_CLI_ASSETS_DIR to the NativeScript CLI assets directory.")
+}
+
+priv fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+/// Returns the per-user cache root for materialized embedded runtime assets.
+pub fn embedded_assets_cache_root() -> str needs { std.sys.Env } {
+    if non_empty_env("LOCALAPPDATA") is .Some(base) {
+        return join_path3(base, "nativescript-cli", "assets")
+    }
+    if non_empty_env("XDG_CACHE_HOME") is .Some(base) {
+        return join_path3(base, "nativescript-cli", "assets")
+    }
+    if non_empty_env("HOME") is .Some(home) {
+        return join_path(join_path3(home, ".cache", "nativescript-cli"), "assets")
+    }
+    if non_empty_env("TMPDIR") is .Some(tmp) {
+        return join_path3(tmp, "nativescript-cli", "assets")
+    }
+    if non_empty_env("TEMP") is .Some(tmp) {
+        return join_path3(tmp, "nativescript-cli", "assets")
+    }
+    if non_empty_env("TMP") is .Some(tmp) {
+        return join_path3(tmp, "nativescript-cli", "assets")
+    }
+    if std.os.target() is .Windows {
+        "nativescript-cli-assets"
+    } else {
+        "/tmp/nativescript-cli/assets"
+    }
+}
+
+priv fn resolve_disk_asset_path(
+    rel_path: str,
+    require_file: bool,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if non_empty_env("NS_CLI_ASSETS_DIR") is .Some(override_dir) {
+        let candidate = join_path(override_dir, rel_path)
+        let ok = if require_file { is_file(candidate) } else { path_exists(candidate) }
+        if ok {
+            return .Some(candidate)
+        }
+    }
+    if find_assets_root() is .Some(root) {
+        let candidate = join_path(root, rel_path)
+        let ok = if require_file { is_file(candidate) } else { path_exists(candidate) }
+        if ok {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Reads a preserved runtime asset directly into memory without extracting embedded assets to disk.
+/// Resolution order: `NS_CLI_ASSETS_DIR` -> on-disk `find_assets_root()` -> embedded archive.
+pub fn read_asset_bytes(rel_path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ns.core.error.CliError } {
+    if resolve_disk_asset_path(rel_path, true) is .Some(disk_path) {
+        return read_bytes_cli(disk_path)?
+    }
+    match lookup_embedded_file(rel_path)? {
+        .Some(bytes) => bytes
+        .None => fail missing_asset_error(rel_path)
+    }
+}
+
+/// Reads a UTF-8 preserved runtime asset directly into memory (stripping any UTF-8 BOM).
+pub fn read_asset_text(rel_path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ns.core.error.CliError } {
+    let bytes = read_asset_bytes(rel_path)?
+    let text = try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail ns.core.error.io_err(rel_path, "invalid UTF-8")
+    }
+    ns.core.strip_utf8_bom(text)
+}
+
+/// Finds a file by case-insensitive basename under `dir_rel_path` (on disk or embedded in memory)
+/// and returns its normalized relative asset path without extracting embedded assets to disk.
+pub fn find_asset_file_in_dir(
+    dir_rel_path: str,
+    filename: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let target_name = std.text.ascii_lower_str(filename)
+    let clean_dir = normalize_slashes(dir_rel_path)
+    while clean_dir.ends_with("/") {
+        let v: view str = clean_dir[0..(clean_dir.len() - 1)]
+        clean_dir = v.to_owned()
+    }
+    if resolve_disk_asset_path(dir_rel_path, false) is .Some(disk_root) {
+        let stack: Vec<(str, str)> = [(disk_root, clean_dir.clone())]
+        while (try stack.pop()).ok() is .Some(frame) {
+            let .Some(entries) = (try list_dir_cli(frame.0)).ok() else { continue }
+            for entry in entries {
+                let full = join_path(frame.0, entry.name)
+                let rel = if frame.1.is_empty() {
+                    entry.name.clone()
+                } else {
+                    "${frame.1}/${entry.name}"
+                }
+                if entry.kind is .Dir {
+                    stack.push((full, rel))
+                } else if entry.kind is .File && std.text.ascii_lower_str(entry.name) == target_name {
+                    return .Some(rel)
+                }
+            }
+        }
+    }
+    (try find_embedded_file_in_dir(clean_dir, filename)).ok() ?? .None
+}
+
+/// Resolves a specific preserved runtime asset path (e.g. `ASSET_GRADLE_PLUGIN_DIR`).
+/// Falls back to materializing embedded assets into the per-user cache directory when absent on disk.
+pub fn resolve_asset_path(rel_path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ns.core.error.CliError } {
+    if resolve_disk_asset_path(rel_path, false) is .Some(disk_path) {
+        return disk_path
+    }
+    if path_exists(rel_path) {
+        return rel_path.clone()
+    }
+    if !embedded_asset_exists(rel_path)? {
+        fail missing_asset_error(rel_path)
+    }
+    let extracted_root = materialize_embedded_assets(embedded_assets_cache_root())?
+    let candidate = resolve_contained_descendant(extracted_root, rel_path)?
+    if path_exists(candidate) {
+        return candidate
+    }
+    fail missing_asset_error(rel_path)
 }

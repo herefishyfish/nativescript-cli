@@ -820,3 +820,193 @@ test "cli_noir_curated_help_all_help_info_and_doctor_plain_vs_colored" {
         assert hooks_col.summary.contains("10-check.js")
     }
 }
+
+priv struct RecordingFlowState {
+    pub events: Vec<str> = []
+}
+
+priv layer FakeBundlerOk: ns.core.ports.Bundler {
+    fn detect_bundler(_project_dir: str, _cfg: ns.core.config.NativeScriptConfig) -> ns.core.model.BundlerKind fails { ns.core.error.CliError } {
+        .Webpack
+    }
+
+    fn compile(_req: ns.core.ports.BundleRequest) -> ns.core.ports.BundleResult fails { ns.core.error.CliError } {
+        ns.core.ports.BundleResult { bundler: .Webpack, output_dir: "/work/flow/platforms/out" }
+    }
+}
+
+priv layer RecordingPlatformDriver(
+    state: std.sync.Shared<std.sync.Mutex<RecordingFlowState>>,
+): ns.core.ports.PlatformDriver {
+    fn list_platforms(_project_dir: str) -> Vec<ns.core.ports.InstalledPlatformSummary> fails { ns.core.error.CliError } { [] }
+    fn add_platform(_project_dir: str, _platform: ns.core.model.PlatformKind, _version: Option<str>, _framework_path: Option<str>) fails { ns.core.error.CliError } {}
+    fn remove_platform(_project_dir: str, _platform: ns.core.model.PlatformKind) fails { ns.core.error.CliError } {}
+    fn update_platform(_project_dir: str, _platform: ns.core.model.PlatformKind, _version: Option<str>, _framework_path: Option<str>) fails { ns.core.error.CliError } {}
+    fn clean_platform(_project_dir: str, _platform: ns.core.model.PlatformKind, _framework_path: Option<str>) fails { ns.core.error.CliError } {}
+
+    fn prepare(req: ns.core.ports.PrepareRequest) -> str fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("prepare:${req.platform.canonical_name()}") }
+        "/work/flow/platforms/${req.platform.canonical_name()}"
+    }
+
+    fn build(req: ns.core.ports.BuildRequest) -> ns.core.ports.BuildResult fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("build:${req.platform.canonical_name()}:${req.release}") }
+        ns.core.ports.BuildResult {
+            platform: req.platform.clone(),
+            artifact_path: "/work/flow/platforms/${req.platform.canonical_name()}/artifact",
+            build_mode: if req.release { .Release } else { .Debug },
+        }
+    }
+
+    fn open_ide(_project_dir: str, _platform: ns.core.model.PlatformKind) fails { ns.core.error.CliError } {}
+    fn build_plugin_aar(_plugin_dir: str, _gradle_path: Option<str>, _gradle_args: Option<str>) -> str fails { ns.core.error.CliError } { "" }
+    fn generate_typings(_project_dir: str, _platform: ns.core.model.PlatformKind, _format: ns.core.ports.TypingsFormat, _jars: Vec<str>, _aars: Vec<str>, _copy_to: Option<str>, _filter: Option<str>) -> str fails { ns.core.error.CliError } { "" }
+    fn embed(_project_dir: str, _platform: ns.core.model.PlatformKind, _host_path: str, _host_module: str) fails { ns.core.error.CliError } {}
+}
+
+priv layer RecordingDeviceBridge(
+    state: std.sync.Shared<std.sync.Mutex<RecordingFlowState>>,
+): ns.core.ports.DeviceBridge {
+    fn list_devices(platform_filter: Option<ns.core.model.PlatformKind>, _include_available_emulators: bool) -> Vec<ns.core.ports.DeviceInfo> fails { ns.core.error.CliError } {
+        let p: ns.core.model.PlatformKind = match platform_filter {
+            .Some(pf) => pf.clone()
+            .None => .Android
+        }
+        [ns.core.ports.DeviceInfo {
+            id: "dev-1",
+            name: "Test Device",
+            platform: p,
+            os_version: "14",
+            is_emulator: true,
+            state: .EmulatorRunning,
+        }]
+    }
+
+    fn install_app(device_id: str, platform: ns.core.model.PlatformKind, _artifact_path: str) fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("install:$device_id:${platform.canonical_name()}") }
+    }
+
+    fn run_app(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, just_launch: bool) fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("run:$device_id:${platform.canonical_name()}:$app_id:$just_launch") }
+    }
+
+    fn stop_app(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str) fails { ns.core.error.CliError } {}
+    fn uninstall_app(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str) fails { ns.core.error.CliError } {}
+    fn list_applications(_device_id: str, _platform: ns.core.model.PlatformKind) -> Vec<str> fails { ns.core.error.CliError } { [] }
+    fn list_files(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str, _remote_path: str) -> Vec<str> fails { ns.core.error.CliError } { [] }
+    fn get_file(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str, _remote_path: str, _local_dest: str) fails { ns.core.error.CliError } {}
+    fn put_file(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str, _local_src: str, _remote_path: str) fails { ns.core.error.CliError } {}
+    fn stream_logs(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: Option<str>) fails { ns.core.error.CliError } {}
+
+    fn start_debug(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, port: u16, brk: bool, _inspector: bool) -> str fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("start_debug:$device_id:${platform.canonical_name()}:$app_id:$port:$brk") }
+        "ws://localhost:$port"
+    }
+}
+
+test "cli_debug_android_launches_app_unless_start_and_dispatches_custom_build_and_run" {
+    let fake = std.sync.Shared.new(std.sync.Mutex.new(make_test_fake()))
+    defer release_fake(move fake)
+    let flow = std.sync.Shared.new(std.sync.Mutex.new(RecordingFlowState {}))
+    defer std.sync.Shared.release_mutex(move flow)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Empty,
+        std.sys.Clock.Fixed,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Random.Live,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(fake),
+        ns.infra.settings.SettingsStoreLive(.Some("/profile-flow")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+        ns.infra.hooks.HookRunnerLive(false),
+        ns.infra.extensions.ExtensionHostLive,
+        ns.infra.scanner.ProjectScannerLive,
+        FakeBundlerOk,
+        RecordingPlatformDriver(flow),
+        RecordingDeviceBridge(flow),
+        ns.platforms.doctor.DoctorService.Live,
+        ns.platforms.scaffold.ScaffoldService.Live,
+        ns.platforms.appstore.AppStoreService.Live,
+        ns.cli.dispatch.CommandExecutor.Live,
+    } {
+        seed_sample_project("/work/flow")?
+        let g = ns.core.model.GlobalOptions {
+            project_path: .Some("/work/flow"),
+            profile_dir: .Some("/profile-flow"),
+        }
+        let reg = ns.core.command.default_registry()
+        let ctx = ns.core.command.RouteContext { is_tty: false, no_tui: false }
+
+        // 1. Fresh `debug android` installs, starts debug, then launches app with just_launch=true.
+        let dbg_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "debug|android",
+            args: ["--debug-brk", "--debug-port", "40001"],
+            global: g.clone(),
+        })?
+        assert dbg_out.exit_code == 0
+
+        // 2. Attach-only `debug android --start` skips install and run_app.
+        let dbg_attach = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "debug|android",
+            args: ["--start", "--debug-port", "40002"],
+            global: g.clone(),
+        })?
+        assert dbg_attach.exit_code == 0
+
+        // 3. End-to-end `ns build windows --release` via router -> find_spec_by_id -> cmd_build_run.
+        match ns.core.command.route_args(reg, ["build", "windows", "--release"], ctx) {
+            .Matched { command_id, remaining_args } => {
+                let b_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+                    command_id,
+                    args: remaining_args,
+                    global: g.clone(),
+                })?
+                assert b_out.exit_code == 0
+                assert b_out.summary.contains("windows")
+            }
+            _ => assert false
+        }
+
+        // 4. End-to-end `ns run windows --device win-dev` via router -> find_spec_by_id -> cmd_build_run.
+        match ns.core.command.route_args(reg, ["run", "windows", "--device", "win-dev"], ctx) {
+            .Matched { command_id, remaining_args } => {
+                let r_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+                    command_id,
+                    args: remaining_args,
+                    global: g.clone(),
+                })?
+                assert r_out.exit_code == 0
+                assert r_out.summary.contains("win-dev")
+            }
+            _ => assert false
+        }
+
+        // 5. Missing platform positional on custom dispatch returns usage error.
+        let bad_custom = try ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "build|custom",
+            args: [],
+            global: g,
+        })
+        assert bad_custom.is_err()
+    }
+
+    let events = flow.with_mutex { mut s => s.events.clone() }
+    assert events.len() == 12
+    assert events[0] == "prepare:android"
+    assert events[1] == "build:android:false"
+    assert events[2] == "install:dev-1:android"
+    assert events[3] == "start_debug:dev-1:android:org.nativescript.demo:40001:true"
+    assert events[4] == "run:dev-1:android:org.nativescript.demo:true"
+    assert events[5] == "start_debug:dev-1:android:org.nativescript.demo:40002:false"
+    assert events[6] == "prepare:windows"
+    assert events[7] == "build:windows:true"
+    assert events[8] == "prepare:windows"
+    assert events[9] == "build:windows:false"
+    assert events[10] == "install:win-dev:windows"
+    assert events[11] == "run:win-dev:windows:org.nativescript.demo:false"
+}

@@ -129,10 +129,27 @@ export default defineConfig({
     assert scfg.effective_bundler() == "vite"
     assert config_get_path(scfg, "cli.packageManager") == .Some("pnpm")
 
-    let dyn_src = """
+    let cb_src = """
 import { defineConfig } from 'nativescript';
 export default defineConfig((env) => ({
   id: env.release ? 'org.ns.prod' : 'org.ns.dev',
+}));
+"""
+    let .Resolved(dev_cfg) = parse_static_config_with_env(cb_src, "nativescript.config.ts", ConfigEnv { release: false }, Map.new())? else {
+        assert false
+        return
+    }
+    assert dev_cfg.id == "org.ns.dev"
+    let .Resolved(prod_cfg) = parse_static_config_with_env(cb_src, "nativescript.config.ts", ConfigEnv { release: true }, Map.new())? else {
+        assert false
+        return
+    }
+    assert prod_cfg.id == "org.ns.prod"
+
+    let dyn_src = """
+import { defineConfig } from 'nativescript';
+export default defineConfig((env) => ({
+  id: Math.random() > 0.5 ? 'org.ns.a' : 'org.ns.b',
 }));
 """
     let d_out = parse_static_config(dyn_src, "nativescript.config.ts")?
@@ -259,19 +276,29 @@ export default {
     assert config_get_path(cfg, "tvos.discardUncaughtJsExceptions") == .Some("false")
 }
 
-test "parse_static_config_rejects_dynamic_numbers_expressions_trailing_and_escapes_ctrl" {
+test "parse_static_config_rejects_dynamic_numbers_trailing_and_escapes_ctrl" {
     // Hex literal -> dynamic
     assert parse_static_config("export default { android: { gcThrottleTime: 0x10 } };", "nativescript.config.ts")? is .NeedsDynamicEval(_)
     // Numeric separator -> dynamic
     assert parse_static_config("export default { android: { gcThrottleTime: 1_000 } };", "nativescript.config.ts")? is .NeedsDynamicEval(_)
-    // Binary expression -> dynamic
-    assert parse_static_config("export default { android: { gcThrottleTime: 1 + 2 } };", "nativescript.config.ts")? is .NeedsDynamicEval(_)
-    // Ternary expression -> dynamic
-    assert parse_static_config("export default { id: true ? 'a' : 'b' };", "nativescript.config.ts")? is .NeedsDynamicEval(_)
-    // Member expression -> dynamic
-    assert parse_static_config("export default { id: { a: 'x' }.a };", "nativescript.config.ts")? is .NeedsDynamicEval(_)
     // Trailing statements after closing brace -> dynamic
     assert parse_static_config("export default { id: 'org.a' }; const extra = 1;", "nativescript.config.ts")? is .NeedsDynamicEval(_)
+    // Pure static arithmetic, ternary, and member access now evaluate statically
+    let .Resolved(add_cfg) = parse_static_config("export default { android: { gcThrottleTime: 1 + 2 } };", "nativescript.config.ts")? else {
+        assert false
+        return
+    }
+    assert add_cfg.android.gc_throttle_time == .Some(3)
+    let .Resolved(tern_cfg) = parse_static_config("export default { id: true ? 'a' : 'b' };", "nativescript.config.ts")? else {
+        assert false
+        return
+    }
+    assert tern_cfg.id == "a"
+    let .Resolved(mem_cfg) = parse_static_config("export default { id: { a: 'x' }.a };", "nativescript.config.ts")? else {
+        assert false
+        return
+    }
+    assert mem_cfg.id == "x"
 
     // Control char inside string is escaped cleanly to valid JSON
     let b = std.bytes.Bytes.new()
@@ -344,4 +371,208 @@ export default {
     }
     assert p_esc.contains("line1\\nline2\\u2028end")
     let _ = parse_static_config(p_esc, "nativescript.config.ts")?
+}
+
+test "parse_static_config_with_env_evaluates_arrow_callbacks_for_ios_and_android" {
+    let src = """
+import { defineConfig } from 'nativescript';
+import type { ConfigEnv } from 'nativescript';
+
+export default defineConfig((env: ConfigEnv) => ({
+  id: 'a.b',
+  appPath: env.platform === 'ios' ? 'src-ios' : 'src-android',
+}));
+"""
+    let .Resolved(ios_cfg) = parse_static_config_with_env(
+        src,
+        "nativescript.config.ts",
+        ConfigEnv { platform: .Some("ios") },
+        Map.new(),
+    )? else {
+        assert false
+        return
+    }
+    assert ios_cfg.id == "a.b"
+    assert ios_cfg.app_path == "src-ios"
+    assert ios_cfg.source_kind is .NativeStaticTs
+
+    let .Resolved(and_cfg) = parse_static_config_with_env(
+        src,
+        "nativescript.config.ts",
+        ConfigEnv { platform: .Some("android") },
+        Map.new(),
+    )? else {
+        assert false
+        return
+    }
+    assert and_cfg.id == "a.b"
+    assert and_cfg.app_path == "src-android"
+}
+
+test "parse_static_config_with_env_evaluates_destructured_merge_config_and_block_body" {
+    let src = """
+import { defineConfig, mergeConfig } from 'nativescript';
+
+export default defineConfig(({ platform, release }) => mergeConfig(
+  { id: 'a.b', ignoredNativeDependencies: ['base'] },
+  {
+    appPath: platform === 'ios' ? 'ios' : 'and',
+    ignoredNativeDependencies: ['extra'],
+    android: { markingMode: release ? 'none' : 'full' },
+  },
+));
+"""
+    let .Resolved(rel_cfg) = parse_static_config_with_env(
+        src,
+        "nativescript.config.ts",
+        ConfigEnv { platform: .Some("ios"), release: true },
+        Map.new(),
+    )? else {
+        assert false
+        return
+    }
+    assert rel_cfg.id == "a.b"
+    assert rel_cfg.app_path == "ios"
+    assert rel_cfg.android.marking_mode == .Some("none")
+    assert rel_cfg.ignored_native_dependencies.len() == 2
+    assert rel_cfg.ignored_native_dependencies[0] == "base"
+    assert rel_cfg.ignored_native_dependencies[1] == "extra"
+
+    let .Resolved(dbg_cfg) = parse_static_config_with_env(
+        src,
+        "nativescript.config.ts",
+        ConfigEnv { platform: .Some("android"), release: false },
+        Map.new(),
+    )? else {
+        assert false
+        return
+    }
+    assert dbg_cfg.app_path == "and"
+    assert dbg_cfg.android.marking_mode == .Some("full")
+
+    let block_src = """
+export default defineConfig(env => {
+  const mode = env.release ? 'prod' : 'dev';
+  const suffix = env.command ?? 'run';
+  return {
+    id: `org.ns.$${mode}.$${suffix}`,
+    appPath: env.platform || 'app',
+  };
+});
+"""
+    let .Resolved(blk_cfg) = parse_static_config_with_env(
+        block_src,
+        "nativescript.config.ts",
+        ConfigEnv { command: .Some("build"), release: true },
+        Map.new(),
+    )? else {
+        assert false
+        return
+    }
+    assert blk_cfg.id == "org.ns.prod.build"
+    assert blk_cfg.app_path == "app"
+}
+
+test "parse_static_config_with_env_evaluates_const_spreads_templates_process_env_and_nested_assertions" {
+    let src = """
+import { defineConfig } from 'nativescript';
+import type { NativeScriptConfig } from '@nativescript/core';
+
+type AndroidConfig = { v8Flags: string };
+interface ExtraMeta {
+  tag: string;
+}
+
+const baseDeps = ['dep-a'] as const;
+const baseAndroid = { markingMode: 'none' };
+
+export default defineConfig((env) => ({
+  id: process.env.MY_APP_ID ?? 'default.id',
+  appPath: `src-$${env.platform ?? 'web'}`,
+  ignoredNativeDependencies: [...baseDeps, 'dep-b'] as const,
+  android: {
+    ...baseAndroid,
+    v8Flags: '--expose_gc',
+  } as AndroidConfig,
+  customMeta: { tag: 'v1' } satisfies ExtraMeta,
+} as NativeScriptConfig));
+"""
+    let penv: Map<str, str> = Map.new()
+    penv.insert("MY_APP_ID", "org.custom.fromenv")
+    let .Resolved(with_env) = parse_static_config_with_env(
+        src,
+        "nativescript.config.ts",
+        ConfigEnv { platform: .Some("android") },
+        penv,
+    )? else {
+        assert false
+        return
+    }
+    assert with_env.id == "org.custom.fromenv"
+    assert with_env.app_path == "src-android"
+    assert with_env.ignored_native_dependencies.len() == 2
+    assert with_env.ignored_native_dependencies[0] == "dep-a"
+    assert with_env.ignored_native_dependencies[1] == "dep-b"
+    assert with_env.android.marking_mode == .Some("none")
+    assert with_env.android.v8_flags == .Some("--expose_gc")
+    assert config_get_path(with_env, "customMeta.tag") == .Some("v1")
+
+    let .Resolved(fallback_env) = parse_static_config_with_env(
+        src,
+        "nativescript.config.ts",
+        ConfigEnv {},
+        Map.new(),
+    )? else {
+        assert false
+        return
+    }
+    assert fallback_env.id == "default.id"
+    assert fallback_env.app_path == "src-web"
+}
+
+test "parse_static_config_with_env_returns_needs_dynamic_eval_for_runtime_calls_and_imports" {
+    assert parse_static_config("export default { id: Math.random() };", "nativescript.config.ts")? is .NeedsDynamicEval(_)
+    assert parse_static_config("import fs from 'fs'; export default { id: fs.existsSync('a') ? 'y' : 'n' };", "nativescript.config.ts")? is .NeedsDynamicEval(_)
+    assert parse_static_config("export default { ignoredNativeDependencies: [1,2].map(x => String(x)) };", "nativescript.config.ts")? is .NeedsDynamicEval(_)
+    assert parse_static_config("import { MY_ID } from './ids'; export default { id: MY_ID };", "nativescript.config.ts")? is .NeedsDynamicEval(_)
+    assert parse_static_config("let x = 'a'; export default { id: x };", "nativescript.config.ts")? is .NeedsDynamicEval(_)
+    assert parse_static_config("import { defineConfig } from './custom'; export default defineConfig({ id: 'a' });", "nativescript.config.ts")? is .NeedsDynamicEval(_)
+}
+
+test "set_static_config_value_inserts_comma_before_trailing_comments" {
+    let line_cmt = """
+export default {
+  id: 'org.ns.linecmt' // keep this comment
+} as NativeScriptConfig;
+"""
+    let .Patched(p_line) = set_static_config_value(line_cmt, "android.v8Flags", "--expose_gc", false)? else {
+        assert false
+        return
+    }
+    assert p_line.contains("id: 'org.ns.linecmt', // keep this comment")
+    let .Resolved(c_line) = parse_static_config(p_line, "nativescript.config.ts")? else {
+        assert false
+        return
+    }
+    assert c_line.id == "org.ns.linecmt"
+    assert c_line.android.v8_flags == .Some("--expose_gc")
+
+    let block_cmt = """
+export default {
+  id: 'org.ns.blkcmt' /* keep block */
+} as NativeScriptConfig;
+"""
+    let .Patched(p_blk) = set_static_config_value(block_cmt, "appPath", "src", false)? else {
+        assert false
+        return
+    }
+    assert p_blk.contains("id: 'org.ns.blkcmt', /* keep block */")
+    let .Resolved(c_blk) = parse_static_config(p_blk, "nativescript.config.ts")? else {
+        assert false
+        return
+    }
+    assert c_blk.app_path == "src"
+
+    // Callback configs remain rejected by set_static_config_value
+    assert set_static_config_value("export default defineConfig((env) => ({ id: 'a' }));", "id", "b", false)? is .NeedsDynamicEval(_)
 }

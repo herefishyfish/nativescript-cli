@@ -397,16 +397,17 @@ pub fn stage_plugin_aar(
         return (aar_name, .Some(prebuilt))
     }
 
-    // 3. Native sources present without prebuilt AAR: build via vendor/gradle-plugin when available.
+    // 3. Native sources present without prebuilt AAR: build via vendor/gradle-plugin when available (on disk or embedded).
     if plugin_needs_aar_build(native_dir) {
-        if ns.fs.find_assets_root() is .Some(assets_root) {
-            let gp_dir = ns.fs.join_path(assets_root, ns.fs.ASSET_GRADLE_PLUGIN_DIR)
-            if ns.fs.is_dir(gp_dir) {
-                let target_override: Option<str> = if build_in_platforms { .Some(out_dir) } else { .None }
-                let built = build_plugin_aar_into(plugin.package_dir, target_override, .None, .None)?
-                if ns.fs.is_file(built) {
-                    return (aar_name, .Some(built))
-                }
+        let has_gradle_plugin = match ns.fs.find_assets_root() {
+            .Some(assets_root) => ns.fs.is_dir(ns.fs.join_path(assets_root, ns.fs.ASSET_GRADLE_PLUGIN_DIR))
+            .None => false
+        } || ns.fs.embedded_asset_exists(ns.fs.ASSET_GRADLE_PLUGIN_DIR)?
+        if has_gradle_plugin {
+            let target_override: Option<str> = if build_in_platforms { .Some(out_dir) } else { .None }
+            let built = build_plugin_aar_into(plugin.package_dir, target_override, .None, .None)?
+            if ns.fs.is_file(built) {
+                return (aar_name, .Some(built))
             }
         }
     }

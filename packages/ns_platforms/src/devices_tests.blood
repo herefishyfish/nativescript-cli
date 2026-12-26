@@ -5,7 +5,6 @@ priv struct MockAdbState {
     pub apps_stdout: str = ""
     pub avd_name_stdout: str = ""
     pub pidof_stdout: str = ""
-    pub exec_out_stdout: str = ""
     pub simctl_stdout: str = ""
     pub devicectl_stdout: str = ""
     pub calls: Vec<str> = []
@@ -17,8 +16,6 @@ priv layer MockAdbRunner(state: std.sync.Shared<std.sync.Mutex<MockAdbState>>): 
         state.with_mutex { mut s => s.calls.push("${spec.program} $joined") }
         let out = if joined.contains("pm list packages") {
             state.with_mutex { mut s => s.apps_stdout.clone() }
-        } else if joined.contains("exec-out") {
-            state.with_mutex { mut s => s.exec_out_stdout.clone() }
         } else {
             ""
         }
@@ -147,7 +144,6 @@ test "devices_adb_shell_injection_rejected_and_tokens_posix_quoted" {
         devices_stdout: "List of devices attached\nemulator-5554 device model:Pixel_8\n",
         apps_stdout: "package:org.nativescript.demo\npackage:com.example.other\n",
         pidof_stdout: "4242\n",
-        exec_out_stdout: "APP_FILE_CONTENT",
     })
     defer std.sync.Shared.release_mutex(move st)
 
@@ -170,8 +166,8 @@ test "devices_adb_shell_injection_rejected_and_tokens_posix_quoted" {
 
         // Valid operations POSIX-quote every remote shell token and honor app_id!
         let _ = ns.core.ports.DeviceBridge.list_files("emulator-5554", .Android, "org.nativescript.demo", "files/a;b'c")?
-        ns.core.ports.DeviceBridge.get_file("emulator-5554", .Android, "org.nativescript.demo", "files/data.json", "/local/data.json")?
-        assert std.sys.Fs.read_text("/local/data.json")? == "APP_FILE_CONTENT"
+        ns.core.ports.DeviceBridge.get_file("emulator-5554", .Android, "org.nativescript.demo", "files/data.bin", "/local/sub/data.bin")?
+        assert std.sys.Fs.exists("/local/sub")?
 
         std.sys.write_text("/local/upload.txt", "UPLOAD")?
         ns.core.ports.DeviceBridge.put_file("emulator-5554", .Android, "org.nativescript.demo", "/local/upload.txt", "files/upload.txt")?
@@ -183,7 +179,9 @@ test "devices_adb_shell_injection_rejected_and_tokens_posix_quoted" {
 
     let calls = st.with_mutex { mut s => s.calls.clone() }
     let saw_quoted_ls = false
-    let saw_exec_out_run_as = false
+    let saw_get_run_as_cp = false
+    let saw_get_pull = false
+    let saw_get_rm = false
     let saw_put_run_as = false
     let saw_logcat_pid = false
     let saw_quoted_broadcast = false
@@ -191,10 +189,16 @@ test "devices_adb_shell_injection_rejected_and_tokens_posix_quoted" {
         if c.contains("'run-as' 'org.nativescript.demo' 'ls' '-1' 'files/a;b'\\''c'") {
             saw_quoted_ls = true
         }
-        if c.contains("exec-out 'run-as' 'org.nativescript.demo' 'cat' 'files/data.json'") {
-            saw_exec_out_run_as = true
+        if c.contains("shell 'run-as' 'org.nativescript.demo' 'cp' 'files/data.bin' '/data/local/tmp/ns-get-") {
+            saw_get_run_as_cp = true
         }
-        if c.contains("shell 'run-as' 'org.nativescript.demo' 'cp'") {
+        if c.contains("-s emulator-5554 pull /data/local/tmp/ns-get-") && c.contains("/local/sub/data.bin") {
+            saw_get_pull = true
+        }
+        if c.contains("shell 'rm' '-f' '/data/local/tmp/ns-get-") {
+            saw_get_rm = true
+        }
+        if c.contains("shell 'run-as' 'org.nativescript.demo' 'cp' '/data/local/tmp/ns-put-") {
             saw_put_run_as = true
         }
         if c.contains("logcat -v time --pid=4242") {
@@ -205,7 +209,9 @@ test "devices_adb_shell_injection_rejected_and_tokens_posix_quoted" {
         }
     }
     assert saw_quoted_ls
-    assert saw_exec_out_run_as
+    assert saw_get_run_as_cp
+    assert saw_get_pull
+    assert saw_get_rm
     assert saw_put_run_as
     assert saw_logcat_pid
     assert saw_quoted_broadcast

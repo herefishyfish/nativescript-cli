@@ -242,5 +242,9 @@ pub fn find_spec_by_id(reg: CommandRegistry, command_id: str) -> Option<CommandS
             return .Some(c.clone())
         }
     }
-    .None
+    match command_id {
+        "build|custom" => .Some(spec("build|custom", "build", [], .BuildRun, "Prepares and builds a custom NativeScript platform.", "ns build <platform> [--release] [--copy-to <path>]", true))
+        "run|custom" => .Some(spec("run|custom", "run", [], .BuildRun, "Builds, deploys, and runs app on a custom platform.", "ns run <platform> [--device <id>] [--release]", true))
+        _ => .None
+    }
 }

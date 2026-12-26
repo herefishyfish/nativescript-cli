@@ -95,7 +95,42 @@ test "ConfigLoaderLive honors discovery precedence and legacy nsconfig + package
     }
 }
 
-test "ConfigLoaderLive falls back to Node evaluator for dynamic callback configs with ConfigEnv.is_test" {
+test "ConfigLoaderLive evaluates arrow-callback defineConfig natively with zero Node invocations" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+    } {
+        std.sys.Fs.make_dir_all("/arrow")?
+        std.sys.write_text("/arrow/package.json", "{\"name\":\"arrow-app\",\"version\":\"1.0.0\"}")?
+        std.sys.write_text(
+            "/arrow/nativescript.config.ts",
+            "import { defineConfig, mergeConfig } from 'nativescript';\nexport default defineConfig(({ platform, release }) => mergeConfig({ id: 'org.arrow.app' }, { appPath: platform === 'ios' ? 'src-ios' : 'src-android', android: { markingMode: release ? 'none' : 'full' } }));\n",
+        )?
+
+        let cfg = ns.core.ports.ConfigLoader.load_project_config(
+            "/arrow",
+            ns.core.config.ConfigEnv { platform: .Some("ios"), release: true, project_dir: "/arrow" },
+            .None,
+        )?
+        assert cfg.id == "org.arrow.app"
+        assert cfg.app_path == "src-ios"
+        assert cfg.android.marking_mode == .Some("none")
+        assert cfg.project_name == "arrow-app"
+        assert cfg.source_kind is .NativeStaticTs
+    }
+
+    let calls = std.sync.Shared.with_mutex(shared_proc, |mut st| st.calls.len())
+    assert calls == 0
+}
+
+test "ConfigLoaderLive falls back to Node evaluator for truly dynamic callback configs with ConfigEnv.is_test" {
     let fake_state = ns.infra.process.FakeProcessState.new()
     fake_state.on_program(
         "node",
@@ -118,7 +153,7 @@ test "ConfigLoaderLive falls back to Node evaluator for dynamic callback configs
         std.sys.Fs.make_dir_all("/dyn")?
         std.sys.write_text(
             "/dyn/nativescript.config.ts",
-            "import { defineConfig } from 'nativescript';\nexport default defineConfig((env) => ({ id: env.test ? 'org.dynamic.test' : 'org.dynamic.app' }));\n",
+            "import { defineConfig } from 'nativescript';\nexport default defineConfig((env) => ({ id: env.test ? String(Date.now()) : 'org.dynamic.app' }));\n",
         )?
 
         let cfg = ns.core.ports.ConfigLoader.load_project_config(
@@ -235,7 +270,7 @@ export default defineConfig((env: ConfigEnv) => mergeConfig(
         )?
         assert ios_cfg.id == "org.nativescript.dynprobe"
         assert ios_cfg.app_path == "src-ios"
-        assert ios_cfg.source_kind is .NodeDynamicEval
+        assert ios_cfg.source_kind is .NativeStaticTs
 
         let and_cfg = ns.core.ports.ConfigLoader.load_project_config(
             dir,
@@ -243,9 +278,9 @@ export default defineConfig((env: ConfigEnv) => mergeConfig(
             .None,
         )?
         assert and_cfg.app_path == "src-android"
-        assert and_cfg.source_kind is .NodeDynamicEval
+        assert and_cfg.source_kind is .NativeStaticTs
 
-        // Also test CJS `const { defineConfig } = require('nativescript')`
+        // Also test CJS `const { defineConfig } = require('nativescript')` via Node fallback
         std.sys.write_text(
             "$dir/cjs.config.js",
             "const { defineConfig } = require('nativescript');\nmodule.exports = defineConfig((env) => ({ id: 'org.nativescript.cjs', appPath: env.platform || 'src' }));\n",
@@ -259,7 +294,36 @@ export default defineConfig((env: ConfigEnv) => mergeConfig(
         assert cjs_cfg.app_path == "visionos"
         assert cjs_cfg.source_kind is .NodeDynamicEval
 
-        // Lexer-aware TS transform: comments & strings containing `export default` / `as` / `satisfies` must not be corrupted
+        // Truly dynamic TS config with top-level interface, type alias, and typed const must strip cleanly in Node fallback
+        std.sys.write_text(
+            "$dir/trulydyn.config.ts",
+            """
+import { defineConfig } from 'nativescript';
+import type { ConfigEnv, NativeScriptConfig } from 'nativescript';
+
+interface LocalMeta {
+  prefix: string;
+}
+type AppPath = string;
+const meta: LocalMeta = { prefix: 'org.nativescript' };
+const computePath = (p: string): AppPath => 'src-' + p;
+
+export default defineConfig((env: ConfigEnv) => ({
+  id: meta.prefix + '.trulydyn',
+  appPath: computePath(env.platform || 'web'),
+} as NativeScriptConfig));
+""",
+        )?
+        let dyn_ts_cfg = ns.core.ports.ConfigLoader.load_project_config(
+            dir,
+            ns.core.config.ConfigEnv { platform: .Some("ios"), project_dir: dir.clone() },
+            .Some("trulydyn.config.ts"),
+        )?
+        assert dyn_ts_cfg.id == "org.nativescript.trulydyn"
+        assert dyn_ts_cfg.app_path == "src-ios"
+        assert dyn_ts_cfg.source_kind is .NodeDynamicEval
+
+        // Lexer-aware static eval: comments & strings containing `export default` / `as` / `satisfies` must not be corrupted
         std.sys.write_text(
             "$dir/commented.config.ts",
             """
@@ -285,6 +349,6 @@ export default defineConfig((env: ConfigEnv) => ({
         assert lex_cfg.id == "org.nativescript.lexerok"
         assert lex_cfg.app_path == "src-ios"
         assert lex_cfg.android.v8_flags == .Some("export default keep as string satisfies literal")
-        assert lex_cfg.source_kind is .NodeDynamicEval
+        assert lex_cfg.source_kind is .NativeStaticTs
     }
 }

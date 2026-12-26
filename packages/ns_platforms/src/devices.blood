@@ -444,16 +444,31 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
                 if rpath.is_empty() {
                     fail ns.core.error.usage("Remote path must not be empty")
                 }
+                let adb = adb_program()
+                ns.fs.ensure_parent_dir(local_dest)?
                 if !app_id.trim().is_empty() {
                     let valid_app = ns.core.validate_app_id(app_id)?
-                    let out = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
-                        program: adb_program(),
-                        args: build_adb_remote_args(device_id, "exec-out", ["run-as", valid_app, "cat", rpath]),
+                    let tmp_id = ns.core.short_hash(ns.core.hashes.sha256_hex(std.bytes.of_str("$valid_app:$rpath")))
+                    let tmp_remote = "/data/local/tmp/ns-get-$tmp_id"
+                    let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                        program: adb.clone(),
+                        args: build_adb_remote_args(device_id, "shell", ["run-as", valid_app, "cp", rpath, tmp_remote.clone()]),
                     })?
-                    ns.fs.write_text_atomic(local_dest, out.stdout)?
+                    let pull_res = try ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                        program: adb.clone(),
+                        args: ["-s", device_id.clone(), "pull", tmp_remote.clone(), local_dest.clone()],
+                    })
+                    let _ = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+                        program: adb,
+                        args: build_adb_remote_args(device_id, "shell", ["rm", "-f", tmp_remote]),
+                    })).ok()
+                    match pull_res {
+                        .Ok(_) => {}
+                        .Err(e) => fail e
+                    }
                 } else {
                     let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
-                        program: adb_program(),
+                        program: adb,
                         args: ["-s", device_id.clone(), "pull", rpath, local_dest.clone()],
                     })?
                 }
