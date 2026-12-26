@@ -10,130 +10,302 @@ priv fn level_tag(lvl: ns.core.progress.ProgressLevel) -> str {
     }
 }
 
-priv fn render_overview_tab(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.state.TuiMsg>) {
-    let theme = v.theme()
-    v.col(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { v =>
-        // Quick action bar
+priv fn log_entry_colors(
+    lvl: ns.core.progress.ProgressLevel,
+    pal: ns.tui.theme.NoirPalette,
+) -> (str, tui.Color, tui.Color) {
+    match lvl {
+        .Error => ("✕", pal.danger, pal.danger)
+        .Warn => ("▲", pal.warn, pal.warn)
+        .Success => ("✓", pal.ok, pal.text)
+        .Debug => ("·", pal.faint, pal.faint)
+        .Info => ("❯", pal.muted, pal.text)
+    }
+}
+
+priv fn primary_target_label(state: ns.tui.state.TuiState) -> str {
+    if state.project is .Some(snap) {
+        if !snap.platforms.is_empty() {
+            let p = snap.platforms[0]
+            let ver = p.runtime_version ?? ""
+            if ver.is_empty() {
+                return "Target: ${p.platform.canonical_name()}"
+            }
+            return "Target: ${p.platform.canonical_name()} $ver"
+        }
+    }
+    "Target: none"
+}
+
+priv fn render_kv_row(
+    key: str,
+    val: str,
+    val_fg: tui.Color,
+    bold_val: bool,
+    pal: ns.tui.theme.NoirPalette,
+    mut v: tui.View<ns.tui.state.TuiMsg>,
+) {
+    v.row(tui.Box { width: .Fill, background: pal.surface, gap: 1 }) { v =>
+        v.text(key, tui.TextOptions { width: .Fixed { cells: 9 }, foreground: pal.muted, background: pal.surface })
+        v.text_untrusted(val, tui.TextOptions { foreground: val_fg, background: pal.surface, bold: bold_val })
+    }
+}
+
+priv fn render_overview_tab(
+    state: ns.tui.state.TuiState,
+    pal: ns.tui.theme.NoirPalette,
+    mut v: tui.View<ns.tui.state.TuiMsg>,
+) {
+    v.col(tui.Box { width: .Fill, height: .Fill, background: pal.bg, gap: 1 }) { v =>
+        // Quick Actions Bar: [p] Prepare inverted white pill + monochrome action pills
         v.row(tui.Box {
             width: .Fill,
-            height: .Fixed { cells: 3 },
-            border: .Rounded,
-            border_color: theme.border,
-            padding: tui.Insets.x(1),
-            gap: 1,
+            height: .Fixed { cells: 1 },
+            background: pal.bg,
+            justify: .SpaceBetween,
         }) { v =>
-            v.button("act-prepare", "Prepare", .RunCommand { command_id: "prepare", args: ["android"] }, tui.ButtonOptions { emphasis: .Primary })
-            v.button("act-build-and", "Build Android", .RunCommand { command_id: "build|android", args: [] })
-            v.button("act-run", "Run", .RunCommand { command_id: "run|*all", args: [] })
-            v.button("act-doctor", "Doctor", .SwitchTab(.Doctor))
-            v.button("act-clean", "Clean", .RunCommand { command_id: "clean", args: ["--dry-run"] })
-            v.button("act-refresh", "Refresh", .RefreshAll)
+            v.row(tui.Box { background: pal.bg, gap: 1 }) { v =>
+                v.button(
+                    "act-prepare",
+                    "[p] Prepare",
+                    .RunCommand { command_id: "prepare", args: ["android"] },
+                    tui.ButtonOptions {
+                        foreground: pal.accent_fg,
+                        background: pal.accent,
+                        bold: true,
+                    },
+                )
+                v.button(
+                    "act-build-and",
+                    "[b] Build",
+                    .RunCommand { command_id: "build|android", args: [] },
+                    tui.ButtonOptions {
+                        foreground: pal.title,
+                        background: pal.elevated,
+                        bold: true,
+                    },
+                )
+                v.button(
+                    "act-run",
+                    "[r] Run",
+                    .RunCommand { command_id: "run|*all", args: [] },
+                    tui.ButtonOptions {
+                        foreground: pal.title,
+                        background: pal.elevated,
+                        bold: true,
+                    },
+                )
+                v.button(
+                    "act-doctor",
+                    "[d] Doctor",
+                    .SwitchTab(.Doctor),
+                    tui.ButtonOptions {
+                        foreground: pal.title,
+                        background: pal.elevated,
+                        bold: true,
+                    },
+                )
+                v.button(
+                    "act-clean",
+                    "[c] Clean",
+                    .RunCommand { command_id: "clean", args: ["--dry-run"] },
+                    tui.ButtonOptions {
+                        foreground: pal.muted,
+                        background: pal.elevated,
+                    },
+                )
+            }
+            v.text_untrusted(primary_target_label(state), tui.TextOptions { foreground: pal.muted, background: pal.bg })
         }
 
-        // Metadata + Platforms split
-        v.row(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { v =>
+        // Side-by-side Obsidian Cards: Project + Platforms
+        v.row(tui.Box { width: .Fill, height: .Fill, background: pal.bg, gap: 1 }) { v =>
+            // Left Card: Project
             v.col(tui.Box {
                 width: .Percent { percent: 50 },
                 height: .Fill,
+                background: pal.surface,
                 border: .Rounded,
-                border_color: theme.border,
-                padding: tui.Insets.all(1),
+                border_color: pal.border,
+                padding: tui.Insets.xy(1, 0),
             }) { v =>
-                v.text("Project Overview", tui.TextOptions { bold: true, foreground: theme.accent.foreground })
-                v.divider(tui.DividerOptions { foreground: theme.border })
+                let cfg_hdr = match state.project {
+                    .Some(snap) => snap.config.source_file ?? "nsconfig"
+                    .None => "no project"
+                }
+                v.row(tui.Box { width: .Fill, background: pal.surface, justify: .SpaceBetween }) { v =>
+                    v.text("Project", tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
+                    v.text_untrusted(cfg_hdr, tui.TextOptions { foreground: pal.faint, background: pal.surface })
+                }
+                v.divider(tui.DividerOptions { foreground: pal.border, background: pal.surface })
+
                 match state.project {
                     .Some(snap) => {
                         let app_id = if snap.config.id.is_empty() { "(unset)" } else { snap.config.id.clone() }
                         let core_v = snap.core_version ?? "(not installed)"
                         let bundler_v = snap.bundler_version ?? "(not installed)"
-                        let cfg_file = snap.config.source_file ?? "(default)"
-                        v.text_untrusted("Name:       ${snap.name} @ ${snap.version}")
-                        v.text_untrusted("App ID:     $app_id")
-                        v.text_untrusted("Directory:  ${snap.project_dir}")
-                        v.text("Framework:  ${snap.framework.label()}")
-                        v.text_untrusted("Bundler:    ${snap.config.effective_bundler()} ($bundler_v)")
-                        v.text_untrusted("Core:       $core_v")
-                        v.text_untrusted("Config:     ${config_source_label(snap.config.source_kind)} ($cfg_file)")
-                        v.text("Deps:       ${snap.dependencies.len()} prod / ${snap.dev_dependencies.len()} dev")
+                        let plg_n: u64 = match state.plugins {
+                            .Some(rep) => rep.included.len()
+                            .None => 0
+                        }
+                        let hk_state = match state.hook_verify {
+                            .Some(hv) => if hv.ok { "locked" } else { "unverified" }
+                            .None => "discovered"
+                        }
+                        render_kv_row("Name", "${snap.name} @ ${snap.version}", pal.title, true, pal, mut v)
+                        render_kv_row("App ID", app_id, pal.text, false, pal, mut v)
+                        render_kv_row("Flavor", "${snap.framework.label()} · ${config_source_label(snap.config.source_kind)}", pal.text, false, pal, mut v)
+                        render_kv_row("Bundler", "${snap.config.effective_bundler()} $bundler_v", pal.text, false, pal, mut v)
+                        render_kv_row("Core", "@nativescript/core $core_v", pal.text, false, pal, mut v)
+                        render_kv_row("Plugins", "$plg_n native plugins", pal.text, false, pal, mut v)
+                        render_kv_row("Hooks", "${state.hooks.len()} workspace hooks ($hk_state)", pal.text, false, pal, mut v)
+
+                        v.divider(tui.DividerOptions { foreground: pal.border, background: pal.surface })
+                        match state.doctor {
+                            .Some(rep) => {
+                                let (pass_n, warn_n, fail_n) = count_doctor_totals(rep)
+                                v.row(tui.Box { width: .Fill, background: pal.surface, gap: 1 }) { v =>
+                                    v.text("Doctor", tui.TextOptions { width: .Fixed { cells: 9 }, foreground: pal.muted, background: pal.surface })
+                                    v.text("●", tui.TextOptions { foreground: pal.ok, background: pal.surface })
+                                    v.text("Pass:$pass_n", tui.TextOptions { foreground: pal.text, background: pal.surface, bold: true })
+                                    v.text("▲", tui.TextOptions { foreground: pal.warn, background: pal.surface })
+                                    v.text("Warn:$warn_n", tui.TextOptions { foreground: pal.text, background: pal.surface, bold: true })
+                                    v.text("Fail:$fail_n", tui.TextOptions { foreground: if fail_n > 0 { pal.danger } else { pal.muted }, background: pal.surface })
+                                }
+                            }
+                            .None => {
+                                render_kv_row("Doctor", "Press [d] or [6] to run checks", pal.muted, false, pal, mut v)
+                            }
+                        }
                     }
                     .None => {
                         let dir_hint = state.project_dir ?? "(none)"
-                        v.text("No NativeScript project loaded.", tui.TextOptions { foreground: theme.warn.foreground })
-                        v.text_untrusted("Search root: $dir_hint", tui.TextOptions { foreground: theme.quiet.foreground })
-                        v.text("Use `ns create <name>` or pass `--path <dir>`.", tui.TextOptions { foreground: theme.quiet.foreground })
+                        v.text("No NativeScript project loaded.", tui.TextOptions { foreground: pal.warn, background: pal.surface })
+                        v.text_untrusted("Search root: $dir_hint", tui.TextOptions { foreground: pal.muted, background: pal.surface })
+                        v.text("Use `ns create <name>` or pass `--path <dir>`.", tui.TextOptions { foreground: pal.muted, background: pal.surface })
                     }
                 }
             }
 
+            // Right Card: Platforms & Devices summary
             v.col(tui.Box {
                 width: .Fill,
                 height: .Fill,
+                background: pal.surface,
                 border: .Rounded,
-                border_color: theme.border,
-                padding: tui.Insets.all(1),
+                border_color: pal.border,
+                padding: tui.Insets.xy(1, 0),
             }) { v =>
-                v.text("Installed Platforms", tui.TextOptions { bold: true, foreground: theme.accent.foreground })
-                v.divider(tui.DividerOptions { foreground: theme.border })
+                let plat_count: u64 = match state.project {
+                    .Some(snap) => snap.platforms.len()
+                    .None => 0
+                }
+                v.row(tui.Box { width: .Fill, background: pal.surface, justify: .SpaceBetween }) { v =>
+                    v.text("Platforms", tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
+                    v.text("$plat_count installed", tui.TextOptions { foreground: pal.faint, background: pal.surface })
+                }
+                v.divider(tui.DividerOptions { foreground: pal.border, background: pal.surface })
+
                 match state.project {
                     .Some(snap) => {
                         if snap.platforms.is_empty() {
-                            v.text("No platforms installed yet.", tui.TextOptions { foreground: theme.quiet.foreground })
+                            v.text("No platforms installed yet.", tui.TextOptions { foreground: pal.muted, background: pal.surface })
                         } else {
                             let sel = state.selected_row()
                             for i in 0..snap.platforms.len() {
                                 let p = snap.platforms[i]
                                 let is_sel = i == sel
+                                let row_bg = if is_sel { pal.elevated } else { pal.surface }
                                 let ver = p.runtime_version ?? "uninstalled"
-                                let prep = if p.prepared { "prepared" } else { "not prepared" }
-                                let prefix = if is_sel { "> " } else { "  " }
+                                let prep_txt = if p.prepared { "prepared" } else { "not prepared" }
+                                let dot = if p.prepared { "●" } else { "○" }
+                                let dot_fg = if p.prepared { pal.ok } else { pal.muted }
+                                v.row(tui.Box { width: .Fill, background: row_bg, justify: .SpaceBetween }) { v =>
+                                    v.row(tui.Box { background: row_bg, gap: 1 }) { v =>
+                                        v.text(dot, tui.TextOptions { foreground: dot_fg, background: row_bg })
+                                        v.text_untrusted(p.platform.canonical_name(), tui.TextOptions { foreground: pal.title, background: row_bg, bold: true })
+                                    }
+                                    v.badge(prep_txt, tui.Style { foreground: if p.prepared { pal.text } else { pal.muted }, background: pal.elevated, bold: p.prepared })
+                                }
                                 v.text_untrusted(
-                                    "$prefix${p.platform.canonical_name()}  ${p.runtime_package}@$ver  [$prep]",
-                                    tui.TextOptions {
-                                        background: if is_sel { theme.selected } else { tui.Color.default() },
-                                        bold: is_sel,
-                                    },
+                                    "  ${p.runtime_package}@$ver",
+                                    tui.TextOptions { foreground: pal.muted, background: pal.surface },
                                 )
                             }
                         }
                     }
                     .None => {
-                        v.text("Open a NativeScript project to inspect platforms.", tui.TextOptions { foreground: theme.quiet.foreground })
+                        v.text("Open a NativeScript project to inspect platforms.", tui.TextOptions { foreground: pal.muted, background: pal.surface })
                     }
                 }
+
+                v.divider(tui.DividerOptions { foreground: pal.border, background: pal.surface })
+                v.row(tui.Box { width: .Fill, background: pal.surface, gap: 1 }) { v =>
+                    v.text("Devices", tui.TextOptions { width: .Fixed { cells: 9 }, foreground: pal.muted, background: pal.surface })
+                    v.text("${state.devices.len()} target(s)", tui.TextOptions { foreground: pal.title, background: pal.surface, bold: true })
+                }
+                if !state.devices.is_empty() {
+                    let d = state.devices[0]
+                    let d_fg = match d.state {
+                        .Connected | .EmulatorRunning => pal.ok
+                        .EmulatorAvailable => pal.muted
+                        .Offline | .Unauthorized => pal.danger
+                    }
+                    v.row(tui.Box { width: .Fill, background: pal.surface, gap: 1 }) { v =>
+                        v.text("●", tui.TextOptions { foreground: d_fg, background: pal.surface })
+                        v.text_untrusted(d.name, tui.TextOptions { foreground: pal.text, background: pal.surface })
+                        v.text(d.state.label(), tui.TextOptions { foreground: pal.muted, background: pal.surface })
+                    }
+                }
+                v.text("  Press [3] to inspect devices", tui.TextOptions { foreground: pal.faint, background: pal.surface })
             }
         }
     }
 }
 
-priv fn render_runner_tab(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.state.TuiMsg>) {
-    let theme = v.theme()
-    v.col(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { v =>
+priv fn render_runner_tab(
+    state: ns.tui.state.TuiState,
+    pal: ns.tui.theme.NoirPalette,
+    mut v: tui.View<ns.tui.state.TuiMsg>,
+) {
+    v.col(tui.Box { width: .Fill, height: .Fill, background: pal.bg, gap: 1 }) { v =>
         v.row(tui.Box {
             width: .Fill,
             height: .Fixed { cells: 3 },
+            background: pal.surface,
             border: .Rounded,
-            border_color: theme.border,
+            border_color: pal.border,
             padding: tui.Insets.x(1),
             justify: .SpaceBetween,
         }) { v =>
-            v.row(tui.Box { gap: 2 }) { v =>
-                let cmd_txt = match state.active_command {
-                    .Some(c) => "Active: $c"
-                    .None => "Idle"
+            v.row(tui.Box { background: pal.surface, gap: 2 }) { v =>
+                let (dot_fg, cmd_txt) = match state.active_command {
+                    .Some(c) => (pal.warn, "Active: ${format_cmd_display(c)}")
+                    .None => (pal.ok, "Idle")
                 }
-                v.text_untrusted(cmd_txt, tui.TextOptions { bold: true, foreground: theme.accent.foreground })
+                v.row(tui.Box { background: pal.surface, gap: 1 }) { v =>
+                    v.text("●", tui.TextOptions { foreground: dot_fg, background: pal.surface })
+                    v.text_untrusted(cmd_txt, tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
+                }
                 let tail_label = if state.follow_tail { "Follow: ON" } else { "Follow: OFF" }
-                v.button("run-tail", tail_label, .ToggleFollowTail)
-                v.button("run-clear", "Clear Logs", .ClearLogs)
+                v.button("run-tail", tail_label, .ToggleFollowTail, tui.ButtonOptions {
+                    foreground: if state.follow_tail { pal.accent_fg } else { pal.text },
+                    background: if state.follow_tail { pal.accent } else { pal.elevated },
+                    bold: state.follow_tail,
+                })
+                v.button("run-clear", "Clear Logs", .ClearLogs, tui.ButtonOptions {
+                    foreground: pal.text,
+                    background: pal.elevated,
+                })
             }
-            v.text("${state.logs.len()} lines", tui.TextOptions { foreground: theme.quiet.foreground })
+            v.text("${state.logs.len()} lines", tui.TextOptions { foreground: pal.muted, background: pal.surface })
         }
 
         v.progress(tui.ProgressOptions {
             width: .Fill,
             permille: state.progress_permille,
-            foreground: theme.accent.foreground,
-            track_color: theme.sunken,
+            foreground: pal.accent,
+            track_color: pal.elevated,
         })
 
         let vr = state.log_vlist.visible_range(state.log_viewport_h, 2)
@@ -145,86 +317,89 @@ priv fn render_runner_tab(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.s
         v.scroll("runner-logs", tui.Scroll {
             width: .Fill,
             height: .Fill,
+            background: pal.surface,
             border: .Rounded,
-            border_color: theme.border,
+            border_color: pal.border,
             padding: tui.Insets.x(1),
             offset_y: scroll_off,
         }) { v =>
             if state.logs.is_empty() {
-                v.text("No log output yet. Press Ctrl+P to run a command.", tui.TextOptions { foreground: theme.quiet.foreground })
+                v.text("No log output yet. Press Ctrl+K or Ctrl+P to run a command.", tui.TextOptions { foreground: pal.muted, background: pal.surface })
             } else {
                 let first = vr.first
                 let end_ex = if vr.end <= state.logs.len() { vr.end } else { state.logs.len() }
                 for i in first..end_ex {
                     let entry = state.logs[i]
-                    let fg = match entry.level {
-                        .Error => theme.danger.foreground
-                        .Warn => theme.warn.foreground
-                        .Success => theme.ok.foreground
-                        .Debug => theme.faint.foreground
-                        .Info => theme.text.foreground
-                    }
+                    let (_, _, msg_fg) = log_entry_colors(entry.level, pal)
                     let line = "[${level_tag(entry.level)}] [${entry.source}] ${entry.text}"
-                    v.text_untrusted(line, tui.TextOptions { foreground: fg })
+                    v.text_untrusted(line, tui.TextOptions { foreground: msg_fg, background: pal.surface })
                 }
             }
         }
     }
 }
 
-priv fn render_devices_tab(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.state.TuiMsg>) {
-    let theme = v.theme()
-    v.col(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { v =>
+priv fn render_devices_tab(
+    state: ns.tui.state.TuiState,
+    pal: ns.tui.theme.NoirPalette,
+    mut v: tui.View<ns.tui.state.TuiMsg>,
+) {
+    v.col(tui.Box { width: .Fill, height: .Fill, background: pal.bg, gap: 1 }) { v =>
         v.row(tui.Box {
             width: .Fill,
             height: .Fixed { cells: 3 },
+            background: pal.surface,
             border: .Rounded,
-            border_color: theme.border,
+            border_color: pal.border,
             padding: tui.Insets.x(1),
             justify: .SpaceBetween,
         }) { v =>
-            v.text("Devices & Emulators (${state.devices.len()})", tui.TextOptions { bold: true, foreground: theme.accent.foreground })
-            v.row(tui.Box { gap: 1 }) { v =>
-                v.button("dev-refresh", "Refresh", .RefreshDevices)
-                v.button("dev-run-and", "Run Android", .RunCommand { command_id: "run|android", args: [] })
+            v.text("Devices & Emulators (${state.devices.len()})", tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
+            v.row(tui.Box { background: pal.surface, gap: 1 }) { v =>
+                v.button("dev-refresh", "Refresh", .RefreshDevices, tui.ButtonOptions { foreground: pal.title, background: pal.elevated })
+                v.button("dev-run-and", "Run Android", .RunCommand { command_id: "run|android", args: [] }, tui.ButtonOptions { foreground: pal.accent_fg, background: pal.accent, bold: true })
                 let dev_log_args: Vec<str> = match state.devices.get_view(state.selected_row()) {
                     .Some(d) => ["--device", d.id.clone()]
                     .None => []
                 }
-                v.button("dev-logs", "Device Logs", .RunCommand { command_id: "device|log", args: move dev_log_args })
+                v.button("dev-logs", "Device Logs", .RunCommand { command_id: "device|log", args: move dev_log_args }, tui.ButtonOptions { foreground: pal.muted, background: pal.elevated })
             }
         }
 
         v.col(tui.Box {
             width: .Fill,
             height: .Fill,
+            background: pal.surface,
             border: .Rounded,
-            border_color: theme.border,
+            border_color: pal.border,
             padding: tui.Insets.all(1),
         }) { v =>
             if state.devices.is_empty() {
-                v.text("No devices or emulators discovered. Press 'r' to refresh.", tui.TextOptions { foreground: theme.quiet.foreground })
+                v.text("No devices or emulators discovered. Press 'r' to refresh.", tui.TextOptions { foreground: pal.muted, background: pal.surface })
             } else {
                 let sel = state.selected_row()
                 for i in 0..state.devices.len() {
                     let d = state.devices[i]
                     let is_sel = i == sel
-                    let prefix = if is_sel { "> " } else { "  " }
+                    let row_bg = if is_sel { pal.elevated } else { pal.surface }
+                    let prefix = if is_sel { "▎ " } else { "  " }
                     let kind_tag = if d.is_emulator { "emu" } else { "usb" }
-                    let badge_fg = match d.state {
-                        .Connected | .EmulatorRunning => theme.ok.foreground
-                        .EmulatorAvailable => theme.link.foreground
-                        .Offline | .Unauthorized => theme.danger.foreground
+                    let (dot, badge_fg) = match d.state {
+                        .Connected | .EmulatorRunning => ("●", pal.ok)
+                        .EmulatorAvailable => ("○", pal.muted)
+                        .Offline | .Unauthorized => ("✕", pal.danger)
                     }
                     v.row(tui.Box {
                         width: .Fill,
-                        background: if is_sel { theme.selected } else { tui.Color.default() },
-                        gap: 2,
+                        background: row_bg,
+                        gap: 1,
                     }) { v =>
-                        v.text_untrusted("$prefix${d.name}", tui.TextOptions { bold: is_sel })
-                        v.text_untrusted("(${d.id})", tui.TextOptions { foreground: theme.quiet.foreground })
-                        v.text("${d.platform.canonical_name()}/${d.os_version} [$kind_tag]", tui.TextOptions { foreground: theme.quiet.foreground })
-                        v.badge(d.state.label(), tui.Style { foreground: badge_fg, bold: true })
+                        v.text(prefix, tui.TextOptions { foreground: if is_sel { pal.accent } else { pal.muted }, background: row_bg, bold: is_sel })
+                        v.text(dot, tui.TextOptions { foreground: badge_fg, background: row_bg })
+                        v.text_untrusted(d.name, tui.TextOptions { foreground: pal.title, background: row_bg, bold: is_sel })
+                        v.text_untrusted("(${d.id})", tui.TextOptions { foreground: pal.muted, background: row_bg })
+                        v.text("${d.platform.canonical_name()}/${d.os_version} [$kind_tag]", tui.TextOptions { foreground: pal.faint, background: row_bg })
+                        v.badge(d.state.label(), tui.Style { foreground: badge_fg, background: row_bg, bold: true })
                     }
                 }
             }
@@ -232,8 +407,11 @@ priv fn render_devices_tab(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.
     }
 }
 
-priv fn render_plugins_hooks_tab(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.state.TuiMsg>) {
-    let theme = v.theme()
+priv fn render_plugins_hooks_tab(
+    state: ns.tui.state.TuiState,
+    pal: ns.tui.theme.NoirPalette,
+    mut v: tui.View<ns.tui.state.TuiMsg>,
+) {
     let sel = state.selected_row()
     let inc_len: u64 = match state.plugins {
         .Some(rep) => rep.included.len()
@@ -251,25 +429,26 @@ priv fn render_plugins_hooks_tab(state: ns.tui.state.TuiState, mut v: tui.View<n
     let nat_base = inc_len + exc_len
     let hooks_base = inc_len + exc_len + nat_len
 
-    v.row(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { v =>
-        // Plugins pane
+    v.col(tui.Box { width: .Fill, height: .Fill, background: pal.bg, gap: 1 }) { v =>
+        // Plugins card (full width so long scoped npm package names never clip beside the rail)
         v.col(tui.Box {
-            width: .Percent { percent: 55 },
-            height: .Fill,
+            width: .Fill,
+            height: .Percent { percent: 56 },
+            background: pal.surface,
             border: .Rounded,
-            border_color: theme.border,
-            padding: tui.Insets.all(1),
+            border_color: pal.border,
+            padding: tui.Insets.xy(1, 0),
         }) { v =>
-            v.row(tui.Box { width: .Fill, justify: .SpaceBetween }) { v =>
-                v.text("NativeScript Plugins", tui.TextOptions { bold: true, foreground: theme.accent.foreground })
-                v.button("plg-refresh", "Scan", .RefreshPluginsHooks)
+            v.row(tui.Box { width: .Fill, background: pal.surface, justify: .SpaceBetween }) { v =>
+                v.text("NativeScript Plugins", tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
+                v.button("plg-refresh", "Scan", .RefreshPluginsHooks, tui.ButtonOptions { foreground: pal.title, background: pal.elevated })
             }
-            v.divider(tui.DividerOptions { foreground: theme.border })
+            v.divider(tui.DividerOptions { foreground: pal.border, background: pal.surface })
             match state.plugins {
                 .Some(rep) => {
                     v.text(
                         "Included: ${rep.included.len()}  Excluded: ${rep.excluded_by_config.len()}  Unincluded Native: ${rep.native_capable_not_included.len()}",
-                        tui.TextOptions { foreground: theme.quiet.foreground },
+                        tui.TextOptions { foreground: pal.muted, background: pal.surface },
                     )
                     for i in 0..rep.included.len() {
                         let p = rep.included[i]
@@ -278,7 +457,8 @@ priv fn render_plugins_hooks_tab(state: ns.tui.state.TuiState, mut v: tui.View<n
                         v.text_untrusted(
                             "$prefix${p.name}@${p.version} [${p.native_tags()}]",
                             tui.TextOptions {
-                                background: if is_sel { theme.selected } else { tui.Color.default() },
+                                foreground: if is_sel { pal.title } else { pal.text },
+                                background: if is_sel { pal.elevated } else { pal.surface },
                                 bold: is_sel,
                             },
                         )
@@ -290,8 +470,8 @@ priv fn render_plugins_hooks_tab(state: ns.tui.state.TuiState, mut v: tui.View<n
                         v.text_untrusted(
                             "$prefix(excluded) ${p.name}@${p.version}",
                             tui.TextOptions {
-                                foreground: if is_sel { theme.title.foreground } else { theme.faint.foreground },
-                                background: if is_sel { theme.selected } else { tui.Color.default() },
+                                foreground: if is_sel { pal.title } else { pal.faint },
+                                background: if is_sel { pal.elevated } else { pal.surface },
                                 bold: is_sel,
                             },
                         )
@@ -303,48 +483,50 @@ priv fn render_plugins_hooks_tab(state: ns.tui.state.TuiState, mut v: tui.View<n
                         v.text_untrusted(
                             "$prefix(native-not-included) ${p.name}@${p.version}",
                             tui.TextOptions {
-                                foreground: theme.warn.foreground,
-                                background: if is_sel { theme.selected } else { tui.Color.default() },
+                                foreground: pal.warn,
+                                background: if is_sel { pal.elevated } else { pal.surface },
                                 bold: is_sel,
                             },
                         )
                     }
                 }
                 .None => {
-                    v.text("No plugin scan data loaded.", tui.TextOptions { foreground: theme.quiet.foreground })
+                    v.text("No plugin scan data loaded.", tui.TextOptions { foreground: pal.muted, background: pal.surface })
                 }
             }
         }
 
-        // Hooks pane
+        // Hooks card (full width for hook type, file name, and sha256 short hash)
         v.col(tui.Box {
             width: .Fill,
             height: .Fill,
+            background: pal.surface,
             border: .Rounded,
-            border_color: theme.border,
-            padding: tui.Insets.all(1),
+            border_color: pal.border,
+            padding: tui.Insets.xy(1, 0),
         }) { v =>
-            v.row(tui.Box { width: .Fill, justify: .SpaceBetween }) { v =>
-                v.text("Lifecycle Hooks (${state.hooks.len()})", tui.TextOptions { bold: true, foreground: theme.accent.foreground })
-                v.row(tui.Box { gap: 1 }) { v =>
-                    v.button("hk-lock", "Lock", .RunCommand { command_id: "hooks|lock", args: [] })
-                    v.button("hk-verify", "Verify", .RunCommand { command_id: "hooks|verify", args: [] })
+            v.row(tui.Box { width: .Fill, background: pal.surface, justify: .SpaceBetween }) { v =>
+                v.text("Lifecycle Hooks (${state.hooks.len()})", tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
+                v.row(tui.Box { background: pal.surface, gap: 1 }) { v =>
+                    v.button("hk-lock", "Lock", .RunCommand { command_id: "hooks|lock", args: [] }, tui.ButtonOptions { foreground: pal.title, background: pal.elevated })
+                    v.button("hk-verify", "Verify", .RunCommand { command_id: "hooks|verify", args: [] }, tui.ButtonOptions { foreground: pal.title, background: pal.elevated })
                 }
             }
-            v.divider(tui.DividerOptions { foreground: theme.border })
+            v.divider(tui.DividerOptions { foreground: pal.border, background: pal.surface })
             if state.hook_verify is .Some(hv) {
                 let status_txt = if hv.ok {
-                    "Verified OK (${hv.matched} matched)"
+                    "● Verified OK (${hv.matched} matched)"
                 } else {
-                    "Verify FAILED (${hv.mismatched.len()} mismatched, ${hv.missing.len()} missing, ${hv.unlocked.len()} unlocked)"
+                    "✕ Verify FAILED (${hv.mismatched.len()} mismatched, ${hv.missing.len()} missing, ${hv.unlocked.len()} unlocked)"
                 }
                 v.badge(status_txt, tui.Style {
-                    foreground: if hv.ok { theme.ok.foreground } else { theme.danger.foreground },
+                    foreground: if hv.ok { pal.ok } else { pal.danger },
+                    background: pal.surface,
                     bold: true,
                 })
             }
             if state.hooks.is_empty() {
-                v.text("No project hooks discovered.", tui.TextOptions { foreground: theme.quiet.foreground })
+                v.text("No project hooks discovered.", tui.TextOptions { foreground: pal.muted, background: pal.surface })
             } else {
                 for i in 0..state.hooks.len() {
                     let h = state.hooks[i]
@@ -354,7 +536,8 @@ priv fn render_plugins_hooks_tab(state: ns.tui.state.TuiState, mut v: tui.View<n
                     v.text_untrusted(
                         "$prefix[${h.hook_type}] ${h.name} ($short)",
                         tui.TextOptions {
-                            background: if is_sel { theme.selected } else { tui.Color.default() },
+                            foreground: if is_sel { pal.title } else { pal.text },
+                            background: if is_sel { pal.elevated } else { pal.surface },
                             bold: is_sel,
                         },
                     )
@@ -364,78 +547,92 @@ priv fn render_plugins_hooks_tab(state: ns.tui.state.TuiState, mut v: tui.View<n
     }
 }
 
-priv fn render_config_fonts_tab(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.state.TuiMsg>) {
-    let theme = v.theme()
-    v.row(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { v =>
-        // Resolved Config pane
+priv fn render_config_fonts_tab(
+    state: ns.tui.state.TuiState,
+    pal: ns.tui.theme.NoirPalette,
+    mut v: tui.View<ns.tui.state.TuiMsg>,
+) {
+    v.row(tui.Box { width: .Fill, height: .Fill, background: pal.bg, gap: 1 }) { v =>
+        // Resolved Config card
         v.col(tui.Box {
             width: .Percent { percent: 50 },
             height: .Fill,
+            background: pal.surface,
             border: .Rounded,
-            border_color: theme.border,
-            padding: tui.Insets.all(1),
+            border_color: pal.border,
+            padding: tui.Insets.xy(1, 0),
         }) { v =>
-            v.text("Resolved nativescript.config", tui.TextOptions { bold: true, foreground: theme.accent.foreground })
-            v.divider(tui.DividerOptions { foreground: theme.border })
+            v.text("Resolved nativescript.config", tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
+            v.divider(tui.DividerOptions { foreground: pal.border, background: pal.surface })
             match state.project {
                 .Some(snap) => {
                     let cfg = snap.config
-                    v.text_untrusted("id:               ${cfg.id}")
-                    v.text_untrusted("appPath:          ${cfg.app_path}")
-                    v.text_untrusted("appResourcesPath: ${cfg.app_resources_path}")
-                    v.text_untrusted("buildPath:        ${cfg.build_path}")
-                    v.text_untrusted("bundler:          ${cfg.effective_bundler()}")
-                    v.text("source:           ${config_source_label(cfg.source_kind)}")
+                    v.text_untrusted("id:               ${cfg.id}", tui.TextOptions { foreground: pal.text, background: pal.surface })
+                    v.text_untrusted("appPath:          ${cfg.app_path}", tui.TextOptions { foreground: pal.text, background: pal.surface })
+                    v.text_untrusted("appResourcesPath: ${cfg.app_resources_path}", tui.TextOptions { foreground: pal.text, background: pal.surface })
+                    v.text_untrusted("buildPath:        ${cfg.build_path}", tui.TextOptions { foreground: pal.text, background: pal.surface })
+                    v.text_untrusted("bundler:          ${cfg.effective_bundler()}", tui.TextOptions { foreground: pal.text, background: pal.surface })
+                    v.text("source:           ${config_source_label(cfg.source_kind)}", tui.TextOptions { foreground: pal.muted, background: pal.surface })
                     if cfg.android.v8_flags is .Some(vf) {
-                        v.text_untrusted("android.v8Flags:  $vf")
+                        v.text_untrusted("android.v8Flags:  $vf", tui.TextOptions { foreground: pal.text, background: pal.surface })
                     }
                     if cfg.android.marking_mode is .Some(mm) {
-                        v.text_untrusted("android.marking:  $mm")
+                        v.text_untrusted("android.marking:  $mm", tui.TextOptions { foreground: pal.text, background: pal.surface })
                     }
                     if !cfg.ios.spm_packages.is_empty() {
-                        v.text("ios.SPMPackages:  ${cfg.ios.spm_packages.len()} package(s)")
+                        v.text("ios.SPMPackages:  ${cfg.ios.spm_packages.len()} package(s)", tui.TextOptions { foreground: pal.text, background: pal.surface })
                     }
                     if !cfg.custom_blocks_raw_json.is_empty() {
-                        v.text("Custom Blocks:", tui.TextOptions { bold: true, foreground: theme.link.foreground })
+                        v.text("Custom Blocks:", tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
                         let keys = cfg.custom_blocks_raw_json.keys_view()
                         for k in keys {
                             let val_txt = match cfg.custom_blocks_raw_json.get_view(k) {
                                 .Some(raw_v) => raw_v.to_owned()
                                 .None => "{}"
                             }
-                            v.text_untrusted("  $k: $val_txt", tui.TextOptions { foreground: theme.quiet.foreground })
+                            v.text_untrusted("  $k: $val_txt", tui.TextOptions { foreground: pal.muted, background: pal.surface })
                         }
                     }
                 }
                 .None => {
-                    v.text("No project config loaded.", tui.TextOptions { foreground: theme.quiet.foreground })
+                    v.text("No project config loaded.", tui.TextOptions { foreground: pal.muted, background: pal.surface })
                 }
             }
         }
 
-        // Fonts Inspector pane
+        // Fonts Inspector card
         v.col(tui.Box {
             width: .Fill,
             height: .Fill,
+            background: pal.surface,
             border: .Rounded,
-            border_color: theme.border,
-            padding: tui.Insets.all(1),
+            border_color: pal.border,
+            padding: tui.Insets.xy(1, 0),
         }) { v =>
-            v.text("Scanned Fonts (${state.fonts.len()})", tui.TextOptions { bold: true, foreground: theme.accent.foreground })
-            v.divider(tui.DividerOptions { foreground: theme.border })
+            v.text("Scanned Fonts (${state.fonts.len()})", tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
+            v.divider(tui.DividerOptions { foreground: pal.border, background: pal.surface })
             if state.fonts.is_empty() {
-                v.text("No .ttf/.otf fonts found in app fonts directory.", tui.TextOptions { foreground: theme.quiet.foreground })
+                v.text("No .ttf/.otf fonts found in app fonts directory.", tui.TextOptions { foreground: pal.muted, background: pal.surface })
             } else {
                 let sel = state.selected_row()
                 for i in 0..state.fonts.len() {
                     let f = state.fonts[i]
                     let is_sel = i == sel
-                    let prefix = if is_sel { "> " } else { "  " }
+                    let prefix = if is_sel { "▎ " } else { "  " }
+                    let row_bg = if is_sel { pal.elevated } else { pal.surface }
                     v.text_untrusted(
-                        "$prefix${f.file_name} (${f.format.label()})  font-family: '${f.font_family}'; font-weight: ${f.css_weight};",
+                        "$prefix${f.file_name} (${f.format.label()})",
                         tui.TextOptions {
-                            background: if is_sel { theme.selected } else { tui.Color.default() },
+                            foreground: if is_sel { pal.title } else { pal.text },
+                            background: row_bg,
                             bold: is_sel,
+                        },
+                    )
+                    v.text_untrusted(
+                        "  font-family: '${f.font_family}'; font-weight: ${f.css_weight};",
+                        tui.TextOptions {
+                            foreground: pal.muted,
+                            background: pal.surface,
                         },
                     )
                 }
@@ -444,82 +641,85 @@ priv fn render_config_fonts_tab(state: ns.tui.state.TuiState, mut v: tui.View<ns
     }
 }
 
-priv fn render_doctor_tab(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui.state.TuiMsg>) {
-    let theme = v.theme()
-    v.col(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { v =>
+priv fn render_doctor_tab(
+    state: ns.tui.state.TuiState,
+    pal: ns.tui.theme.NoirPalette,
+    mut v: tui.View<ns.tui.state.TuiMsg>,
+) {
+    v.col(tui.Box { width: .Fill, height: .Fill, background: pal.bg, gap: 1 }) { v =>
         v.row(tui.Box {
             width: .Fill,
             height: .Fixed { cells: 3 },
+            background: pal.surface,
             border: .Rounded,
-            border_color: theme.border,
+            border_color: pal.border,
             padding: tui.Insets.x(1),
             justify: .SpaceBetween,
         }) { v =>
             match state.doctor {
                 .Some(rep) => {
-                    let pass_n: u64 = 0
-                    let warn_n: u64 = 0
-                    let fail_n: u64 = 0
-                    for c in rep.checks {
-                        match c.status {
-                            .Pass => pass_n += 1
-                            .Warn => warn_n += 1
-                            .Fail => fail_n += 1
-                            .Skipped => {}
-                        }
+                    let (pass_n, warn_n, fail_n) = count_doctor_totals(rep)
+                    v.row(tui.Box { background: pal.surface, gap: 1 }) { v =>
+                        v.text("Doctor (${rep.host_os.label()})", tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
+                        v.text("● Pass:$pass_n", tui.TextOptions { foreground: pal.ok, background: pal.surface, bold: true })
+                        v.text("▲ Warn:$warn_n", tui.TextOptions { foreground: pal.warn, background: pal.surface, bold: true })
+                        v.text("✕ Fail:$fail_n", tui.TextOptions { foreground: if fail_n > 0 { pal.danger } else { pal.muted }, background: pal.surface })
                     }
-                    v.text(
-                        "Doctor (${rep.host_os.label()})  Pass:$pass_n  Warn:$warn_n  Fail:$fail_n",
-                        tui.TextOptions { bold: true, foreground: theme.accent.foreground },
-                    )
                 }
                 .None => {
-                    v.text("Environment Doctor", tui.TextOptions { bold: true, foreground: theme.accent.foreground })
+                    v.text("Environment Doctor", tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
                 }
             }
-            v.button("doc-rerun", "Re-run Doctor", .RefreshDoctor, tui.ButtonOptions { emphasis: .Primary })
+            v.button("doc-rerun", "Re-run Doctor", .RefreshDoctor, tui.ButtonOptions {
+                foreground: pal.accent_fg,
+                background: pal.accent,
+                bold: true,
+            })
         }
 
         v.col(tui.Box {
             width: .Fill,
             height: .Fill,
+            background: pal.surface,
             border: .Rounded,
-            border_color: theme.border,
+            border_color: pal.border,
             padding: tui.Insets.all(1),
         }) { v =>
             match state.doctor {
                 .Some(rep) => {
                     if rep.checks.is_empty() {
-                        v.text("No checks reported.", tui.TextOptions { foreground: theme.quiet.foreground })
+                        v.text("No checks reported.", tui.TextOptions { foreground: pal.muted, background: pal.surface })
                     } else {
                         let sel = state.selected_row()
                         for i in 0..rep.checks.len() {
                             let chk = rep.checks[i]
                             let is_sel = i == sel
-                            let prefix = if is_sel { "> " } else { "  " }
-                            let badge_fg = match chk.status {
-                                .Pass => theme.ok.foreground
-                                .Warn => theme.warn.foreground
-                                .Fail => theme.danger.foreground
-                                .Skipped => theme.faint.foreground
+                            let row_bg = if is_sel { pal.elevated } else { pal.surface }
+                            let prefix = if is_sel { "▎ " } else { "  " }
+                            let (dot, badge_fg) = match chk.status {
+                                .Pass => ("●", pal.ok)
+                                .Warn => ("▲", pal.warn)
+                                .Fail => ("✕", pal.danger)
+                                .Skipped => ("○", pal.faint)
                             }
                             v.row(tui.Box {
                                 width: .Fill,
-                                background: if is_sel { theme.selected } else { tui.Color.default() },
+                                background: row_bg,
                                 gap: 1,
                             }) { v =>
-                                v.text(prefix, tui.TextOptions { bold: is_sel })
-                                v.badge(chk.status.label(), tui.Style { foreground: badge_fg, bold: true })
-                                v.text_untrusted("[${chk.category}] ${chk.title}: ${chk.detail}", tui.TextOptions { bold: is_sel })
+                                v.text(prefix, tui.TextOptions { foreground: if is_sel { pal.accent } else { pal.muted }, background: row_bg, bold: is_sel })
+                                v.text(dot, tui.TextOptions { foreground: badge_fg, background: row_bg })
+                                v.badge(chk.status.label(), tui.Style { foreground: badge_fg, background: row_bg, bold: true })
+                                v.text_untrusted("[${chk.category}] ${chk.title}: ${chk.detail}", tui.TextOptions { foreground: if is_sel { pal.title } else { pal.text }, background: row_bg, bold: is_sel })
                             }
                             if chk.remediation is .Some(rem) {
-                                v.text_untrusted("      Fix: $rem", tui.TextOptions { foreground: theme.warn.foreground })
+                                v.text_untrusted("      Fix: $rem", tui.TextOptions { foreground: pal.warn, background: pal.surface })
                             }
                         }
                     }
                 }
                 .None => {
-                    v.text("Press 'r' or click 'Re-run Doctor' to run diagnostics.", tui.TextOptions { foreground: theme.quiet.foreground })
+                    v.text("Press 'r' or click 'Re-run Doctor' to run diagnostics.", tui.TextOptions { foreground: pal.muted, background: pal.surface })
                 }
             }
         }

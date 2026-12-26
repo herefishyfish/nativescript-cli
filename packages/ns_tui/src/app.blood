@@ -212,6 +212,7 @@ priv fn execute_pending_actions(
             }
             .RunCommand { command_id, args } => {
                 if command_id == "device|log" {
+                    state.drawer_open = true
                     state.active_command = .None
                     state.push_log(
                         "device",
@@ -221,6 +222,9 @@ priv fn execute_pending_actions(
                     state.toast = .Some("Run in terminal: ns device log --device <id>")
                     continue
                 }
+                state.drawer_open = true
+                state.last_command_name = command_id.clone()
+                state.last_elapsed_ms = 0u64
                 let req = ns.core.ports.CommandRequest {
                     command_id: command_id.clone(),
                     args: args.clone(),

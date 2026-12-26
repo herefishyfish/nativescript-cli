@@ -13,10 +13,10 @@ pub enum TuiTab {
 pub fn TuiTab.label(t: TuiTab) -> str {
     match t {
         .Overview => "Overview"
-        .Runner => "Runner"
+        .Runner => "Run & Build"
         .Devices => "Devices"
         .PluginsHooks => "Plugins"
-        .ConfigFonts => "Config"
+        .ConfigFonts => "Config & Fonts"
         .Doctor => "Doctor"
     }
 }
@@ -102,11 +102,17 @@ pub enum TuiMsg {
     RefreshPluginsHooks
     SetToast(str)
     ClearToast
+    CycleTheme
+    ToggleDrawer
     Quit
 }
 
 pub struct TuiState {
     pub active_tab: TuiTab = .Overview
+    pub theme_mode: ns.tui.theme.TuiThemeMode = .Noir
+    pub drawer_open: bool = true
+    pub last_command_name: str = ""
+    pub last_elapsed_ms: u64 = 0
     pub project_dir: Option<str> = .None
     pub project: Option<ns.core.ports.ProjectSnapshot> = .None
     pub devices: Vec<ns.core.ports.DeviceInfo> = []
@@ -196,7 +202,7 @@ pub fn TuiState.new(project_dir: Option<str>, initial_tab: TuiTab) -> TuiState {
         palette_command_ids: move ids,
         palette_filtered: move all_idx,
     }
-    s.push_log("tui", .Info, "NativeScript CLI ${ns.core.model.CLI_VERSION} ready. Press Ctrl+P for command palette.")
+    s.push_log("tui", .Info, "NativeScript CLI ${ns.core.model.CLI_VERSION} ready. Press Ctrl+K or Ctrl+P for command palette.")
     s
 }
 

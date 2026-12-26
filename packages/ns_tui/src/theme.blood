@@ -1,0 +1,141 @@
+namespace ns.tui.theme
+
+/// Selectable visual theme modes for the NativeScript TUI.
+@derive(Copy, Eq, Hash, Show)
+pub enum TuiThemeMode {
+    Noir
+    Blue
+    Light
+}
+
+pub fn TuiThemeMode.next(m: TuiThemeMode) -> TuiThemeMode {
+    match m {
+        .Noir => .Blue
+        .Blue => .Light
+        .Light => .Noir
+    }
+}
+
+pub fn TuiThemeMode.label(m: TuiThemeMode) -> str {
+    match m {
+        .Noir => "Noir"
+        .Blue => "Blue"
+        .Light => "Light"
+    }
+}
+
+/// TrueColor token palette driving the Sidebar Rail + Docked Output Drawer layout.
+@derive(Copy)
+pub struct NoirPalette {
+    pub bg: tui.Color
+    pub surface: tui.Color
+    pub rail_bg: tui.Color
+    pub elevated: tui.Color
+    pub border: tui.Color
+    pub border_active: tui.Color
+    pub accent: tui.Color
+    pub accent_fg: tui.Color
+    pub text: tui.Color
+    pub title: tui.Color
+    pub muted: tui.Color
+    pub faint: tui.Color
+    pub ok: tui.Color
+    pub warn: tui.Color
+    pub danger: tui.Color
+}
+
+pub fn noir_palette() -> NoirPalette {
+    NoirPalette {
+        bg: tui.Color.rgb(0u8, 0u8, 0u8),
+        surface: tui.Color.rgb(11u8, 11u8, 13u8),
+        rail_bg: tui.Color.rgb(6u8, 6u8, 8u8),
+        elevated: tui.Color.rgb(20u8, 20u8, 23u8),
+        border: tui.Color.rgb(39u8, 39u8, 42u8),
+        border_active: tui.Color.rgb(255u8, 255u8, 255u8),
+        accent: tui.Color.rgb(255u8, 255u8, 255u8),
+        accent_fg: tui.Color.rgb(0u8, 0u8, 0u8),
+        text: tui.Color.rgb(228u8, 228u8, 231u8),
+        title: tui.Color.rgb(255u8, 255u8, 255u8),
+        muted: tui.Color.rgb(113u8, 113u8, 122u8),
+        faint: tui.Color.rgb(82u8, 82u8, 91u8),
+        ok: tui.Color.rgb(34u8, 197u8, 94u8),
+        warn: tui.Color.rgb(245u8, 158u8, 11u8),
+        danger: tui.Color.rgb(239u8, 68u8, 68u8),
+    }
+}
+
+pub fn blue_palette() -> NoirPalette {
+    NoirPalette {
+        bg: tui.Color.rgb(5u8, 9u8, 17u8),
+        surface: tui.Color.rgb(11u8, 18u8, 32u8),
+        rail_bg: tui.Color.rgb(8u8, 13u8, 24u8),
+        elevated: tui.Color.rgb(18u8, 29u8, 49u8),
+        border: tui.Color.rgb(30u8, 46u8, 72u8),
+        border_active: tui.Color.rgb(101u8, 173u8, 241u8),
+        accent: tui.Color.rgb(101u8, 173u8, 241u8),
+        accent_fg: tui.Color.rgb(5u8, 9u8, 17u8),
+        text: tui.Color.rgb(226u8, 232u8, 240u8),
+        title: tui.Color.rgb(248u8, 250u8, 252u8),
+        muted: tui.Color.rgb(148u8, 163u8, 184u8),
+        faint: tui.Color.rgb(100u8, 116u8, 139u8),
+        ok: tui.Color.rgb(34u8, 197u8, 94u8),
+        warn: tui.Color.rgb(245u8, 158u8, 11u8),
+        danger: tui.Color.rgb(239u8, 68u8, 68u8),
+    }
+}
+
+pub fn light_palette() -> NoirPalette {
+    NoirPalette {
+        bg: tui.Color.rgb(255u8, 255u8, 255u8),
+        surface: tui.Color.rgb(244u8, 244u8, 245u8),
+        rail_bg: tui.Color.rgb(250u8, 250u8, 250u8),
+        elevated: tui.Color.rgb(228u8, 228u8, 231u8),
+        border: tui.Color.rgb(212u8, 212u8, 216u8),
+        border_active: tui.Color.rgb(9u8, 9u8, 11u8),
+        accent: tui.Color.rgb(9u8, 9u8, 11u8),
+        accent_fg: tui.Color.rgb(255u8, 255u8, 255u8),
+        text: tui.Color.rgb(24u8, 24u8, 27u8),
+        title: tui.Color.rgb(9u8, 9u8, 11u8),
+        muted: tui.Color.rgb(113u8, 113u8, 122u8),
+        faint: tui.Color.rgb(161u8, 161u8, 170u8),
+        ok: tui.Color.rgb(22u8, 163u8, 74u8),
+        warn: tui.Color.rgb(217u8, 119u8, 6u8),
+        danger: tui.Color.rgb(220u8, 38u8, 38u8),
+    }
+}
+
+pub fn palette(mode: TuiThemeMode) -> NoirPalette {
+    match mode {
+        .Noir => noir_palette()
+        .Blue => blue_palette()
+        .Light => light_palette()
+    }
+}
+
+/// Converts a `NoirPalette` into a `tui.Theme` so scrollbars, focus chrome, and inputs match the active theme.
+pub fn NoirPalette.to_tui_theme(p: NoirPalette, mode: TuiThemeMode) -> tui.Theme {
+    let base_theme = match mode {
+        .Light => tui.Theme.light(.Truecolor)
+        _ => tui.Theme.dark(.Truecolor)
+    }
+    tui.Theme {
+        sunken: p.rail_bg,
+        base: p.bg,
+        raised: p.surface,
+        overlay: p.surface,
+        selected: p.elevated,
+        text: tui.InkPen { foreground: p.text },
+        title: tui.InkPen { foreground: p.title },
+        quiet: tui.InkPen { foreground: p.muted },
+        faint: tui.InkPen { foreground: p.faint },
+        accent: tui.InkPen { foreground: p.accent },
+        link: tui.InkPen { foreground: p.accent },
+        ok: tui.InkPen { foreground: p.ok },
+        warn: tui.InkPen { foreground: p.warn },
+        danger: tui.InkPen { foreground: p.danger },
+        border: p.border,
+        border_focus: p.border_active,
+        depth: base_theme.depth,
+        mode: base_theme.mode,
+    }
+}

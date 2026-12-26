@@ -38,6 +38,7 @@ priv fn apply_progress_event(mut state: ns.tui.state.TuiState, ev: ns.core.progr
         }
         .StageDone { stage, elapsed_ms, ok } => {
             state.active_stage = stage.clone()
+            state.last_elapsed_ms += elapsed_ms
             if ok {
                 state.progress_permille = 1000u16
                 state.push_log("stage", .Success, "$stage completed (${elapsed_ms}ms)")
@@ -191,7 +192,7 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
             if is_unbounded_streaming_command(command_id) {
                 let dev_hint = resolve_device_log_target(state, args)
                 let cmd_hint = "ns device log --device $dev_hint"
-                state.active_tab = .Runner
+                state.drawer_open = true
                 state.active_command = .None
                 state.push_log(
                     "device",
@@ -201,8 +202,10 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
                 state.toast = .Some("Run in terminal: $cmd_hint")
                 return .Redraw
             }
-            state.active_tab = .Runner
+            state.drawer_open = true
             state.active_command = .Some(command_id.clone())
+            state.last_command_name = command_id.clone()
+            state.last_elapsed_ms = 0u64
             state.active_stage = "starting"
             state.progress_permille = 0u16
             state.last_exit_code = .None
@@ -219,13 +222,17 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
             .Redraw
         }
         .CommandStarted { command_id } => {
+            state.drawer_open = true
             state.active_command = .Some(command_id.clone())
+            state.last_command_name = command_id.clone()
+            state.last_elapsed_ms = 0u64
             state.progress_permille = 0u16
             state.last_exit_code = .None
             .Redraw
         }
         .CommandFinished { command_id, exit_code, summary } => {
             state.active_command = .None
+            state.last_command_name = command_id.clone()
             state.last_exit_code = .Some(exit_code)
             state.progress_permille = if exit_code == 0u8 { 1000u16 } else { state.progress_permille }
             let lvl: ns.core.progress.ProgressLevel = if exit_code == 0u8 { .Success } else { .Error }
@@ -305,6 +312,15 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
             state.toast = .None
             .Redraw
         }
+        .CycleTheme => {
+            state.theme_mode = state.theme_mode.next()
+            state.toast = .Some("Theme: ${state.theme_mode.label()}")
+            .Redraw
+        }
+        .ToggleDrawer => {
+            state.drawer_open = !state.drawer_open
+            .Redraw
+        }
         .Quit => {
             state.user_quit = true
             .Quit
@@ -344,7 +360,7 @@ pub fn handle_event(mut state: ns.tui.state.TuiState, ev: terminal.Event, raw: [
             if has_ctrl && (code == 'c' || code == 'C') {
                 return update(mut state, .Quit)
             }
-            if has_ctrl && (code == 'p' || code == 'P') {
+            if has_ctrl && (code == 'p' || code == 'P' || code == 'k' || code == 'K') {
                 return update(mut state, .TogglePalette)
             }
 
@@ -409,6 +425,25 @@ pub fn handle_event(mut state: ns.tui.state.TuiState, ev: terminal.Event, raw: [
                     return match state.active_tab {
                         .Runner => update(mut state, .ScrollLogs(-10))
                         _ => update(mut state, .ListMove(-5))
+                    }
+                }
+                if code == 't' {
+                    return update(mut state, .CycleTheme)
+                }
+                if code == 'L' || code == 'l' {
+                    return update(mut state, .ToggleDrawer)
+                }
+                if state.active_tab == .Overview {
+                    if code == 'p' {
+                        return update(mut state, .RunCommand { command_id: "prepare", args: ["android"] })
+                    }
+                    if code == 'b' {
+                        return update(mut state, .RunCommand { command_id: "build|android", args: [] })
+                    }
+                    if code == 'd' {
+                        state.active_tab = .Doctor
+                        state.doctor_loaded = true
+                        return update(mut state, .RefreshDoctor)
                     }
                 }
                 if code == 'f' {

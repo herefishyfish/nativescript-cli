@@ -141,26 +141,71 @@ priv fn sample_state() -> ns.tui.state.TuiState {
     s
 }
 
-test "tui renders all 6 tabs at 120x40 and 80x24" {
+test "Noir default theme palette tokens and 't' theme cycling Noir -> Blue -> Light -> Noir" {
     let state = sample_state()
-    let app_lg = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 40u16)
+    assert state.theme_mode == .Noir
+    assert state.theme_mode.label() == "Noir"
+
+    let noir = ns.tui.theme.palette(.Noir)
+    assert noir.bg.raw() == tui.Color.rgb(0u8, 0u8, 0u8).raw()
+    assert noir.surface.raw() == tui.Color.rgb(11u8, 11u8, 13u8).raw()
+    assert noir.rail_bg.raw() == tui.Color.rgb(6u8, 6u8, 8u8).raw()
+    assert noir.accent.raw() == tui.Color.rgb(255u8, 255u8, 255u8).raw()
+    assert noir.accent_fg.raw() == tui.Color.rgb(0u8, 0u8, 0u8).raw()
+
+    let blue = ns.tui.theme.palette(.Blue)
+    assert blue.bg.raw() == tui.Color.rgb(5u8, 9u8, 17u8).raw()
+    assert blue.accent.raw() == tui.Color.rgb(101u8, 173u8, 241u8).raw()
+
+    let light = ns.tui.theme.palette(.Light)
+    assert light.bg.raw() == tui.Color.rgb(255u8, 255u8, 255u8).raw()
+    assert light.surface.raw() == tui.Color.rgb(244u8, 244u8, 245u8).raw()
+    assert light.accent.raw() == tui.Color.rgb(9u8, 9u8, 11u8).raw()
+
+    let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 36u16)
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("Rail + Drawer · Noir")
+
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 't', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.theme_mode == .Blue
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("Rail + Drawer · Blue")
+
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 't', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.theme_mode == .Light
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("Rail + Drawer · Light")
+
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 't', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.theme_mode == .Noir
+}
+
+test "tui renders all 6 views with rail and drawer at 120x36 and 80x24" {
+    let state = sample_state()
+    let app_lg = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 36u16)
     let app_sm = tui.TestApp.new<ns.tui.state.TuiMsg>(80u16, 24u16)
 
-    // 1. Overview
+    // 1. Overview (Rail + Header + Quick Actions + Cards + Output Drawer + Status Bar)
     let _ = app_lg.draw { v => ns.tui.views.render_root(state, mut v) }
-    assert app_lg.contains("NativeScript")
+    assert app_lg.contains("██▙  ██")
+    assert app_lg.contains("WORKSPACE")
     assert app_lg.contains("demo-app")
     assert app_lg.contains("org.nativescript.demo")
     assert app_lg.contains("Angular")
+    assert app_lg.contains("Static TS")
+    assert app_lg.contains("[p] Prepare")
     assert app_lg.contains("@nativescript/android")
+    assert app_lg.contains("Output")
+    assert app_lg.contains("Rail + Drawer · Noir")
     let _ = app_sm.draw { v => ns.tui.views.render_root(state, mut v) }
     assert app_sm.contains("demo-app")
 
-    // 2. Runner
+    // 2. Run & Build (full workspace log view)
     let _ = ns.tui.update.handle_event(mut state, .Key { code: '2', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     assert state.active_tab == .Runner
     let _ = app_lg.draw { v => ns.tui.views.render_root(state, mut v) }
     assert app_lg.contains("Follow: ON")
+    assert app_lg.contains("Clear Logs")
     let _ = app_sm.draw { v => ns.tui.views.render_root(state, mut v) }
     assert app_sm.contains("Clear Logs")
 
@@ -209,9 +254,20 @@ test "tui renders all 6 tabs at 120x40 and 80x24" {
     assert app_sm.contains("Doctor")
 }
 
-test "ctrl+p command palette fuzzy filters all 110 commands and executes selection" {
+test "Ctrl+K and Ctrl+P toggle command palette, fuzzy filter 110 commands, and auto-open drawer" {
     let state = sample_state()
     assert state.palette_specs.len() == 110
+
+    // Toggle open & closed with Ctrl+K
+    let act_k = ns.tui.update.handle_event(mut state, .Key { code: 'k', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+    assert act_k is .Redraw
+    assert state.palette_open
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'K', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+    assert !state.palette_open
+
+    // Close output drawer first so we verify command execution auto-opens it without losing Overview
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'L', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert !state.drawer_open
 
     // Open with Ctrl+P
     let act = ns.tui.update.handle_event(mut state, .Key { code: 'p', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
@@ -234,19 +290,62 @@ test "ctrl+p command palette fuzzy filters all 110 commands and executes selecti
     }
     assert found_build_android
 
-    // Render palette overlay
-    let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 40u16)
+    // Render centered Noir palette overlay
+    let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 36u16)
     let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
     assert app.contains("Command Palette")
     assert app.contains("build android")
 
-    // Press Enter -> closes palette, switches to Runner, queues PendingAction.RunCommand
+    // Press Enter -> closes palette, auto-opens output drawer while preserving current tab, queues RunCommand
     let _ = ns.tui.update.handle_event(mut state, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     assert !state.palette_open
-    assert state.active_tab == .Runner
+    assert state.drawer_open
+    assert state.active_tab == .Overview
+    assert !state.last_command_name.is_empty()
     let pending = state.drain_pending_actions()
     assert pending.len() == 1
     assert pending[0] is .RunCommand { .. }
+}
+
+test "L/l toggles docked output drawer and Overview single-key p/b/d shortcuts work" {
+    let state = sample_state()
+    let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 36u16)
+    assert state.drawer_open
+
+    // Uppercase 'L' hides output drawer
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'L', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert !state.drawer_open
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert !app.contains("[L] Hide")
+
+    // Lowercase 'l' restores output drawer
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'l', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.drawer_open
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("[L] Hide")
+
+    // Overview 'p' runs prepare android and auto-opens drawer even if hidden
+    state.drawer_open = false
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'p', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.drawer_open
+    assert state.last_command_name == "prepare"
+    let p_acts = state.drain_pending_actions()
+    assert p_acts.len() == 1
+    assert p_acts[0] == .RunCommand { command_id: "prepare", args: ["android"] }
+
+    // Overview 'b' runs build|android
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'b', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.last_command_name == "build|android"
+    let b_acts = state.drain_pending_actions()
+    assert b_acts.len() == 1
+    assert b_acts[0] == .RunCommand { command_id: "build|android", args: [] }
+
+    // Overview 'd' switches to Doctor and queues RefreshDoctor
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'd', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.active_tab == .Doctor
+    let d_acts = state.drain_pending_actions()
+    assert d_acts.len() == 1
+    assert d_acts[0] is .RefreshDoctor
 }
 
 test "ansi log stripping, vlist scroll, follow-tail toggle, and clear logs" {
@@ -330,8 +429,9 @@ test "palette backspace, esc, resize, toast dismiss, and BufferedProgressSink lo
     let _ = ns.tui.update.handle_event(mut state, .Resize { cols: 100u32, rows: 35u32, width: 0u32, height: 0u32, inband: false }, b"")
     assert state.log_viewport_h == 25i64
 
-    // Nonzero command finish sets toast, Esc clears it
+    // Nonzero command finish sets toast and last_command_name, Esc clears toast
     let _ = ns.tui.update.update(mut state, .CommandFinished { command_id: "build|android", exit_code: 2u8, summary: "gradle failed" })
+    assert state.last_command_name == "build|android"
     assert state.toast is .Some(_)
     let _ = ns.tui.update.handle_event(mut state, .Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     assert state.toast is .None
@@ -386,7 +486,7 @@ test "palette backspace, esc, resize, toast dismiss, and BufferedProgressSink lo
 
 test "PluginsHooks navigation highlights included, excluded, native-not-included, and hooks" {
     let state = sample_state()
-    let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 40u16)
+    let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 36u16)
 
     let _ = ns.tui.update.handle_event(mut state, .Key { code: '4', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     assert state.active_tab == .PluginsHooks
@@ -428,7 +528,7 @@ test "render_root is pure and never mutates state.log_viewport_h" {
     let state = sample_state()
     state.log_viewport_h = 12i64
 
-    let app_lg = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 40u16)
+    let app_lg = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 36u16)
     let app_sm = tui.TestApp.new<ns.tui.state.TuiMsg>(80u16, 24u16)
 
     let _ = app_lg.draw { v => ns.tui.views.render_root(state, mut v) }
@@ -449,13 +549,14 @@ test "Device Logs action instructs terminal invocation and never queues blocking
     // Select second device ("R3CW10ABC")
     let _ = ns.tui.update.handle_event(mut state, .Key { code: 'j', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     assert state.selected_row() == 1
+    state.drawer_open = false
 
-    // Dispatch Device Logs button action
+    // Dispatch Device Logs button action -> auto-opens drawer without queuing blocking stream
     let act = ns.tui.update.update(mut state, .RunCommand { command_id: "device|log", args: ["--device", "R3CW10ABC"] })
     assert act is .Redraw
     assert state.drain_pending_actions().is_empty()
     assert state.active_command is .None
-    assert state.active_tab == .Runner
+    assert state.drawer_open
     let toast_txt = state.toast ?? ""
     assert toast_txt.contains("ns device log --device R3CW10ABC")
     let last_log = state.logs[state.logs.len() - 1].text
