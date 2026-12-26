@@ -107,13 +107,373 @@ pub fn render_android_color_xml(color_name: str, hex_color: str) -> str {
     "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <color name=\"$safe_name\">$safe_color</color>\n</resources>\n"
 }
 
+priv fn is_tarball_path(p: str) -> bool {
+    let low = std.text.ascii_lower_str(p.trim())
+    low.ends_with(".tgz") || low.ends_with(".tar.gz")
+}
+
+priv fn pack_temp_dir(base_dir: str, tag: str, stamp_ms: u64) -> str needs { std.sys.Env } {
+    let root = if std.sys.Env.var("TEMP") is .Some(t) && !t.trim().is_empty() {
+        t.trim()
+    } else if std.sys.Env.var("TMPDIR") is .Some(t) && !t.trim().is_empty() {
+        t.trim()
+    } else if std.sys.Env.var("TMP") is .Some(t) && !t.trim().is_empty() {
+        t.trim()
+    } else {
+        base_dir.clone()
+    }
+    ns.fs.join_path(root, ".ns-pack-$tag-$stamp_ms")
+}
+
+priv fn find_first_tgz(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(entries) = (try ns.fs.list_dir_cli(dir)).ok() else { return .None }
+    for entry in entries {
+        if entry.kind is .File && is_tarball_path(entry.name) {
+            return .Some(ns.fs.join_path(dir, entry.name))
+        }
+    }
+    .None
+}
+
+priv fn replace_json_name_field(raw: str, new_name: str) -> Option<str> {
+    let val = (try std.json.Value.parse(raw)).ok()?
+    match val {
+        .Object { keys, values } => {
+            let new_keys: buf<str> = std.buf.new<str>()
+            let new_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let replaced = false
+            for i in 0..keys.len() {
+                let k = std.buf.get(keys, i).clone()
+                let v = std.buf.get(values, i).clone()
+                std.buf.push(mut new_keys, k.clone())
+                if k == "name" {
+                    std.buf.push(mut new_vals, std.json.Value.Str { value: new_name.clone() })
+                    replaced = true
+                } else {
+                    std.buf.push(mut new_vals, move v)
+                }
+            }
+            if !replaced {
+                std.buf.push(mut new_keys, "name")
+                std.buf.push(mut new_vals, std.json.Value.Str { value: new_name.clone() })
+            }
+            let compact = std.json.encode(std.json.Value.Object { keys: new_keys, values: new_vals })
+            let pretty = (try std.json.format_pretty(compact)).ok() ?? compact
+            .Some("$pretty\n")
+        }
+        _ => .None
+    }
+}
+
+priv fn replace_ns_config_id(src: str, escaped_app_id: str) -> str {
+    let lines = src.split("\n")
+    let out: Vec<str> = []
+    let replaced = false
+    for line in lines {
+        let trim = line.trim()
+        if !replaced && (trim.starts_with("id:") || trim.starts_with("'id':") || trim.starts_with("\"id\":")) {
+            let lead = line.len() - line.trim_start().len()
+            let prefix: view str = line[0..lead]
+            let comma = if trim.ends_with(",") { "," } else { "" }
+            out.push("${prefix.to_owned()}id: '$escaped_app_id'$comma")
+            replaced = true
+        } else {
+            out.push(line.clone())
+        }
+    }
+    if replaced { std.text.join(out, "\n") } else { src.clone() }
+}
+
+priv fn substitute_project_identity(
+    project_dir: str,
+    safe_name: str,
+    escaped_app_id: str,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let pkg_path = ns.fs.join_path(project_dir, "package.json")
+    if ns.fs.read_text_opt(pkg_path) is .Some(raw_pkg) {
+        if replace_json_name_field(raw_pkg, safe_name) is .Some(updated) {
+            ns.fs.write_text_atomic(pkg_path, updated)?
+        }
+    }
+    let cfg_path = ns.fs.join_path(project_dir, "nativescript.config.ts")
+    if ns.fs.read_text_opt(cfg_path) is .Some(raw_cfg) {
+        let updated = replace_ns_config_id(raw_cfg, escaped_app_id)
+        if updated != raw_cfg {
+            ns.fs.write_text_atomic(cfg_path, updated)?
+        }
+    }
+}
+
+priv struct TarballFetchSpec {
+    pub pkg_spec: str
+    pub dest_dir: str
+    pub base_dir: str
+    pub tag: str
+    pub stamp_ms: u64
+}
+
+priv fn try_fetch_and_extract_npm_tarball(
+    spec: TarballFetchSpec,
+) -> bool needs { std.sys.Fs, std.sys.Env, ns.core.ports.ProcessRunner, ns.core.progress.ProgressSink } {
+    let .Some(npm_exe) = ns.core.ports.ProcessRunner.which("npm") else {
+        return false
+    }
+    let tmp_dir = pack_temp_dir(spec.base_dir, spec.tag, spec.stamp_ms)
+    if (try ns.fs.ensure_dir(tmp_dir)).is_err() {
+        return false
+    }
+    let packed_res = try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+        program: npm_exe,
+        args: ["pack", spec.pkg_spec.clone(), "--pack-destination", tmp_dir.clone()],
+        cwd: .Some(tmp_dir.clone()),
+    })
+    let ok = false
+    if packed_res is .Ok(out) && out.exit_code == 0 {
+        if find_first_tgz(tmp_dir) is .Some(tgz_path) {
+            if (try ns.fs.read_bytes_cli(tgz_path)) is .Ok(bytes) {
+                match try ns.platforms.archive.extract_tgz_strip_top(bytes.view_of(), spec.dest_dir) {
+                    .Ok(rep) => {
+                        ok = rep.files_written > 0
+                    }
+                    .Err(err) => {
+                        ns.core.progress.ProgressSink.emit(.LogLine {
+                            source: "scaffold",
+                            level: .Warn,
+                            text: "Failed extracting template tarball '${spec.pkg_spec}': ${err.message}",
+                        })
+                    }
+                }
+            }
+        }
+    }
+    let _ = (try ns.fs.remove_tree_if_exists(tmp_dir)).ok()
+    ok
+}
+
+priv fn classify_template_flavor(template_pkg: str) -> (str, bool) {
+    let low = std.text.ascii_lower_str(template_pkg)
+    let is_vision = low.contains("vision")
+    let fw = if low.ends_with("-ng") || low.contains("-angular") {
+        "ng"
+    } else if low.ends_with("-vue") {
+        "vue"
+    } else if low.ends_with("-react") {
+        "react"
+    } else if low.ends_with("-svelte") {
+        "svelte"
+    } else if low.ends_with("-solid") {
+        "solid"
+    } else if low.ends_with("-ts") || low.contains("-typescript") {
+        "ts"
+    } else {
+        "js"
+    }
+    (fw, is_vision)
+}
+
+priv struct FrameworkScaffoldSpec {
+    pub project_dir: str
+    pub safe_name: str
+    pub escaped_app_id: str
+    pub template_pkg: str
+}
+
+priv fn write_framework_scaffold(
+    spec: FrameworkScaffoldSpec,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let project_dir = spec.project_dir
+    let safe_name = spec.safe_name
+    let escaped_app_id = spec.escaped_app_id
+    let (fw, is_vision) = classify_template_flavor(spec.template_pkg)
+    let qname = std.json.encode(safe_name)
+    let vision_dep = if is_vision { ",\n    \"@nativescript/visionos\": \"~9.0.0\"" } else { "" }
+    let vision_cfg = if is_vision { "\n  visionos: {\n    displayName: '$escaped_app_id',\n  }," } else { "" }
+
+    let ns_cfg = "import { NativeScriptConfig } from '@nativescript/core';\n\nexport default {\n  id: '$escaped_app_id',\n  appPath: 'src',\n  appResourcesPath: 'App_Resources',\n  android: {\n    v8Flags: '--expose_gc',\n    markingMode: 'none',\n  },$vision_cfg\n} as NativeScriptConfig;\n"
+    ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "nativescript.config.ts"), ns_cfg)?
+    ns.fs.write_text_atomic(
+        ns.fs.join_path(project_dir, "src/app.css"),
+        ".page {\n  background-color: #ffffff;\n}\n",
+    )?
+    ns.fs.ensure_dir(ns.fs.join_path(project_dir, "App_Resources/Android/src/main/res"))?
+    ns.fs.ensure_dir(ns.fs.join_path(project_dir, "App_Resources/iOS"))?
+    if is_vision {
+        ns.fs.ensure_dir(ns.fs.join_path(project_dir, "App_Resources/visionOS"))?
+    }
+
+    match fw {
+        "ng" => {
+            let pkg = "{\n  \"name\": $qname,\n  \"main\": \"src/main.ts\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@angular/common\": \"~19.0.0\",\n    \"@angular/core\": \"~19.0.0\",\n    \"@angular/router\": \"~19.0.0\",\n    \"@nativescript/angular\": \"~19.0.0\",\n    \"@nativescript/core\": \"~9.0.0\",\n    \"rxjs\": \"~7.8.0\",\n    \"zone.js\": \"~0.15.0\"$vision_dep\n  },\n  \"devDependencies\": {\n    \"@nativescript/webpack\": \"~5.0.0\",\n    \"typescript\": \"~5.8.0\"\n  }\n}\n"
+            ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "package.json"), pkg)?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "tsconfig.json"),
+                "{\n  \"compilerOptions\": {\n    \"module\": \"esnext\",\n    \"target\": \"ES2022\",\n    \"moduleResolution\": \"node\",\n    \"experimentalDecorators\": true,\n    \"emitDecoratorMetadata\": true,\n    \"strict\": true\n  }\n}\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/main.ts"),
+                "import { bootstrapApplication, runNativeScriptAngularApp } from '@nativescript/angular';\nimport { AppComponent } from './app/app.component';\n\nrunNativeScriptAngularApp({\n  appModuleBootstrap: () => bootstrapApplication(AppComponent),\n});\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app/app.component.ts"),
+                "import { Component, NO_ERRORS_SCHEMA } from '@angular/core';\n\n@Component({\n  selector: 'ns-app',\n  templateUrl: './app.component.html',\n  schemas: [NO_ERRORS_SCHEMA],\n})\nexport class AppComponent {\n  title = '$escaped_app_id';\n}\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app/app.component.html"),
+                "<Frame>\n  <Page class=\"page\">\n    <ActionBar title=\"$escaped_app_id\"></ActionBar>\n    <StackLayout>\n      <Label text=\"Hello NativeScript Angular\"></Label>\n    </StackLayout>\n  </Page>\n</Frame>\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app/app.routes.ts"),
+                "import { Routes } from '@angular/router';\n\nexport const routes: Routes = [];\n",
+            )?
+        }
+        "vue" => {
+            let pkg = "{\n  \"name\": $qname,\n  \"main\": \"src/app.ts\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@nativescript/core\": \"~9.0.0\",\n    \"nativescript-vue\": \"~3.0.0\"$vision_dep\n  },\n  \"devDependencies\": {\n    \"@nativescript/webpack\": \"~5.0.0\",\n    \"typescript\": \"~5.8.0\"\n  }\n}\n"
+            ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "package.json"), pkg)?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "tsconfig.json"),
+                "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"esnext\",\n    \"moduleResolution\": \"node\",\n    \"strict\": true\n  }\n}\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app.ts"),
+                "import { createApp } from 'nativescript-vue';\nimport Home from './components/Home.vue';\n\ncreateApp(Home).start();\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/components/Home.vue"),
+                "<script lang=\"ts\" setup>\nconst message = 'Hello NativeScript Vue';\n</script>\n\n<template>\n  <Frame>\n    <Page class=\"page\">\n      <ActionBar title=\"Home\" />\n      <StackLayout>\n        <Label :text=\"message\" />\n      </StackLayout>\n    </Page>\n  </Frame>\n</template>\n",
+            )?
+        }
+        "react" => {
+            let pkg = "{\n  \"name\": $qname,\n  \"main\": \"src/app.ts\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@nativescript/core\": \"~9.0.0\",\n    \"react\": \"~18.3.0\",\n    \"react-nativescript\": \"~6.0.0\"$vision_dep\n  },\n  \"devDependencies\": {\n    \"@nativescript/webpack\": \"~5.0.0\",\n    \"@types/react\": \"~18.3.0\",\n    \"typescript\": \"~5.8.0\"\n  }\n}\n"
+            ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "package.json"), pkg)?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "tsconfig.json"),
+                "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"esnext\",\n    \"jsx\": \"react\",\n    \"moduleResolution\": \"node\",\n    \"strict\": true\n  }\n}\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app.ts"),
+                "import * as React from 'react';\nimport * as ReactNativeScript from 'react-nativescript';\nimport { MainStack } from './components/MainStack';\n\nReactNativeScript.start(React.createElement(MainStack, {}, null));\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/components/MainStack.tsx"),
+                "import * as React from 'react';\n\nexport function MainStack() {\n  return (\n    <frame>\n      <page className=\"page\">\n        <actionBar title=\"Home\" />\n        <stackLayout>\n          <label>Hello NativeScript React</label>\n        </stackLayout>\n      </page>\n    </frame>\n  );\n}\n",
+            )?
+        }
+        "svelte" => {
+            let pkg = "{\n  \"name\": $qname,\n  \"main\": \"src/app.ts\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@nativescript/core\": \"~9.0.0\",\n    \"svelte\": \"~4.2.0\",\n    \"svelte-native\": \"~1.0.0\"$vision_dep\n  },\n  \"devDependencies\": {\n    \"@nativescript/webpack\": \"~5.0.0\",\n    \"typescript\": \"~5.8.0\"\n  }\n}\n"
+            ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "package.json"), pkg)?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "tsconfig.json"),
+                "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"esnext\",\n    \"moduleResolution\": \"node\",\n    \"strict\": true\n  }\n}\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app.ts"),
+                "import { svelteNativeNoFrame } from 'svelte-native';\nimport App from './App.svelte';\n\nsvelteNativeNoFrame(App, {});\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/App.svelte"),
+                "<frame>\n  <page class=\"page\">\n    <actionBar title=\"Home\" />\n    <stackLayout>\n      <label text=\"Hello NativeScript Svelte\" />\n    </stackLayout>\n  </page>\n</frame>\n",
+            )?
+        }
+        "solid" => {
+            let pkg = "{\n  \"name\": $qname,\n  \"main\": \"src/app.ts\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@nativescript/core\": \"~9.0.0\",\n    \"@nativescript-community/solid-js\": \"~1.0.0\",\n    \"solid-js\": \"~1.9.0\"$vision_dep\n  },\n  \"devDependencies\": {\n    \"@nativescript/webpack\": \"~5.0.0\",\n    \"typescript\": \"~5.8.0\"\n  }\n}\n"
+            ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "package.json"), pkg)?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "tsconfig.json"),
+                "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"esnext\",\n    \"jsx\": \"preserve\",\n    \"moduleResolution\": \"node\",\n    \"strict\": true\n  }\n}\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app.ts"),
+                "import { render } from '@nativescript-community/solid-js';\nimport { Application } from '@nativescript/core';\nimport App from './App';\n\nApplication.run({ create: () => render(() => <App />) });\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/App.tsx"),
+                "export default function App() {\n  return (\n    <frame>\n      <page class=\"page\">\n        <actionbar title=\"Home\" />\n        <stacklayout>\n          <label text=\"Hello NativeScript Solid\" />\n        </stacklayout>\n      </page>\n    </frame>\n  );\n}\n",
+            )?
+        }
+        "ts" => {
+            let pkg = "{\n  \"name\": $qname,\n  \"main\": \"src/app.ts\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@nativescript/core\": \"~9.0.0\"$vision_dep\n  },\n  \"devDependencies\": {\n    \"@nativescript/webpack\": \"~5.0.0\",\n    \"typescript\": \"~5.8.0\"\n  }\n}\n"
+            ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "package.json"), pkg)?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "tsconfig.json"),
+                "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"esnext\",\n    \"moduleResolution\": \"node\",\n    \"strict\": true\n  },\n  \"include\": [\"src\"]\n}\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "references.d.ts"),
+                "/// <reference path=\"./node_modules/@nativescript/types/index.d.ts\" />\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app.ts"),
+                "import { Application } from '@nativescript/core';\n\nApplication.run({ moduleName: 'app-root' });\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app-root.xml"),
+                "<Frame defaultPage=\"main-page\" />\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/main-page.xml"),
+                "<Page xmlns=\"http://schemas.nativescript.org/tns.xsd\" navigatingTo=\"onNavigatingTo\" class=\"page\">\n  <ActionBar title=\"Home\" />\n  <StackLayout>\n    <Label text=\"Hello NativeScript TypeScript\" />\n  </StackLayout>\n</Page>\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/main-page.ts"),
+                "import { EventData, Page } from '@nativescript/core';\n\nexport function onNavigatingTo(args: EventData) {\n  const page = args.object as Page;\n  page.bindingContext = {};\n}\n",
+            )?
+        }
+        _ => {
+            let pkg = "{\n  \"name\": $qname,\n  \"main\": \"src/app.js\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@nativescript/core\": \"~9.0.0\"$vision_dep\n  },\n  \"devDependencies\": {\n    \"@nativescript/webpack\": \"~5.0.0\"\n  }\n}\n"
+            ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "package.json"), pkg)?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "jsconfig.json"),
+                "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"esnext\",\n    \"moduleResolution\": \"node\"\n  }\n}\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app.js"),
+                "import { Application } from '@nativescript/core';\n\nApplication.run({ moduleName: 'app-root' });\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app-root.xml"),
+                "<Frame defaultPage=\"main-page\" />\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/main-page.xml"),
+                "<Page xmlns=\"http://schemas.nativescript.org/tns.xsd\" navigatingTo=\"onNavigatingTo\" class=\"page\">\n  <ActionBar title=\"Home\" />\n  <StackLayout>\n    <Label text=\"Hello NativeScript JavaScript\" />\n  </StackLayout>\n</Page>\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/main-page.js"),
+                "export function onNavigatingTo(args) {\n  const page = args.object;\n  page.bindingContext = {};\n}\n",
+            )?
+        }
+    }
+}
+
+priv const VITEST_ANDROID_NETWORK_SECURITY_XML: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!-- Allows the test runner's cleartext ws:// connection to the host machine\n     (emulator loopback alias and adb-reverse loopback only). -->\n<network-security-config>\n    <domain-config cleartextTrafficPermitted=\"true\">\n        <domain includeSubdomains=\"true\">localhost</domain>\n        <domain includeSubdomains=\"true\">127.0.0.1</domain>\n        <domain includeSubdomains=\"true\">10.0.2.2</domain>\n    </domain-config>\n</network-security-config>\n"
+
+priv fn json_f64_field(obj: std.json.Value, key: str, fallback: f64) -> f64 {
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    let owned = v.to_owned()
+    match owned {
+        .Number { value } => (try std.num.parse_f64(value.text)).ok() ?? fallback
+        .Str { value } => (try std.num.parse_f64(value)).ok() ?? fallback
+        _ => fallback
+    }
+}
+
 priv fn process_image_def_array(
     defs_val: std.json.Value,
+    platform_key: str,
+    section_key: str,
     platform_res_dir: str,
-    source_image: str,
-    background: Option<str>,
+    source_img: view image.Image,
+    explicit_bg: Option<ns.platforms.images.Rgba>,
+    mut ios_sets: Map<str, Vec<ns.platforms.images.IosAssetEntry>>,
     mut created: Vec<str>,
 ) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let is_ios = platform_key == "ios"
+    let default_bg = if section_key == "splashCenterImages" {
+        ns.platforms.images.Rgba { r: 0, g: 0, b: 0, a: 0 }
+    } else {
+        explicit_bg ?? ns.platforms.images.Rgba { r: 255, g: 255, b: 255, a: 255 }
+    }
+
     match defs_val {
         .List { items } => {
             for i in 0..items.len() {
@@ -152,15 +512,79 @@ priv fn process_image_def_array(
                             default_color = dc.to_owned().as_str() ?? default_color
                         }
                     }
-                    let color_val = match background {
-                        .Some(bg) if !bg.trim().is_empty() => bg.trim()
-                        _ => default_color
+                    let color_val = match explicit_bg {
+                        .Some(bg) => format_hex_rgb(bg)
+                        .None => default_color
                     }
                     ns.fs.write_text_atomic(target_path, render_android_color_xml(color_name, color_val))?
                     created.push(target_path)
-                } else if ns.fs.is_file(source_image) {
-                    ns.fs.copy_file_ensured(source_image, target_path)?
+                } else {
+                    let w_pt = json_f64_field(item, "width", 0.0)
+                    let h_pt = json_f64_field(item, "height", 0.0)
+                    if w_pt <= 0.0 || h_pt <= 0.0 {
+                        continue
+                    }
+                    let scale_str = match item.get_view("scale") {
+                        .Some(v) => v.to_owned().as_str() ?? "1x"
+                        .None => "1x"
+                    }
+                    let scale_factor = ns.platforms.images.parse_scale_factor(scale_str)
+                    let resize_op = match item.get_view("resizeOperation") {
+                        .Some(v) => v.to_owned().as_str() ?? "overlayWith"
+                        .None => "overlayWith"
+                    }
+                    let allow_rgba = match item.get_view("rgba") {
+                        .Some(v) => v.to_owned().as_bool() ?? true
+                        .None => true
+                    }
+                    let out_w = if is_ios {
+                        ns.platforms.images.round_pos_u32(w_pt * scale_factor)
+                    } else {
+                        ns.platforms.images.round_pos_u32(w_pt)
+                    }
+                    let out_h = if is_ios {
+                        ns.platforms.images.round_pos_u32(h_pt * scale_factor)
+                    } else {
+                        ns.platforms.images.round_pos_u32(h_pt)
+                    }
+                    let opaque_rgb = !allow_rgba || (is_ios && section_key == "icons")
+                    let bg_for_entry = if opaque_rgb {
+                        explicit_bg ?? ns.platforms.images.Rgba { r: 255, g: 255, b: 255, a: 255 }
+                    } else {
+                        default_bg
+                    }
+                    let rendered = ns.platforms.images.render_resource_image(
+                        source_img,
+                        out_w,
+                        out_h,
+                        resize_op,
+                        scale_factor,
+                        bg_for_entry,
+                        opaque_rgb,
+                    )?
+                    let encoded = ns.platforms.images.encode_image_for_path(
+                        rendered,
+                        target_path,
+                        bg_for_entry,
+                        92u32,
+                    )?
+                    ns.fs.write_bytes_atomic(target_path, encoded)?
                     created.push(target_path)
+
+                    if is_ios && dir_rel.starts_with("Assets.xcassets/") {
+                        let existing: Vec<ns.platforms.images.IosAssetEntry> = match ios_sets.get_view(dir_rel) {
+                            .Some(ev) => ev.to_owned()
+                            .None => []
+                        }
+                        existing.push(ns.platforms.images.IosAssetEntry {
+                            filename: filename.clone(),
+                            width_pt: w_pt,
+                            height_pt: h_pt,
+                            scale: scale_str.clone(),
+                            is_app_icon: dir_rel.ends_with(".appiconset"),
+                        })
+                        ios_sets.insert(dir_rel.clone(), existing)
+                    }
                 }
             }
         }
@@ -168,13 +592,29 @@ priv fn process_image_def_array(
     }
 }
 
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'A' + (v - 10u8) }
+}
+
+priv fn format_hex_rgb(c: ns.platforms.images.Rgba) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('#')
+    b.push_byte(hex_digit(c.r >> 4))
+    b.push_byte(hex_digit(c.r & 15u8))
+    b.push_byte(hex_digit(c.g >> 4))
+    b.push_byte(hex_digit(c.g & 15u8))
+    b.push_byte(hex_digit(c.b >> 4))
+    b.push_byte(hex_digit(c.b & 15u8))
+    b.to_str() ?? "#FFFFFF"
+}
+
 priv fn process_platform_image_defs(
     root: std.json.Value,
     platform_key: str,
     platform_res_dir: str,
     kind: ns.core.ports.ResourceKind,
-    source_image: str,
-    background: Option<str>,
+    source_img: view image.Image,
+    explicit_bg: Option<ns.platforms.images.Rgba>,
     mut created: Vec<str>,
 ) needs { std.sys.Fs } fails { ns.core.error.CliError } {
     let .Some(pv) = root.get_view(platform_key) else { return }
@@ -183,9 +623,32 @@ priv fn process_platform_image_defs(
         .Icons => ["icons"]
         .Splashes => ["splashBackgrounds", "splashCenterImages"]
     }
+    let ios_sets: Map<str, Vec<ns.platforms.images.IosAssetEntry>> = Map.new()
     for sec_key in section_keys {
         if pobj.get_view(sec_key) is .Some(sv) {
-            process_image_def_array(sv.to_owned(), platform_res_dir, source_image, background, mut created)?
+            process_image_def_array(
+                sv.to_owned(),
+                platform_key,
+                sec_key,
+                platform_res_dir,
+                source_img,
+                explicit_bg,
+                mut ios_sets,
+                mut created,
+            )?
+        }
+    }
+    if platform_key == "ios" {
+        for dir_rel in ios_sets.keys() {
+            if ios_sets.get_view(dir_rel) is .Some(entries_view) {
+                let contents = ns.platforms.images.render_ios_contents_json(
+                    entries_view.to_owned(),
+                    dir_rel.ends_with(".appiconset"),
+                )
+                let contents_path = ns.fs.join_path3(platform_res_dir, dir_rel, "Contents.json")
+                ns.fs.write_text_atomic(contents_path, contents)?
+                created.push(contents_path)
+            }
         }
     }
 }
@@ -307,21 +770,35 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
         let escaped_app_id = ns.core.escape_single_quoted_js(app_id)
         ns.fs.ensure_dir(project_dir)?
 
-        // If `template` points to a local directory, copy it directly; otherwise write clean starter files.
+        // Template resolution order: local directory -> local .tgz/.tar.gz -> npm pack -> framework-tailored scaffold.
         if ns.fs.is_dir(req.template) {
             let _ = ns.fs.copy_dir_recursive(req.template, project_dir)?
+        } else if is_tarball_path(req.template) && ns.fs.is_file(req.template) {
+            let raw_tgz = ns.fs.read_bytes_cli(req.template)?
+            let _ = ns.platforms.archive.extract_tgz_strip_top(raw_tgz.view_of(), project_dir)?
+            substitute_project_identity(project_dir, safe_name, escaped_app_id)?
         } else {
-            let pkg_json = "{\n  \"name\": ${std.json.encode(safe_name)},\n  \"main\": \"src/app.ts\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@nativescript/core\": \"~9.0.0\"\n  },\n  \"devDependencies\": {\n    \"@nativescript/webpack\": \"~5.0.0\",\n    \"typescript\": \"~5.8.0\"\n  }\n}\n"
-            ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "package.json"), pkg_json)?
-
-            let ns_cfg = "import { NativeScriptConfig } from '@nativescript/core';\n\nexport default {\n  id: '$escaped_app_id',\n  appPath: 'src',\n  appResourcesPath: 'App_Resources',\n  android: {\n    v8Flags: '--expose_gc',\n    markingMode: 'none',\n  },\n} as NativeScriptConfig;\n"
-            ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "nativescript.config.ts"), ns_cfg)?
-            ns.fs.write_text_atomic(
-                ns.fs.join_path(project_dir, "src/app.ts"),
-                "import { Application } from '@nativescript/core';\n\nApplication.run({ moduleName: 'app-root' });\n",
-            )?
-            ns.fs.ensure_dir(ns.fs.join_path(project_dir, "App_Resources/Android/src/main/res"))?
-            ns.fs.ensure_dir(ns.fs.join_path(project_dir, "App_Resources/iOS"))?
+            let fetched = if !req.ignore_scripts {
+                try_fetch_and_extract_npm_tarball(TarballFetchSpec {
+                    pkg_spec: template_pkg.clone(),
+                    dest_dir: project_dir.clone(),
+                    base_dir: base_dir.clone(),
+                    tag: safe_name.clone(),
+                    stamp_ms: start_ms,
+                })
+            } else {
+                false
+            }
+            if fetched {
+                substitute_project_identity(project_dir, safe_name, escaped_app_id)?
+            } else {
+                write_framework_scaffold(FrameworkScaffoldSpec {
+                    project_dir: project_dir.clone(),
+                    safe_name: safe_name.clone(),
+                    escaped_app_id: escaped_app_id.clone(),
+                    template_pkg,
+                })?
+            }
         }
 
         let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), .None)?
@@ -356,23 +833,56 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
         let plugin_dir = ns.fs.resolve_contained_descendant(base_dir, safe_name)?
         ns.fs.ensure_dir(plugin_dir)?
 
-        if template is .Some(tpl) && !tpl.trim().is_empty() && ns.fs.is_dir(tpl.trim()) {
-            let _ = ns.fs.copy_dir_recursive(tpl.trim(), plugin_dir)?
+        let stamp_ms = ns.fs.now_ms()
+        let tpl_trimmed = match template {
+            .Some(t) => t.trim()
+            .None => ""
+        }
+        if !tpl_trimmed.is_empty() && ns.fs.is_dir(tpl_trimmed) {
+            let _ = ns.fs.copy_dir_recursive(tpl_trimmed, plugin_dir)?
+        } else if !tpl_trimmed.is_empty() && is_tarball_path(tpl_trimmed) && ns.fs.is_file(tpl_trimmed) {
+            let raw_tgz = ns.fs.read_bytes_cli(tpl_trimmed)?
+            let _ = ns.platforms.archive.extract_tgz_strip_top(raw_tgz.view_of(), plugin_dir)?
+            substitute_project_identity(plugin_dir, safe_name, sanitize_app_id(safe_name, .None))?
         } else {
-            let pkg_json = "{\n  \"name\": ${std.json.encode(safe_name)},\n  \"version\": \"1.0.0\",\n  \"main\": \"index.js\",\n  \"nativescript\": {\n    \"platforms\": {\n      \"android\": \"9.0.0\",\n      \"ios\": \"9.0.0\"\n    }\n  }\n}\n"
-            ns.fs.write_text_atomic(ns.fs.join_path(plugin_dir, "package.json"), pkg_json)?
-            ns.fs.write_text_atomic(
-                ns.fs.join_path(plugin_dir, "platforms/android/include.gradle"),
-                "android {\n}\n",
-            )?
-            ns.fs.write_text_atomic(
-                ns.fs.join_path(plugin_dir, "platforms/ios/Podfile"),
-                "# Add CocoaPods dependencies here\n",
-            )?
-            ns.fs.write_text_atomic(
-                ns.fs.join_path(plugin_dir, "src/index.ts"),
-                "export class PluginCommon {}\n",
-            )?
+            let pkg_spec = if tpl_trimmed.is_empty() { "nativescript-plugin-seed" } else { tpl_trimmed }
+            let fetched = try_fetch_and_extract_npm_tarball(TarballFetchSpec {
+                pkg_spec: pkg_spec.clone(),
+                dest_dir: plugin_dir.clone(),
+                base_dir: base_dir.clone(),
+                tag: safe_name.clone(),
+                stamp_ms,
+            })
+            if fetched {
+                substitute_project_identity(plugin_dir, safe_name, sanitize_app_id(safe_name, .None))?
+            } else {
+                let pkg_json = "{\n  \"name\": ${std.json.encode(safe_name)},\n  \"version\": \"1.0.0\",\n  \"main\": \"src/index.ts\",\n  \"nativescript\": {\n    \"platforms\": {\n      \"android\": \"9.0.0\",\n      \"ios\": \"9.0.0\"\n    }\n  },\n  \"devDependencies\": {\n    \"typescript\": \"~5.8.0\"\n  }\n}\n"
+                ns.fs.write_text_atomic(ns.fs.join_path(plugin_dir, "package.json"), pkg_json)?
+                ns.fs.write_text_atomic(
+                    ns.fs.join_path(plugin_dir, "tsconfig.json"),
+                    "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"esnext\",\n    \"moduleResolution\": \"node\",\n    \"declaration\": true,\n    \"strict\": true\n  },\n  \"include\": [\"src\"]\n}\n",
+                )?
+                ns.fs.write_text_atomic(
+                    ns.fs.join_path(plugin_dir, "platforms/android/include.gradle"),
+                    "android {\n}\n",
+                )?
+                ns.fs.write_text_atomic(
+                    ns.fs.join_path(plugin_dir, "platforms/ios/Podfile"),
+                    "# Add CocoaPods dependencies here\n",
+                )?
+                ns.fs.write_text_atomic(
+                    ns.fs.join_path(plugin_dir, "src/common.ts"),
+                    "import { Observable } from '@nativescript/core';\n\nexport class PluginCommon extends Observable {}\n",
+                )?
+                ns.fs.write_text_atomic(
+                    ns.fs.join_path(plugin_dir, "src/index.ts"),
+                    "export * from './common';\n",
+                )?
+                ns.fs.write_text_atomic(
+                    ns.fs.join_path(plugin_dir, "README.md"),
+                    "# $safe_name\n\nNativeScript plugin scaffold.\n",
+                )?
+            }
         }
 
         ns.core.progress.ProgressSink.emit(.LogLine {
@@ -485,9 +995,23 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
         let android_res = ns.fs.join_path(res_root, "Android/src/main/res")
         let ios_res = ns.fs.join_path(res_root, "iOS")
 
+        if !ns.fs.is_file(source_image) {
+            fail ns.core.error.CliError.new(
+                .Io,
+                "NS_SOURCE_MISSING",
+                "Source image not found: $source_image",
+            )
+        }
+        let src_bytes = ns.fs.read_bytes_cli(source_image)?
+        let source_img = ns.platforms.images.decode_image_bytes(src_bytes.view_of())?
+        let explicit_bg: Option<ns.platforms.images.Rgba> = match background {
+            .Some(bg) if !bg.trim().is_empty() => .Some(ns.platforms.images.parse_css_color(bg.trim())?)
+            _ => .None
+        }
+
         let created: Vec<str> = []
-        process_platform_image_defs(root, "android", android_res, kind, source_image, background, mut created)?
-        process_platform_image_defs(root, "ios", ios_res, kind, source_image, background, mut created)?
+        process_platform_image_defs(root, "android", android_res, kind, source_img, explicit_bg, mut created)?
+        process_platform_image_defs(root, "ios", ios_res, kind, source_img, explicit_bg, mut created)?
 
         let elapsed = ns.fs.now_ms() - start_ms
         ns.core.progress.ProgressSink.emit(.StageDone { stage: "resources-generate", elapsed_ms: elapsed, ok: true })
@@ -578,6 +1102,21 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
                 ns.fs.copy_file_ensured(src, pair.1)?
                 copied.push(pair.1.clone())
             }
+        }
+
+        if framework is .Vitest {
+            let net_sec_dst = ns.fs.join_path3(
+                project_dir,
+                cfg.app_resources_path,
+                "Android/src/main/res/xml/network_security_config.xml",
+            )
+            let net_sec_src = ns.fs.join_path(test_res_dir, "network_security.xml")
+            if ns.fs.is_file(net_sec_src) {
+                ns.fs.copy_file_ensured(net_sec_src, net_sec_dst)?
+            } else {
+                ns.fs.write_text_atomic(net_sec_dst, VITEST_ANDROID_NETWORK_SECURITY_XML)?
+            }
+            copied.push(net_sec_dst)
         }
 
         if !disable_install {

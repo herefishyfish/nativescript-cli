@@ -1,0 +1,79 @@
+namespace ns.platforms.migrate
+
+test "migrate_legacy_ns6_project_backup_dry_run_and_rollback" {
+    provide {
+        std.sys.MemFs(),
+    } {
+        std.sys.Fs.make_dir_all("/legacy")?
+        let orig_pkg = """
+{
+  "name": "legacy-app",
+  "version": "1.0.0",
+  "nativescript": {
+    "id": "org.acme.legacy"
+  },
+  "dependencies": {
+    "tns-core-modules": "~6.5.0",
+    "nativescript-theme-core": "~2.0.0"
+  },
+  "devDependencies": {
+    "tns-android": "6.5.0",
+    "nativescript-dev-webpack": "~1.5.0",
+    "tns-platform-declarations": "~6.5.0"
+  }
+}
+"""
+        std.sys.write_text("/legacy/package.json", orig_pkg)?
+        std.sys.write_text(
+            "/legacy/nsconfig.json",
+            "{\"appPath\":\"app\",\"appResourcesPath\":\"App_Resources\",\"android\":{\"v8Flags\":\"--expose_gc\"}}",
+        )?
+
+        // 1. Dry run reports every migration rule without mutating disk or creating backup.
+        let dry = migrate_project("/legacy", .None, true)?
+        assert dry.dry_run
+        assert dry.backup_dir == .None
+        assert dry.config_migrated
+        assert dry.migrated_packages.len() == 5
+        assert !std.sys.Fs.exists("/legacy/.migration_backup")?
+        assert std.sys.Fs.exists("/legacy/nsconfig.json")?
+        assert !std.sys.Fs.exists("/legacy/nativescript.config.ts")?
+        assert (std.sys.Fs.read_text("/legacy/package.json")?).contains("tns-core-modules")
+
+        // 2. Real migration updates package.json, converts nsconfig.json, and saves .migration_backup/.
+        let rep = migrate_project("/legacy", .None, false)?
+        assert !rep.dry_run
+        assert rep.backup_dir == .Some(ns.fs.join_path("/legacy", BACKUP_DIR_NAME))
+        assert rep.config_migrated
+        assert std.sys.Fs.exists("/legacy/.migration_backup/package.json")?
+        assert std.sys.Fs.exists("/legacy/.migration_backup/nsconfig.json")?
+        assert !std.sys.Fs.exists("/legacy/nsconfig.json")?
+        assert std.sys.Fs.exists("/legacy/nativescript.config.ts")?
+
+        let updated_pkg = std.sys.Fs.read_text("/legacy/package.json")?
+        assert !updated_pkg.contains("tns-core-modules")
+        assert !updated_pkg.contains("tns-android")
+        assert !updated_pkg.contains("nativescript-dev-webpack")
+        assert updated_pkg.contains("\"@nativescript/core\": \"~9.0.0\"")
+        assert updated_pkg.contains("\"@nativescript/android\": \"~9.0.0\"")
+        assert updated_pkg.contains("\"@nativescript/webpack\": \"~5.0.0\"")
+        assert updated_pkg.contains("\"@nativescript/theme\": \"~3.0.0\"")
+        assert updated_pkg.contains("\"@nativescript/types\": \"~9.0.0\"")
+
+        let ts_cfg = std.sys.Fs.read_text("/legacy/nativescript.config.ts")?
+        assert ts_cfg.contains("id: 'org.acme.legacy'")
+        assert ts_cfg.contains("appPath: 'app'")
+
+        // 3. Rollback helper restores original package.json & nsconfig.json and removes nativescript.config.ts.
+        rollback_backup("/legacy", "/legacy/.migration_backup", true)
+        assert (std.sys.Fs.read_text("/legacy/package.json")?).contains("tns-core-modules")
+        assert std.sys.Fs.exists("/legacy/nsconfig.json")?
+        assert !std.sys.Fs.exists("/legacy/nativescript.config.ts")?
+
+        // 4. Invalid package.json fails cleanly before creating .migration_backup/.
+        std.sys.Fs.make_dir_all("/badjson")?
+        std.sys.write_text("/badjson/package.json", "{ not json")?
+        assert (try migrate_project("/badjson", .None, false)).is_err()
+        assert !std.sys.Fs.exists("/badjson/.migration_backup")?
+    }
+}

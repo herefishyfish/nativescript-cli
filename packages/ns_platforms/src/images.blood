@@ -1,0 +1,447 @@
+namespace ns.platforms.images
+
+pub const MAX_CANVAS_PIXELS: u64 = 67_108_864
+
+@derive(Copy, Eq, Show)
+pub struct Rgba {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+@derive(Eq, Show)
+pub struct IosAssetEntry {
+    pub filename: str
+    pub width_pt: f64
+    pub height_pt: f64
+    pub scale: str
+    pub is_app_icon: bool = false
+}
+
+pub fn rgba_to_rgb24(c: Rgba) -> u32 {
+    (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32()
+}
+
+pub fn round_pos_u32(val: f64) -> u32 {
+    if val <= 0.5 {
+        return 1u32
+    }
+    (val + 0.5).to_u64().to_u32()
+}
+
+pub fn clamp_u8_f64(val: f64) -> u8 {
+    if val <= 0.0 {
+        return 0u8
+    }
+    if val >= 255.0 {
+        return 255u8
+    }
+    (val + 0.5).to_u64().to_u8()
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(b - 'a' + 10u8)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(b - 'A' + 10u8)
+    }
+    .None
+}
+
+priv fn parse_hex_pair(s: str, at: u64) -> Option<u8> {
+    let hi = hex_nibble(s.byte(at))?
+    let lo = hex_nibble(s.byte(at + 1))?
+    .Some((hi << 4) | lo)
+}
+
+priv fn parse_rgb_channel(raw: str) -> Option<u8> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    if t.ends_with("%") {
+        let v: view str = t[0..(t.len() - 1)]
+        let pct = (try std.num.parse_f64(v.to_owned().trim())).ok()?
+        return .Some(clamp_u8_f64(pct * 2.55))
+    }
+    let n = (try std.num.parse_u32(t)).ok()?
+    if n > 255u32 {
+        return .None
+    }
+    .Some(n.to_u8())
+}
+
+priv fn parse_alpha_channel(raw: str) -> Option<u8> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    if t.ends_with("%") {
+        let v: view str = t[0..(t.len() - 1)]
+        let pct = (try std.num.parse_f64(v.to_owned().trim())).ok()?
+        return .Some(clamp_u8_f64(pct * 2.55))
+    }
+    let f = (try std.num.parse_f64(t)).ok()?
+    if f < 0.0 || f > 1.0 {
+        return .None
+    }
+    .Some(clamp_u8_f64(f * 255.0))
+}
+
+priv fn named_css_color(lower: str) -> Option<Rgba> {
+    match lower {
+        "transparent" => .Some(Rgba { r: 0, g: 0, b: 0, a: 0 })
+        "white" => .Some(Rgba { r: 255, g: 255, b: 255, a: 255 })
+        "black" => .Some(Rgba { r: 0, g: 0, b: 0, a: 255 })
+        "red" => .Some(Rgba { r: 255, g: 0, b: 0, a: 255 })
+        "green" => .Some(Rgba { r: 0, g: 128, b: 0, a: 255 })
+        "lime" => .Some(Rgba { r: 0, g: 255, b: 0, a: 255 })
+        "blue" => .Some(Rgba { r: 0, g: 0, b: 255, a: 255 })
+        "yellow" => .Some(Rgba { r: 255, g: 255, b: 0, a: 255 })
+        "cyan" | "aqua" => .Some(Rgba { r: 0, g: 255, b: 255, a: 255 })
+        "magenta" | "fuchsia" => .Some(Rgba { r: 255, g: 0, b: 255, a: 255 })
+        "gray" | "grey" => .Some(Rgba { r: 128, g: 128, b: 128, a: 255 })
+        "silver" => .Some(Rgba { r: 192, g: 192, b: 192, a: 255 })
+        "darkgray" | "darkgrey" => .Some(Rgba { r: 169, g: 169, b: 169, a: 255 })
+        "lightgray" | "lightgrey" => .Some(Rgba { r: 211, g: 211, b: 211, a: 255 })
+        "whitesmoke" => .Some(Rgba { r: 245, g: 245, b: 245, a: 255 })
+        "maroon" => .Some(Rgba { r: 128, g: 0, b: 0, a: 255 })
+        "olive" => .Some(Rgba { r: 128, g: 128, b: 0, a: 255 })
+        "teal" => .Some(Rgba { r: 0, g: 128, b: 128, a: 255 })
+        "navy" => .Some(Rgba { r: 0, g: 0, b: 128, a: 255 })
+        "purple" => .Some(Rgba { r: 128, g: 0, b: 128, a: 255 })
+        "orange" => .Some(Rgba { r: 255, g: 165, b: 0, a: 255 })
+        "pink" => .Some(Rgba { r: 255, g: 192, b: 203, a: 255 })
+        "gold" => .Some(Rgba { r: 255, g: 215, b: 0, a: 255 })
+        "indigo" => .Some(Rgba { r: 75, g: 0, b: 130, a: 255 })
+        "violet" => .Some(Rgba { r: 238, g: 130, b: 238, a: 255 })
+        "dodgerblue" => .Some(Rgba { r: 30, g: 144, b: 255, a: 255 })
+        "cornflowerblue" => .Some(Rgba { r: 100, g: 149, b: 237, a: 255 })
+        "royalblue" => .Some(Rgba { r: 65, g: 105, b: 225, a: 255 })
+        "slategray" | "slategrey" => .Some(Rgba { r: 112, g: 128, b: 144, a: 255 })
+        _ => .None
+    }
+}
+
+/// Parses CSS hex (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`), `rgb(...)`, `rgba(...)`, or named colors.
+pub fn parse_css_color(raw: str) -> Rgba fails { ns.core.error.CliError } {
+    let trimmed = raw.trim()
+    let low = std.text.ascii_lower_str(trimmed)
+    if low.starts_with("#") {
+        let len = low.len()
+        if len == 4 || len == 5 {
+            let r_n = hex_nibble(low.byte(1))
+            let g_n = hex_nibble(low.byte(2))
+            let b_n = hex_nibble(low.byte(3))
+            let a_n: Option<u8> = if len == 5 { hex_nibble(low.byte(4)) } else { .Some(15u8) }
+            if r_n is .Some(r) && g_n is .Some(g) && b_n is .Some(b) && a_n is .Some(a) {
+                return Rgba { r: r * 17u8, g: g * 17u8, b: b * 17u8, a: a * 17u8 }
+            }
+        } else if len == 7 || len == 9 {
+            let r_o = parse_hex_pair(low, 1)
+            let g_o = parse_hex_pair(low, 3)
+            let b_o = parse_hex_pair(low, 5)
+            let a_o: Option<u8> = if len == 9 { parse_hex_pair(low, 7) } else { .Some(255u8) }
+            if r_o is .Some(r) && g_o is .Some(g) && b_o is .Some(b) && a_o is .Some(a) {
+                return Rgba { r, g, b, a }
+            }
+        }
+        fail ns.core.error.usage("Invalid hex color '$raw'; expected #RGB, #RGBA, #RRGGBB, or #RRGGBBAA.")
+    }
+    if low.starts_with("rgb(") && low.ends_with(")") {
+        let inner: view str = low[4..(low.len() - 1)]
+        let parts = inner.to_owned().split(",")
+        if parts.len() == 3 {
+            let r_o = parse_rgb_channel(parts[0])
+            let g_o = parse_rgb_channel(parts[1])
+            let b_o = parse_rgb_channel(parts[2])
+            if r_o is .Some(r) && g_o is .Some(g) && b_o is .Some(b) {
+                return Rgba { r, g, b, a: 255u8 }
+            }
+        }
+        fail ns.core.error.usage("Invalid rgb() color '$raw'; expected rgb(r, g, b).")
+    }
+    if low.starts_with("rgba(") && low.ends_with(")") {
+        let inner: view str = low[5..(low.len() - 1)]
+        let parts = inner.to_owned().split(",")
+        if parts.len() == 4 {
+            let r_o = parse_rgb_channel(parts[0])
+            let g_o = parse_rgb_channel(parts[1])
+            let b_o = parse_rgb_channel(parts[2])
+            let a_o = parse_alpha_channel(parts[3])
+            if r_o is .Some(r) && g_o is .Some(g) && b_o is .Some(b) && a_o is .Some(a) {
+                return Rgba { r, g, b, a }
+            }
+        }
+        fail ns.core.error.usage("Invalid rgba() color '$raw'; expected rgba(r, g, b, a).")
+    }
+    match named_css_color(low) {
+        .Some(c) => c
+        .None => fail ns.core.error.usage("Unsupported CSS color '$raw'.")
+    }
+}
+
+pub fn parse_scale_factor(raw: str) -> f64 {
+    let t = std.text.ascii_lower_str(raw.trim())
+    if t.is_empty() {
+        return 1.0
+    }
+    let clean = if t.ends_with("x") {
+        let v: view str = t[0..(t.len() - 1)]
+        v.to_owned()
+    } else {
+        t
+    }
+    match (try std.num.parse_f64(clean.trim())).ok() {
+        .Some(f) if f > 0.0 => f
+        _ => 1.0
+    }
+}
+
+priv fn image_err_to_cli(context: str, err: image.Error) -> ns.core.error.CliError {
+    let msg = match err {
+        .Malformed => "$context: malformed image data"
+        .Unsupported => "$context: unsupported image format or dimensions"
+        .PixelLimit { w, h } => "$context: image dimensions ${w}x${h} exceed pixel limit"
+    }
+    ns.core.error.CliError.new(.Io, "NS_IMAGE_ERROR", msg)
+}
+
+pub fn solid_image(w: u32, h: u32, color: Rgba) -> image.Image fails { ns.core.error.CliError } {
+    if w == 0u32 || h == 0u32 {
+        fail ns.core.error.usage("Image dimensions must be greater than zero.")
+    }
+    let count = w.to_u64() * h.to_u64()
+    if count > MAX_CANVAS_PIXELS {
+        fail ns.core.error.CliError.new(.Io, "NS_IMAGE_ERROR", "Image dimensions ${w}x${h} exceed pixel limit")
+    }
+    let n = count * 4
+    let pixels: Vec<u8> = Vec.filled(n, 0u8)
+    let i: u64 = 0
+    while i < n {
+        pixels[i] = color.r
+        pixels[i + 1] = color.g
+        pixels[i + 2] = color.b
+        pixels[i + 3] = color.a
+        i += 4
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+pub fn decode_image_bytes(bytes: [u8]) -> image.Image fails { ns.core.error.CliError } {
+    try {
+        image.decode(bytes, image.Caps {})?
+    } catch {
+        e => fail image_err_to_cli("Failed to decode source image", e)
+    }
+}
+
+pub fn fit_dimensions(src_w: u32, src_h: u32, box_w: u32, box_h: u32) -> (u32, u32) {
+    if src_w == 0u32 || src_h == 0u32 || box_w == 0u32 || box_h == 0u32 {
+        return (1u32, 1u32)
+    }
+    let scale_x = box_w.to_f64() / src_w.to_f64()
+    let scale_y = box_h.to_f64() / src_h.to_f64()
+    let scale = if scale_x < scale_y { scale_x } else { scale_y }
+    let tw = round_pos_u32(src_w.to_f64() * scale)
+    let th = round_pos_u32(src_h.to_f64() * scale)
+    let clamped_w = if tw > box_w { box_w } else { tw }
+    let clamped_h = if th > box_h { box_h } else { th }
+    (clamped_w, clamped_h)
+}
+
+pub fn resize_aspect_fit(src: view image.Image, box_w: u32, box_h: u32) -> image.Image fails { ns.core.error.CliError } {
+    let (tw, th) = fit_dimensions(src.w, src.h, box_w, box_h)
+    try {
+        image.resize(src, tw, th)?
+    } catch {
+        e => fail image_err_to_cli("Failed to resize image to ${tw}x${th}", e)
+    }
+}
+
+/// Alpha-composites straight RGBA8 `overlay` centered on `canvas` using Porter-Duff source-over.
+pub fn composite_centered(move canvas: image.Image, overlay: view image.Image) -> image.Image {
+    let cw = canvas.w
+    let ch = canvas.h
+    let cw_i = cw.to_i64()
+    let ch_i = ch.to_i64()
+    let ow = overlay.w
+    let oh = overlay.h
+    let ox = (cw_i - ow.to_i64()) / 2
+    let oy = (ch_i - oh.to_i64()) / 2
+    let dst = canvas.pixels
+    let src = overlay.pixels
+
+    let sy: u32 = 0
+    while sy < oh {
+        let dy = oy + sy.to_i64()
+        if dy >= 0 && dy < ch_i {
+            let src_row = sy.to_u64() * ow.to_u64() * 4
+            let dst_row = dy.to_u64() * cw.to_u64() * 4
+            let sx: u32 = 0
+            while sx < ow {
+                let dx = ox + sx.to_i64()
+                if dx >= 0 && dx < cw_i {
+                    let si = src_row + sx.to_u64() * 4
+                    let sa = src[si + 3]
+                    if sa == 0u8 {
+                        sx += 1
+                        continue
+                    }
+                    let di = dst_row + dx.to_u64() * 4
+                    if sa == 255u8 {
+                        dst[di] = src[si]
+                        dst[di + 1] = src[si + 1]
+                        dst[di + 2] = src[si + 2]
+                        dst[di + 3] = 255u8
+                    } else {
+                        let sa_f = sa.to_f64() / 255.0
+                        let da_f = dst[di + 3].to_f64() / 255.0
+                        let inv_sa = 1.0 - sa_f
+                        let out_a = sa_f + da_f * inv_sa
+                        if out_a > 0.0 {
+                            let sr = src[si].to_f64()
+                            let sg = src[si + 1].to_f64()
+                            let sb = src[si + 2].to_f64()
+                            let dr = dst[di].to_f64()
+                            let dg = dst[di + 1].to_f64()
+                            let db = dst[di + 2].to_f64()
+                            dst[di] = clamp_u8_f64((sr * sa_f + dr * da_f * inv_sa) / out_a)
+                            dst[di + 1] = clamp_u8_f64((sg * sa_f + dg * da_f * inv_sa) / out_a)
+                            dst[di + 2] = clamp_u8_f64((sb * sa_f + db * da_f * inv_sa) / out_a)
+                            dst[di + 3] = clamp_u8_f64(out_a * 255.0)
+                        }
+                    }
+                }
+                sx += 1
+            }
+        }
+        sy += 1
+    }
+    image.Image { w: cw, h: ch, pixels: move dst }
+}
+
+/// Renders a single icon or splash image according to NativeScript `image-definitions.json` rules.
+pub fn render_resource_image(
+    src: view image.Image,
+    out_w: u32,
+    out_h: u32,
+    resize_op: str,
+    scale_factor: f64,
+    background: Rgba,
+    opaque_rgb: bool,
+) -> image.Image fails { ns.core.error.CliError } {
+    let op = std.text.ascii_lower_str(resize_op.trim())
+    let composed = if op == "blank" {
+        solid_image(out_w, out_h, background)?
+    } else if op == "outerscale" {
+        let factor = if scale_factor > 1.0 { scale_factor } else { 1.0 }
+        let inner_w = round_pos_u32(out_w.to_f64() / factor)
+        let inner_h = round_pos_u32(out_h.to_f64() / factor)
+        let canvas_bg = if opaque_rgb { background } else { Rgba { r: 0, g: 0, b: 0, a: 0 } }
+        let canvas = solid_image(out_w, out_h, canvas_bg)?
+        let resized = resize_aspect_fit(src, inner_w, inner_h)?
+        composite_centered(move canvas, resized)
+    } else {
+        let canvas = solid_image(out_w, out_h, background)?
+        let resized = resize_aspect_fit(src, out_w, out_h)?
+        composite_centered(move canvas, resized)
+    }
+
+    if opaque_rgb {
+        let flat_bg = Rgba { r: background.r, g: background.g, b: background.b, a: 255u8 }
+        try {
+            image.flatten_rgba(composed, rgba_to_rgb24(flat_bg))?
+        } catch {
+            e => fail image_err_to_cli("Failed to flatten image alpha", e)
+        }
+    } else {
+        composed
+    }
+}
+
+pub fn encode_image_for_path(
+    img: image.Image,
+    target_path: str,
+    background: Rgba,
+    jpeg_quality: u32,
+) -> Vec<u8> fails { ns.core.error.CliError } {
+    let low = std.text.ascii_lower_str(target_path)
+    if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        let flat = try {
+            image.flatten_rgba(img, rgba_to_rgb24(background))?
+        } catch {
+            e => fail image_err_to_cli("Failed to flatten JPEG image", e)
+        }
+        try {
+            image.jpeg_encode(flat, jpeg_quality)?
+        } catch {
+            e => fail image_err_to_cli("Failed to encode JPEG $target_path", e)
+        }
+    } else {
+        try {
+            image.png_encode(img)?
+        } catch {
+            e => fail image_err_to_cli("Failed to encode PNG $target_path", e)
+        }
+    }
+}
+
+priv fn format_pt_dim(v: f64) -> str {
+    let rounded = (v + 0.5).to_u64()
+    let diff = v - rounded.to_f64()
+    let abs_diff = if diff < 0.0 { -diff } else { diff }
+    if abs_diff < 0.001 {
+        "$rounded"
+    } else {
+        let tenths = (v * 10.0 + 0.5).to_u64()
+        "${tenths / 10}.${tenths % 10}"
+    }
+}
+
+priv fn appicon_idiom(w_pt: f64) -> str {
+    let r = (w_pt + 0.5).to_u64()
+    if r == 1024 {
+        "ios-marketing"
+    } else if r == 76 || r == 83 || r == 84 {
+        "ipad"
+    } else {
+        "iphone"
+    }
+}
+
+/// Generates Xcode `Assets.xcassets/AppIcon.appiconset/Contents.json` or `.imageset/Contents.json`.
+pub fn render_ios_contents_json(entries: Vec<IosAssetEntry>, is_app_icon_set: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("images")
+    w.begin_array()
+    for e in entries {
+        w.begin_object()
+        w.field_str("filename", e.filename)
+        if is_app_icon_set {
+            let dim = format_pt_dim(e.width_pt)
+            let dim_h = format_pt_dim(e.height_pt)
+            w.field_str("idiom", appicon_idiom(e.width_pt))
+            w.field_str("size", "${dim}x$dim_h")
+        } else {
+            w.field_str("idiom", "universal")
+        }
+        w.field_str("scale", e.scale)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("info")
+    w.begin_object()
+    w.field_str("author", "nativescript-cli")
+    w.field_u64("version", 1)
+    w.end_object()
+    w.end_object()
+    let raw = w.finish()
+    (try std.json.format_pretty(raw)).ok() ?? raw
+}

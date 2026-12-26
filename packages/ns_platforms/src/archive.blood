@@ -1,0 +1,281 @@
+namespace ns.platforms.archive
+
+pub const DEFAULT_MAX_TAR_BYTES: u64 = 268_435_456
+
+@derive(Eq, Show)
+pub struct ExtractReport {
+    pub files_written: u64 = 0
+    pub dirs_created: u64 = 0
+    pub entries_skipped: u64 = 0
+    pub rejected_paths: Vec<str> = []
+}
+
+priv fn has_control_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < 32u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_unsafe_raw_archive_path(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || has_control_byte(trimmed) {
+        return true
+    }
+    let first = trimmed.byte(0)
+    if first == '/' || first == '\\' {
+        return true
+    }
+    if trimmed.len() >= 2 {
+        let is_alpha = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
+        if is_alpha && trimmed.byte(1) == ':' {
+            return true
+        }
+    }
+    let norm = ns.fs.normalize_slashes(trimmed)
+    let parts = norm.split("/")
+    for seg in parts {
+        if seg == ".." || seg.contains(":") {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates raw archive path safety, then optionally strips the leading root segment (e.g. `package/`).
+/// Returns `.None` when a valid entry refers only to the stripped root directory itself.
+pub fn normalize_entry_path(raw: str, strip_top: bool) -> Result<Option<str>, ns.core.error.CliError> {
+    if is_unsafe_raw_archive_path(raw) {
+        return .Err(ns.core.error.CliError.new(
+            .Usage,
+            "NS_PATH_ESCAPE",
+            "Rejected unsafe archive entry path: '$raw'",
+        ))
+    }
+    let norm = ns.fs.normalize_slashes(raw.trim())
+    let raw_parts = norm.split("/")
+    let clean: Vec<str> = []
+    for seg in raw_parts {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        clean.push(seg.clone())
+    }
+    if clean.is_empty() {
+        return .Ok(.None)
+    }
+    if strip_top {
+        if clean.len() <= 1 {
+            return .Ok(.None)
+        }
+        let stripped: Vec<str> = []
+        for i in 1..clean.len() {
+            stripped.push(clean[i].clone())
+        }
+        .Ok(.Some(std.text.join(stripped, "/")))
+    } else {
+        .Ok(.Some(std.text.join(clean, "/")))
+    }
+}
+
+priv fn gzip_err_to_cli(e: std.compress.gzip.Error) -> ns.core.error.CliError {
+    let msg = match e {
+        .BadMagic => "Archive is not valid gzip data"
+        .Corrupt => "Archive gzip stream is corrupt"
+        .Truncated => "Archive gzip stream is truncated"
+        .ChecksumMismatch => "Archive gzip CRC checksum mismatch"
+        .OutputTooLarge => "Archive decompressed size exceeds safety limit"
+    }
+    ns.core.error.CliError.new(.Io, "NS_ARCHIVE_INVALID", msg)
+}
+
+priv fn tar_err_to_cli(e: tar.Error) -> ns.core.error.CliError {
+    match e {
+        .PathRejected { at, .. } => ns.core.error.CliError.new(
+            .Usage,
+            "NS_PATH_ESCAPE",
+            "Rejected unsafe tar entry path at byte offset $at",
+        )
+        .LinkRejected { at, .. } => ns.core.error.CliError.new(
+            .Usage,
+            "NS_PATH_ESCAPE",
+            "Rejected unsafe tar link target at byte offset $at",
+        )
+        .TooLarge { at, len, cap, .. } => ns.core.error.CliError.new(
+            .Io,
+            "NS_ARCHIVE_INVALID",
+            "Tar entry exceeds safety limit at byte offset $at ($len > $cap)",
+        )
+        other => ns.core.error.CliError.new(
+            .Io,
+            "NS_ARCHIVE_INVALID",
+            "Invalid tar archive: ${std.text.show(other)}",
+        )
+    }
+}
+
+priv fn cleanup_written_files(paths: Vec<str>) needs { std.sys.Fs } {
+    for p in paths {
+        let _ = (try std.sys.Fs.remove(p)).ok()
+    }
+}
+
+/// Decompresses a `.tgz`/`.tar.gz` archive and extracts regular files & directories safely into `dest_dir`.
+/// Uses `tar.Options.extract()`, skips symlinks & hardlinks, enforces `ns.fs.resolve_contained_descendant`
+/// on every entry, writes atomically via `ns.fs.write_bytes_atomic`, and removes files written during
+/// a failed extraction so path-rejection failures never leave partial output behind.
+pub fn extract_tgz_to_dir(
+    tgz_bytes: [u8],
+    dest_dir: str,
+    strip_top: bool,
+    max_bytes: u64,
+) -> ExtractReport needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let tar_bytes = try {
+        std.compress.gzip.decompress(tgz_bytes, max_bytes)?
+    } catch {
+        e => fail gzip_err_to_cli(e)
+    }
+
+    ns.fs.ensure_dir(dest_dir)?
+
+    let reader = tar.Reader.with_options(tar.Options.extract())
+    reader.push(tar_bytes.view_of())
+    reader.finish()
+
+    let report = ExtractReport {}
+    let written_files: Vec<str> = []
+    let cur_target: Option<str> = .None
+    let cur_buf: Vec<u8> = []
+    let total_written: u64 = 0
+
+    loop {
+        let step = try {
+            reader.next()?
+        } catch {
+            e => {
+                cleanup_written_files(written_files)
+                fail tar_err_to_cli(e)
+            }
+        }
+        match step {
+            .Entry { header } => {
+                cur_target = .None
+                cur_buf = []
+                match header.kind {
+                    .Symlink | .Hardlink => {
+                        report.entries_skipped += 1
+                        report.rejected_paths.push(header.path.clone())
+                    }
+                    .Directory => {
+                        let norm_res = normalize_entry_path(header.path, strip_top)
+                        match norm_res {
+                            .Err(err) => {
+                                cleanup_written_files(written_files)
+                                fail err
+                            }
+                            .Ok(.None) => {}
+                            .Ok(.Some(rel)) => {
+                                let target_res = try ns.fs.resolve_contained_descendant(dest_dir, rel)
+                                match target_res {
+                                    .Err(err) => {
+                                        cleanup_written_files(written_files)
+                                        fail err
+                                    }
+                                    .Ok(target) => {
+                                        ns.fs.ensure_dir(target)?
+                                        report.dirs_created += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Regular => {
+                        if header.size > max_bytes || total_written > max_bytes - header.size {
+                            cleanup_written_files(written_files)
+                            fail ns.core.error.CliError.new(
+                                .Io,
+                                "NS_ARCHIVE_INVALID",
+                                "Extracted archive contents exceed safety byte limit",
+                            )
+                        }
+                        let norm_res = normalize_entry_path(header.path, strip_top)
+                        match norm_res {
+                            .Err(err) => {
+                                cleanup_written_files(written_files)
+                                fail err
+                            }
+                            .Ok(.None) => {
+                                report.entries_skipped += 1
+                            }
+                            .Ok(.Some(rel)) => {
+                                let target_res = try ns.fs.resolve_contained_descendant(dest_dir, rel)
+                                match target_res {
+                                    .Err(err) => {
+                                        cleanup_written_files(written_files)
+                                        fail err
+                                    }
+                                    .Ok(target) => {
+                                        cur_target = .Some(target)
+                                        cur_buf = Vec.with_capacity_u8(header.size)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Data { at, len } => {
+                if cur_target is .Some(_) && len > 0 {
+                    let bv = reader.buffer()
+                    cur_buf.push_bytes(bv[at..(at + len)])
+                }
+            }
+            .EntryEnd => {
+                if cur_target is .Some(target) {
+                    let out_bytes = move cur_buf
+                    total_written += out_bytes.len()
+                    cur_buf = []
+                    let wr = try ns.fs.write_bytes_atomic(target, out_bytes)
+                    match wr {
+                        .Ok(()) => {
+                            written_files.push(target.clone())
+                            report.files_written += 1
+                        }
+                        .Err(err) => {
+                            cleanup_written_files(written_files)
+                            fail err
+                        }
+                    }
+                    cur_target = .None
+                }
+            }
+            .End => {
+                let end_res = try reader.expect_end()
+                if end_res is .Err(e) {
+                    cleanup_written_files(written_files)
+                    fail tar_err_to_cli(e)
+                }
+                break
+            }
+            .NeedMore => {
+                cleanup_written_files(written_files)
+                fail ns.core.error.CliError.new(
+                    .Io,
+                    "NS_ARCHIVE_INVALID",
+                    "Unexpected end of tar stream while extracting archive",
+                )
+            }
+        }
+    }
+
+    report
+}
+
+pub fn extract_tgz_strip_top(
+    tgz_bytes: [u8],
+    dest_dir: str,
+) -> ExtractReport needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    extract_tgz_to_dir(tgz_bytes, dest_dir, true, DEFAULT_MAX_TAR_BYTES)?
+}

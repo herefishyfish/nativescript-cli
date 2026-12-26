@@ -1,0 +1,91 @@
+namespace ns.platforms.images
+
+priv fn make_test_logo_png() -> Vec<u8> fails { ns.core.error.CliError } {
+    // 64x64 transparent PNG with a 32x32 opaque red square centered in the middle.
+    let canvas = solid_image(64u32, 64u32, Rgba { r: 0, g: 0, b: 0, a: 0 })?
+    let badge = solid_image(32u32, 32u32, Rgba { r: 220, g: 40, b: 60, a: 255 })?
+    let composed = composite_centered(move canvas, badge)
+    encode_image_for_path(composed, "logo.png", Rgba { r: 255, g: 255, b: 255, a: 255 }, 92u32)?
+}
+
+priv fn pixel_at(img: view image.Image, x: u32, y: u32) -> Rgba {
+    let idx = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+    Rgba {
+        r: img.pixels[idx],
+        g: img.pixels[idx + 1],
+        b: img.pixels[idx + 2],
+        a: img.pixels[idx + 3],
+    }
+}
+
+test "images_parse_css_colors" {
+    assert parse_css_color("#0F8")? == Rgba { r: 0, g: 255, b: 136, a: 255 }
+    assert parse_css_color("#0F88")? == Rgba { r: 0, g: 255, b: 136, a: 136 }
+    assert parse_css_color("#1E90FF")? == Rgba { r: 30, g: 144, b: 255, a: 255 }
+    assert parse_css_color("#1e90ff80")? == Rgba { r: 30, g: 144, b: 255, a: 128 }
+    assert parse_css_color("rgb(12, 34, 56)")? == Rgba { r: 12, g: 34, b: 56, a: 255 }
+    assert parse_css_color("rgba(12, 34, 56, 0.5)")? == Rgba { r: 12, g: 34, b: 56, a: 128 }
+    assert parse_css_color("dodgerblue")? == Rgba { r: 30, g: 144, b: 255, a: 255 }
+    assert parse_css_color("transparent")? == Rgba { r: 0, g: 0, b: 0, a: 0 }
+    assert (try parse_css_color("#12345")).is_err()
+    assert (try parse_css_color("not-a-color")).is_err()
+    assert (try parse_css_color("rgb(300, 0, 0)")).is_err()
+}
+
+test "images_generate_icon_splash_resize_outer_scale_and_flatten" {
+    let png_bytes = make_test_logo_png()?
+    let src = decode_image_bytes(png_bytes.view_of())?
+    assert src.w == 64u32
+    assert src.h == 64u32
+
+    let bg = parse_css_color("#1E90FF")?
+
+    // 1. Standard overlay icons at exact target dimensions (36x36, 48x48, 192x192) flattened to opaque.
+    let sizes: Vec<u32> = [36u32, 48u32, 192u32]
+    for sz in sizes {
+        let icon = render_resource_image(src, sz, sz, "overlayWith", 1.0, bg, true)?
+        let out_bytes = encode_image_for_path(icon, "icon.png", bg, 92u32)?
+        let decoded = decode_image_bytes(out_bytes.view_of())?
+        assert decoded.w == sz
+        assert decoded.h == sz
+        // Corner pixel shows the flattened background color (#1E90FF, alpha 255).
+        assert pixel_at(decoded, 0u32, 0u32) == Rgba { r: 30, g: 144, b: 255, a: 255 }
+        // Center pixel shows the red logo badge.
+        let mid = pixel_at(decoded, sz / 2u32, sz / 2u32)
+        assert mid.r > 200u8
+        assert mid.g < 60u8
+        assert mid.a == 255u8
+    }
+
+    // 2. Android adaptive foreground outerScale (108x108 at 1.5x keeps transparent outer padding).
+    let fg = render_resource_image(src, 108u32, 108u32, "outerScale", 1.5, bg, false)?
+    let fg_bytes = encode_image_for_path(fg, "ic_launcher_foreground.png", bg, 92u32)?
+    let fg_dec = decode_image_bytes(fg_bytes.view_of())?
+    assert fg_dec.w == 108u32
+    assert fg_dec.h == 108u32
+    assert pixel_at(fg_dec, 0u32, 0u32).a == 0u8
+    assert pixel_at(fg_dec, 54u32, 54u32).r > 200u8
+
+    // 3. Splash blank canvas + JPEG encoding.
+    let splash_bg = render_resource_image(src, 96u32, 128u32, "blank", 1.0, bg, true)?
+    let jpg_bytes = encode_image_for_path(splash_bg, "splash.jpg", bg, 90u32)?
+    let jpg_dec = decode_image_bytes(jpg_bytes.view_of())?
+    assert jpg_dec.w == 96u32
+    assert jpg_dec.h == 128u32
+    let corner = pixel_at(jpg_dec, 2u32, 2u32)
+    assert corner.r >= 20u8 && corner.r <= 40u8
+    assert corner.b >= 240u8
+
+    // 4. iOS Contents.json generation.
+    let contents = render_ios_contents_json(
+        [
+            IosAssetEntry { filename: "icon-83.5@2x.png", width_pt: 83.5, height_pt: 83.5, scale: "2x", is_app_icon: true },
+            IosAssetEntry { filename: "icon-1024.png", width_pt: 1024.0, height_pt: 1024.0, scale: "1x", is_app_icon: true },
+        ],
+        true,
+    )
+    assert contents.contains("\"size\": \"83.5x83.5\"")
+    assert contents.contains("\"idiom\": \"ipad\"")
+    assert contents.contains("\"idiom\": \"ios-marketing\"")
+    assert contents.contains("\"filename\": \"icon-1024.png\"")
+}

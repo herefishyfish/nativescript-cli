@@ -325,15 +325,23 @@ test "scaffold_generate_resources_update_android_and_init_tests" {
             "[{\"name\":\"vitest\",\"framework\":\"vitest\",\"version\":\"~4.1.10\"},{\"name\":\"@valor/nativescript-websockets\",\"framework\":\"vitest\",\"version\":\"^2.0.3\",\"saveInDependencies\":true}]",
         )?
 
-        // 1. generate_resources
+        // 1. generate_resources with a real 64x64 PNG and exact pixel dimension checks + iOS Contents.json
         std.sys.Fs.make_dir_all("/app")?
-        std.sys.write_text("/app/logo.png", "PNGDATA")?
+        let logo_img = ns.platforms.images.solid_image(64u32, 64u32, ns.platforms.images.Rgba { r: 220, g: 50, b: 50, a: 255 })?
+        let logo_png = ns.platforms.images.encode_image_for_path(logo_img, "/app/logo.png", ns.platforms.images.Rgba { r: 255, g: 255, b: 255, a: 255 }, 92u32)?
+        std.sys.Fs.write("/app/logo.png", logo_png)?
         let generated = ns.core.ports.ScaffoldService.generate_resources("/app", .Icons, "/app/logo.png", .Some("#1E90FF"))?
-        assert generated.len() == 3
+        assert generated.len() == 4
         let color_xml = std.sys.Fs.read_text("/app/App_Resources/Android/src/main/res/values/ic_launcher_background.xml")?
         assert color_xml.contains("#1E90FF")
-        assert std.sys.Fs.exists("/app/App_Resources/Android/src/main/res/mipmap-hdpi/ic_launcher.png")?
-        assert std.sys.Fs.exists("/app/App_Resources/iOS/Assets.xcassets/AppIcon.appiconset/icon-60.png")?
+        let and_bytes = std.sys.Fs.read("/app/App_Resources/Android/src/main/res/mipmap-hdpi/ic_launcher.png")?
+        let and_dec = ns.platforms.images.decode_image_bytes(and_bytes.view_of())?
+        assert and_dec.w == 72u32 && and_dec.h == 72u32
+        let ios_bytes = std.sys.Fs.read("/app/App_Resources/iOS/Assets.xcassets/AppIcon.appiconset/icon-60.png")?
+        let ios_dec = ns.platforms.images.decode_image_bytes(ios_bytes.view_of())?
+        assert ios_dec.w == 60u32 && ios_dec.h == 60u32
+        let contents_json = std.sys.Fs.read_text("/app/App_Resources/iOS/Assets.xcassets/AppIcon.appiconset/Contents.json")?
+        assert contents_json.contains("icon-60.png")
 
         // 2. update_android_resources (legacy layout -> src/main/res)
         std.sys.Fs.make_dir_all("/legacy/App_Resources/Android/drawable-hdpi")?
@@ -344,13 +352,59 @@ test "scaffold_generate_resources_update_android_and_init_tests" {
         assert std.sys.Fs.exists("/legacy/App_Resources/Android/src/main/res/drawable-hdpi/icon.png")?
         assert std.sys.Fs.exists("/legacy/App_Resources/Android/src/main/AndroidManifest.xml")?
 
-        // 3. init_tests (vitest + TS)
+        // 3. init_tests (vitest + TS) also installs Android loopback network_security_config.xml
         std.sys.write_text("/app/tsconfig.json", "{}")?
         let test_files = ns.core.ports.ScaffoldService.init_tests("/app", .Vitest, false)?
-        assert test_files.len() == 4
+        assert test_files.len() == 5
         assert std.sys.Fs.exists("/app/vitest.config.mts")?
         assert std.sys.Fs.exists("/app/src/tests/example.ts")?
+        let net_xml = std.sys.Fs.read_text("/app/App_Resources/Android/src/main/res/xml/network_security_config.xml")?
+        assert net_xml.contains("10.0.2.2")
+        assert net_xml.contains("127.0.0.1")
+        assert net_xml.contains("localhost")
         assert pm_state.with_mutex { mut s => s.dev.contains("vitest@~4.1.10") }
         assert pm_state.with_mutex { mut s => s.prod.contains("@valor/nativescript-websockets@^2.0.3") }
+
+        // 4. framework-tailored offline scaffolds (distinct vue, react, ng, js, vision-vue)
+        let vue_dir = ns.core.ports.ScaffoldService.create_project(ns.core.ports.CreateProjectRequest {
+            name: "vueapp",
+            target_dir: "/tpls",
+            template: "vue",
+            ignore_scripts: true,
+            init_git: false,
+        })?
+        assert std.sys.Fs.exists("$vue_dir/src/components/Home.vue")?
+        assert (std.sys.Fs.read_text("$vue_dir/package.json")?).contains("nativescript-vue")
+
+        let vis_dir = ns.core.ports.ScaffoldService.create_project(ns.core.ports.CreateProjectRequest {
+            name: "visreact",
+            target_dir: "/tpls",
+            template: "vision-react",
+            ignore_scripts: true,
+            init_git: false,
+        })?
+        assert std.sys.Fs.exists("$vis_dir/src/components/MainStack.tsx")?
+        assert std.sys.Fs.exists("$vis_dir/App_Resources/visionOS")?
+        assert (std.sys.Fs.read_text("$vis_dir/package.json")?).contains("@nativescript/visionos")
+
+        let ng_dir = ns.core.ports.ScaffoldService.create_project(ns.core.ports.CreateProjectRequest {
+            name: "ngapp",
+            target_dir: "/tpls",
+            template: "ng",
+            ignore_scripts: true,
+            init_git: false,
+        })?
+        assert std.sys.Fs.exists("$ng_dir/src/app/app.component.ts")?
+        assert (std.sys.Fs.read_text("$ng_dir/package.json")?).contains("@nativescript/angular")
+
+        let js_dir = ns.core.ports.ScaffoldService.create_project(ns.core.ports.CreateProjectRequest {
+            name: "jsapp",
+            target_dir: "/tpls",
+            template: "js",
+            ignore_scripts: true,
+            init_git: false,
+        })?
+        assert std.sys.Fs.exists("$js_dir/src/app.js")?
+        assert !std.sys.Fs.exists("$js_dir/tsconfig.json")?
     }
 }

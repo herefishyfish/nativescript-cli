@@ -227,8 +227,40 @@ priv fn handle_install(
     }
 }
 
-priv fn handle_migrate_or_update(
-    command_id: str,
+priv fn handle_migrate(
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    std.sys.Fs,
+    ns.core.ports.ProjectScanner,
+} fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let dry_run = parsed.flag_bool("dry-run", false)
+    let explicit_ver: Option<str> = match parsed.positional(0) {
+        .Some(v) if !v.trim().is_empty() && v.trim() != "latest" => .Some(v.trim())
+        _ => .None
+    }
+    let rep = ns.platforms.migrate.migrate_project(project_dir, explicit_ver, dry_run)?
+    let count = rep.migrated_packages.len() + rep.updated_packages.len()
+    let summary = if dry_run {
+        "Dry run — would migrate $count package(s) (config migrated: ${rep.config_migrated})."
+    } else if count == 0 && !rep.config_migrated {
+        "Project is already up to date; no legacy packages or nsconfig.json required migration."
+    } else {
+        let bak_note = match rep.backup_dir {
+            .Some(b) => " Backup saved at $b."
+            .None => ""
+        }
+        "Migrated $count package(s) (config migrated: ${rep.config_migrated}).$bak_note"
+    }
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary,
+        data_json: .Some(std.json.encode(rep)),
+    }
+}
+
+priv fn handle_update(
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
 ) -> ns.core.ports.CommandOutcome needs {
@@ -274,13 +306,9 @@ priv fn handle_migrate_or_update(
             )?
         }
     }
-    let verb = if dry_run {
-        if command_id == "migrate" { "Would migrate" } else { "Would update" }
-    } else {
-        if command_id == "migrate" { "Migrated" } else { "Updated" }
-    }
+    let verb = if dry_run { "Would update" } else { "Updated" }
     let dry_s = if dry_run { "true" } else { "false" }
-    let data = "{\"action\":${std.json.encode(command_id)},\"dryRun\":$dry_s,\"targetVersion\":${std.json.encode(target_ver)},\"packages\":${std.json.encode(packages)},\"devPackages\":${std.json.encode(dev_packages)}}"
+    let data = "{\"action\":\"update\",\"dryRun\":$dry_s,\"targetVersion\":${std.json.encode(target_ver)},\"packages\":${std.json.encode(packages)},\"devPackages\":${std.json.encode(dev_packages)}}"
     ns.core.ports.CommandOutcome {
         exit_code: 0,
         summary: "$verb project '${snap.name}' towards $target_ver via ${pm.canonical_name()}.",
@@ -542,7 +570,8 @@ pub fn dispatch(
         "config|get" => handle_config_get(parsed, global)?
         "config|set" => handle_config_set(parsed, global)?
         "install" => handle_install(parsed, global)?
-        "migrate" | "update" => handle_migrate_or_update(command_id, parsed, global)?
+        "migrate" => handle_migrate(parsed, global)?
+        "update" => handle_update(parsed, global)?
         "info" => handle_info(global, use_color)?
         "fonts" => handle_fonts(global, use_color)?
         "generate" => handle_generate(parsed, global)?

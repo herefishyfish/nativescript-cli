@@ -1,0 +1,61 @@
+namespace ns.platforms.archive
+
+priv fn build_tgz_with_files_and_symlink() -> Vec<u8> fails { tar.Error } {
+    let raw_tar: Vec<u8> = []
+    let w = tar.Writer.new()
+    let pkg_data = std.bytes.of_str("{\"name\":\"tpl-demo\",\"version\":\"1.0.0\"}")
+    let app_data = std.bytes.of_str("console.log('hi');\n")
+
+    w.write_entry(tar.Header.dir("package"), [], mut raw_tar)?
+    w.write_entry(tar.Header.file("package/package.json", pkg_data.len()), pkg_data.view_of(), mut raw_tar)?
+    w.write_entry(tar.Header.file("package/src/app.ts", app_data.len()), app_data.view_of(), mut raw_tar)?
+    w.write_entry(tar.Header.symlink("package/link-to-pkg", "package.json"), [], mut raw_tar)?
+    w.finish(mut raw_tar)?
+    std.compress.gzip.compress(raw_tar.view_of())
+}
+
+priv fn build_tgz_with_traversal() -> Vec<u8> fails { tar.Error } {
+    let raw_tar: Vec<u8> = []
+    let w = tar.Writer.with_options(tar.Options.raw())
+    let good = std.bytes.of_str("safe")
+    let evil = std.bytes.of_str("pwned")
+
+    w.write_entry(tar.Header.file("package/good.txt", good.len()), good.view_of(), mut raw_tar)?
+    w.write_entry(tar.Header.file("../escape.txt", evil.len()), evil.view_of(), mut raw_tar)?
+    w.finish(mut raw_tar)?
+    std.compress.gzip.compress(raw_tar.view_of())
+}
+
+test "archive_extract_tgz_strips_top_skips_symlink_and_rejects_traversal" {
+    let good_tgz = build_tgz_with_files_and_symlink()?
+    let evil_tgz = build_tgz_with_traversal()?
+
+    provide {
+        std.sys.MemFs(),
+    } {
+        let rep = extract_tgz_strip_top(good_tgz.view_of(), "/dest/app")?
+        assert rep.files_written == 2
+        assert rep.entries_skipped == 1
+        assert rep.rejected_paths.contains("package/link-to-pkg")
+        assert std.sys.Fs.exists("/dest/app/package.json")?
+        assert std.sys.Fs.exists("/dest/app/src/app.ts")?
+        assert !std.sys.Fs.exists("/dest/app/package")?
+        assert !std.sys.Fs.exists("/dest/app/link-to-pkg")?
+        let pkg_txt = std.sys.Fs.read_text("/dest/app/package.json")?
+        assert pkg_txt.contains("tpl-demo")
+
+        // Archive containing `../escape.txt` must fail closed and leave no partial files or escaped file!
+        let evil_res = try extract_tgz_strip_top(evil_tgz.view_of(), "/dest/evil")
+        assert evil_res.is_err()
+        assert !std.sys.Fs.exists("/dest/escape.txt")?
+        assert !std.sys.Fs.exists("/dest/evil/good.txt")?
+    }
+
+    // Direct normalize_entry_path unit checks for traversal, drive prefixes, and stripping.
+    assert normalize_entry_path("package/src/index.ts", true)? == .Some("src/index.ts")
+    assert normalize_entry_path("package/", true)? == .None
+    assert normalize_entry_path("../escape", true).is_err()
+    assert normalize_entry_path("package/../../escape", true).is_err()
+    assert normalize_entry_path("/etc/passwd", true).is_err()
+    assert normalize_entry_path("C:\\Windows\\system32", true).is_err()
+}

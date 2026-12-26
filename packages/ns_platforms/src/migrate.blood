@@ -1,0 +1,489 @@
+namespace ns.platforms.migrate
+
+pub const BACKUP_DIR_NAME: str = ".migration_backup"
+
+@derive(Copy, Eq, Show)
+pub enum MigrationSection {
+    Preserve
+    Dependencies
+    DevDependencies
+}
+
+@derive(Eq, Show)
+pub struct MigrationRule {
+    pub from_pkg: str
+    pub to_pkg: str
+    pub default_version: str
+    pub section: MigrationSection
+    pub tracks_core_version: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MigratedPackage {
+    pub from: str
+    pub to: str
+    pub version: str
+    pub section: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MigrationReport {
+    @std.Json(rename: "dryRun")
+    pub dry_run: bool = false
+    @std.Json(rename: "backupDir")
+    pub backup_dir: Option<str> = .None
+    @std.Json(rename: "migratedPackages")
+    pub migrated_packages: Vec<MigratedPackage> = []
+    @std.Json(rename: "updatedPackages")
+    pub updated_packages: Vec<MigratedPackage> = []
+    @std.Json(rename: "configMigrated")
+    pub config_migrated: bool = false
+    @std.Json(rename: "configPath")
+    pub config_path: Option<str> = .None
+}
+
+/// Declarative rule table mapping legacy NativeScript 6/7 package names to scoped `@nativescript/*` packages.
+pub fn migration_rules() -> Vec<MigrationRule> {
+    [
+        MigrationRule {
+            from_pkg: "tns-core-modules",
+            to_pkg: "@nativescript/core",
+            default_version: "~9.0.0",
+            section: .Dependencies,
+            tracks_core_version: true,
+        },
+        MigrationRule {
+            from_pkg: "tns-android",
+            to_pkg: "@nativescript/android",
+            default_version: "~9.0.0",
+            section: .DevDependencies,
+            tracks_core_version: true,
+        },
+        MigrationRule {
+            from_pkg: "tns-ios",
+            to_pkg: "@nativescript/ios",
+            default_version: "~9.0.0",
+            section: .DevDependencies,
+            tracks_core_version: true,
+        },
+        MigrationRule {
+            from_pkg: "nativescript-dev-webpack",
+            to_pkg: "@nativescript/webpack",
+            default_version: "~5.0.0",
+            section: .DevDependencies,
+        },
+        MigrationRule {
+            from_pkg: "nativescript-angular",
+            to_pkg: "@nativescript/angular",
+            default_version: "~19.0.0",
+            section: .Dependencies,
+        },
+        MigrationRule {
+            from_pkg: "nativescript-theme-core",
+            to_pkg: "@nativescript/theme",
+            default_version: "~3.0.0",
+            section: .Dependencies,
+        },
+        MigrationRule {
+            from_pkg: "nativescript-unit-test-runner",
+            to_pkg: "@nativescript/unit-test-runner",
+            default_version: "~3.0.0",
+            section: .DevDependencies,
+        },
+        MigrationRule {
+            from_pkg: "tns-platform-declarations",
+            to_pkg: "@nativescript/types",
+            default_version: "~9.0.0",
+            section: .DevDependencies,
+            tracks_core_version: true,
+        },
+    ]
+}
+
+priv fn rule_for_legacy(rules: Vec<MigrationRule>, pkg_name: str) -> Option<MigrationRule> {
+    for r in rules {
+        if r.from_pkg == pkg_name {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_core_tracked_package(pkg_name: str) -> bool {
+    pkg_name == "@nativescript/core"
+        || pkg_name == "@nativescript/android"
+        || pkg_name == "@nativescript/ios"
+        || pkg_name == "@nativescript/visionos"
+        || pkg_name == "@nativescript/tvos"
+        || pkg_name == "@nativescript/types"
+}
+
+priv fn is_bundler_package(pkg_name: str) -> bool {
+    pkg_name == "@nativescript/webpack"
+        || pkg_name == "@nativescript/rspack"
+        || pkg_name == "@nativescript/vite"
+}
+
+priv fn target_version_for(
+    explicit_ver: Option<str>,
+    default_ver: str,
+    tracks_core: bool,
+) -> str {
+    if tracks_core {
+        if explicit_ver is .Some(v) && !v.trim().is_empty() {
+            return v.trim()
+        }
+    }
+    default_ver.clone()
+}
+
+priv fn extract_string_map(root: std.json.Value, section: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let .Some(sv) = root.get_view(section) else { return out }
+    match sv.to_owned() {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = std.buf.get(keys, i).clone()
+                let val_s = std.buf.get(values, i).as_str() ?? ""
+                if !val_s.is_empty() {
+                    out.insert(k, val_s)
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn extract_section_order(root: std.json.Value, section: str) -> Vec<str> {
+    let order: Vec<str> = []
+    let .Some(sv) = root.get_view(section) else { return order }
+    match sv.to_owned() {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                order.push(std.buf.get(keys, i).clone())
+            }
+        }
+        _ => {}
+    }
+    order
+}
+
+priv fn make_json_string_object(entries: Map<str, str>, preferred_order: Vec<str>) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let emitted: Map<str, bool> = Map.new()
+
+    for k in preferred_order {
+        if entries.get_view(k) is .Some(vv) && !emitted.contains(k) {
+            std.buf.push(mut keys, k.clone())
+            std.buf.push(mut values, std.json.Value.Str { value: vv.to_owned() })
+            emitted.insert(k.clone(), true)
+        }
+    }
+    let extra: Vec<str> = []
+    for k in entries.keys() {
+        if !emitted.contains(k) {
+            extra.push(k.clone())
+        }
+    }
+    extra.sort()
+    for k in extra {
+        if entries.get_view(k) is .Some(vv) {
+            std.buf.push(mut keys, k.clone())
+            std.buf.push(mut values, std.json.Value.Str { value: vv.to_owned() })
+        }
+    }
+    std.json.Value.Object { keys, values }
+}
+
+priv fn set_object_field(move obj: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match obj {
+        .Object { keys, values } => {
+            let new_keys: buf<str> = std.buf.new<str>()
+            let new_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let replaced = false
+            for i in 0..keys.len() {
+                let k = std.buf.get(keys, i).clone()
+                let v = std.buf.get(values, i).clone()
+                std.buf.push(mut new_keys, k.clone())
+                if k == key {
+                    std.buf.push(mut new_vals, value.clone())
+                    replaced = true
+                } else {
+                    std.buf.push(mut new_vals, move v)
+                }
+            }
+            if !replaced {
+                std.buf.push(mut new_keys, key.clone())
+                std.buf.push(mut new_vals, value.clone())
+            }
+            std.json.Value.Object { keys: new_keys, values: new_vals }
+        }
+        other => other
+    }
+}
+
+priv fn render_migrated_ns_config(
+    nsconfig_json: std.json.Value,
+    pkg_json: std.json.Value,
+) -> str {
+    let app_id = "org.nativescript.app"
+    if pkg_json.get_view("nativescript") is .Some(nsv) {
+        let ns_obj = nsv.to_owned()
+        if ns_obj.get_view("id") is .Some(idv) {
+            if idv.to_owned().as_str() is .Some(s) && !s.trim().is_empty() {
+                app_id = s.trim()
+            }
+        }
+    }
+    let app_path = match nsconfig_json.get_view("appPath") {
+        .Some(v) => v.to_owned().as_str() ?? "src"
+        .None => "src"
+    }
+    let app_res = match nsconfig_json.get_view("appResourcesPath") {
+        .Some(v) => v.to_owned().as_str() ?? "App_Resources"
+        .None => "App_Resources"
+    }
+    let v8_flags = "--expose_gc"
+    let marking_mode = "none"
+    if nsconfig_json.get_view("android") is .Some(av) {
+        let aobj = av.to_owned()
+        if aobj.get_view("v8Flags") is .Some(vf) {
+            if vf.to_owned().as_str() is .Some(s) && !s.trim().is_empty() {
+                v8_flags = s.trim()
+            }
+        }
+        if aobj.get_view("markingMode") is .Some(mm) {
+            if mm.to_owned().as_str() is .Some(s) && !s.trim().is_empty() {
+                marking_mode = s.trim()
+            }
+        }
+    }
+    let eid = ns.core.escape_single_quoted_js(app_id)
+    let eap = ns.core.escape_single_quoted_js(app_path)
+    let ear = ns.core.escape_single_quoted_js(app_res)
+    let ev8 = ns.core.escape_single_quoted_js(v8_flags)
+    let emm = ns.core.escape_single_quoted_js(marking_mode)
+    "import { NativeScriptConfig } from '@nativescript/core';\n\nexport default {\n  id: '$eid',\n  appPath: '$eap',\n  appResourcesPath: '$ear',\n  android: {\n    v8Flags: '$ev8',\n    markingMode: '$emm',\n  },\n} as NativeScriptConfig;\n"
+}
+
+/// Restores backed-up files from `.migration_backup/` and removes a newly created `nativescript.config.ts` if one was migrated.
+pub fn rollback_backup(
+    project_dir: str,
+    backup_dir: str,
+    remove_new_config: bool,
+) needs { std.sys.Fs } {
+    let bak_pkg = ns.fs.join_path(backup_dir, "package.json")
+    if ns.fs.is_file(bak_pkg) {
+        let _ = (try ns.fs.copy_file_ensured(bak_pkg, ns.fs.join_path(project_dir, "package.json"))).ok()
+    }
+    let bak_cfg = ns.fs.join_path(backup_dir, "nsconfig.json")
+    if ns.fs.is_file(bak_cfg) {
+        let _ = (try ns.fs.copy_file_ensured(bak_cfg, ns.fs.join_path(project_dir, "nsconfig.json"))).ok()
+        if remove_new_config {
+            let _ = (try ns.fs.remove_file_if_exists(ns.fs.join_path(project_dir, "nativescript.config.ts"))).ok()
+        }
+    }
+}
+
+priv fn migrate_section_entries(
+    source_name: str,
+    source_order: Vec<str>,
+    source_map: Map<str, str>,
+    rules: Vec<MigrationRule>,
+    explicit_ver: Option<str>,
+    mut out_deps: Map<str, str>,
+    mut out_dev: Map<str, str>,
+    mut out_order_deps: Vec<str>,
+    mut out_order_dev: Vec<str>,
+    mut migrated: Vec<MigratedPackage>,
+    mut updated: Vec<MigratedPackage>,
+) {
+    for pkg in source_order {
+        let cur_ver = match source_map.get_view(pkg) {
+            .Some(v) => v.to_owned()
+            .None => continue
+        }
+        if rule_for_legacy(rules, pkg) is .Some(rule) {
+            let target_ver = target_version_for(explicit_ver, rule.default_version, rule.tracks_core_version)
+            let dest_is_dev = match rule.section {
+                .DevDependencies => true
+                .Dependencies => false
+                .Preserve => source_name == "devDependencies"
+            }
+            if dest_is_dev {
+                out_dev.insert(rule.to_pkg.clone(), target_ver.clone())
+                out_order_dev.push(rule.to_pkg.clone())
+            } else {
+                out_deps.insert(rule.to_pkg.clone(), target_ver.clone())
+                out_order_deps.push(rule.to_pkg.clone())
+            }
+            migrated.push(MigratedPackage {
+                from: pkg.clone(),
+                to: rule.to_pkg.clone(),
+                version: target_ver,
+                section: if dest_is_dev { "devDependencies" } else { "dependencies" },
+            })
+        } else if explicit_ver is .Some(ev) && !ev.trim().is_empty() && is_core_tracked_package(pkg) {
+            let nv = ev.trim()
+            if source_name == "devDependencies" {
+                out_dev.insert(pkg.clone(), nv.clone())
+                out_order_dev.push(pkg.clone())
+            } else {
+                out_deps.insert(pkg.clone(), nv.clone())
+                out_order_deps.push(pkg.clone())
+            }
+            if nv != cur_ver {
+                updated.push(MigratedPackage {
+                    from: pkg.clone(),
+                    to: pkg.clone(),
+                    version: nv,
+                    section: source_name.clone(),
+                })
+            }
+        } else if is_bundler_package(pkg) && cur_ver.starts_with("~4.") {
+            let nv = "~5.0.0"
+            if source_name == "devDependencies" {
+                out_dev.insert(pkg.clone(), nv.clone())
+                out_order_dev.push(pkg.clone())
+            } else {
+                out_deps.insert(pkg.clone(), nv.clone())
+                out_order_deps.push(pkg.clone())
+            }
+            updated.push(MigratedPackage {
+                from: pkg.clone(),
+                to: pkg.clone(),
+                version: nv,
+                section: source_name.clone(),
+            })
+        } else {
+            if source_name == "devDependencies" {
+                out_dev.insert(pkg.clone(), cur_ver)
+                out_order_dev.push(pkg.clone())
+            } else {
+                out_deps.insert(pkg.clone(), cur_ver)
+                out_order_deps.push(pkg.clone())
+            }
+        }
+    }
+}
+
+/// Applies table-driven NativeScript migrations to `project_dir` with atomic `.migration_backup/`
+/// creation, dry-run support, legacy `nsconfig.json` -> `nativescript.config.ts` conversion, and
+/// automatic rollback if any file write fails.
+pub fn migrate_project(
+    project_dir: str,
+    target_version: Option<str>,
+    dry_run: bool,
+) -> MigrationReport needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let pkg_path = ns.fs.join_path(project_dir, "package.json")
+    let raw_pkg = ns.fs.read_text_cli(pkg_path)?
+    let pkg_val = try {
+        std.json.Value.parse(raw_pkg)?
+    } catch {
+        std.json.Bad { .. } => fail ns.core.error.json_parse(pkg_path, "invalid JSON")
+    }
+    if !(pkg_val is .Object { .. }) {
+        fail ns.core.error.json_parse(pkg_path, "expected top-level JSON object")
+    }
+
+    let rules = migration_rules()
+    let has_deps = pkg_val.get_view("dependencies").is_some()
+    let has_dev = pkg_val.get_view("devDependencies").is_some()
+    let deps_map = extract_string_map(pkg_val, "dependencies")
+    let dev_map = extract_string_map(pkg_val, "devDependencies")
+    let deps_order = extract_section_order(pkg_val, "dependencies")
+    let dev_order = extract_section_order(pkg_val, "devDependencies")
+
+    let new_deps: Map<str, str> = Map.new()
+    let new_dev: Map<str, str> = Map.new()
+    let new_deps_order: Vec<str> = []
+    let new_dev_order: Vec<str> = []
+    let migrated: Vec<MigratedPackage> = []
+    let updated: Vec<MigratedPackage> = []
+
+    migrate_section_entries(
+        "dependencies",
+        deps_order,
+        deps_map,
+        rules,
+        target_version,
+        mut new_deps,
+        mut new_dev,
+        mut new_deps_order,
+        mut new_dev_order,
+        mut migrated,
+        mut updated,
+    )
+    migrate_section_entries(
+        "devDependencies",
+        dev_order,
+        dev_map,
+        rules,
+        target_version,
+        mut new_deps,
+        mut new_dev,
+        mut new_deps_order,
+        mut new_dev_order,
+        mut migrated,
+        mut updated,
+    )
+
+    let next_pkg = pkg_val.clone()
+    if has_deps || !new_deps.is_empty() {
+        next_pkg = set_object_field(move next_pkg, "dependencies", make_json_string_object(new_deps, new_deps_order))
+    }
+    if has_dev || !new_dev.is_empty() {
+        next_pkg = set_object_field(move next_pkg, "devDependencies", make_json_string_object(new_dev, new_dev_order))
+    }
+    let compact_pkg = std.json.encode(next_pkg)
+    let pretty_body = (try std.json.format_pretty(compact_pkg)).ok() ?? compact_pkg
+    let pretty_pkg = "$pretty_body\n"
+
+    // Check legacy nsconfig.json -> nativescript.config.ts migration.
+    let nsconfig_path = ns.fs.join_path(project_dir, "nsconfig.json")
+    let ts_config_path = ns.fs.join_path(project_dir, "nativescript.config.ts")
+    let migrate_cfg = ns.fs.is_file(nsconfig_path) && !ns.fs.path_exists(ts_config_path)
+    let rendered_cfg: Option<str> = if migrate_cfg {
+        let nsconfig_val = ns.fs.read_json_value(nsconfig_path)?
+        .Some(render_migrated_ns_config(nsconfig_val, pkg_val))
+    } else {
+        .None
+    }
+
+    let report = MigrationReport {
+        dry_run,
+        migrated_packages: migrated,
+        updated_packages: updated,
+        config_migrated: migrate_cfg,
+        config_path: if migrate_cfg { .Some(ts_config_path.clone()) } else { .None },
+    }
+
+    let changed = !report.migrated_packages.is_empty() || !report.updated_packages.is_empty() || migrate_cfg
+    if dry_run || !changed {
+        return report
+    }
+
+    let backup_dir = ns.fs.join_path(project_dir, BACKUP_DIR_NAME)
+    ns.fs.ensure_dir(backup_dir)?
+    ns.fs.copy_file_ensured(pkg_path, ns.fs.join_path(backup_dir, "package.json"))?
+    if migrate_cfg {
+        ns.fs.copy_file_ensured(nsconfig_path, ns.fs.join_path(backup_dir, "nsconfig.json"))?
+    }
+
+    let write_res = try {
+        ns.fs.write_text_atomic(pkg_path, pretty_pkg)?
+        if rendered_cfg is .Some(cfg_src) {
+            ns.fs.write_text_atomic(ts_config_path, cfg_src)?
+            ns.fs.remove_file_if_exists(nsconfig_path)?
+        }
+    }
+    if write_res is .Err(err) {
+        rollback_backup(project_dir, backup_dir, migrate_cfg)
+        fail err
+    }
+
+    report.backup_dir = .Some(backup_dir)
+    report
+}
