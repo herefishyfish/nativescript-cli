@@ -587,3 +587,107 @@ test "push_log batch trims only past LOG_MAX_LINES + LOG_TRIM_BATCH" {
     assert state.logs[0].text == "line-${ns.tui.state.LOG_TRIM_BATCH}"
     assert state.logs[state.logs.len() - 1].text == "line-trigger"
 }
+
+test "visual polish: zero coral #e8605b bleed across Noir/Blue/Light with palette and drawer scrollbar" {
+    let state = sample_state()
+    // Populate enough logs so Output Drawer renders a visible vertical scrollbar
+    for i in 0..20u64 {
+        state.push_log("cmd", .Info, "output line $i for scrollbar rendering")
+    }
+    // Open Command Palette so focused input_box border is painted too
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'k', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+    assert state.palette_open
+
+    let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 36u16)
+    let modes: [ns.tui.theme.TuiThemeMode; 3] = [.Noir, .Blue, .Light]
+    for m in modes {
+        state.theme_mode = m
+        let active_theme = ns.tui.theme.palette(m).to_tui_theme(m)
+        app.rt.set_theme(active_theme)
+        let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+        let ansi_out = app.ansi_str()
+        assert !ansi_out.contains("232;96;91")
+    }
+}
+
+test "visual polish: Project basename header, Doctor fixed badges, Devices spacing, no sidebar underline, left-aligned palette" {
+    let state = sample_state()
+    // Full Windows config path must render basename only so "Project" never truncates
+    if state.project is .Some(snap) {
+        let next_snap = snap.clone()
+        next_snap.config.source_file = .Some("D:\\Code\\NativeScript\\fosi-audio\\nativescript.config.ts")
+        state.project = .Some(move next_snap)
+    }
+
+    let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 36u16)
+    app.rt.set_theme(ns.tui.theme.palette(.Noir).to_tui_theme(.Noir))
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("Project")
+    assert app.contains("nativescript.config.ts")
+    assert !app.contains("Proj…")
+    assert !app.contains("D:\\Code\\NativeScript")
+
+    // Switch to Doctor with very long check details: status badges must never shrink
+    let _ = ns.tui.update.update(mut state, .DoctorLoaded(ns.core.ports.DoctorReport {
+        host_os: .Windows,
+        cli_version: ns.core.model.CLI_VERSION,
+        checks: [
+            ns.core.ports.DoctorCheckResult {
+                id: "blood",
+                category: "toolchain",
+                title: "Blood Toolchain",
+                status: .Warn,
+                detail: "blood compiler not detected on PATH (optional for end-user CLI usage; required only when building from source)",
+            },
+            ns.core.ports.DoctorCheckResult {
+                id: "sdk",
+                category: "android",
+                title: "Android SDK",
+                status: .Pass,
+                detail: "Android SDK found at C:\\Users\\Dylan\\AppData\\Local\\Android\\Sdk with platform-tools and build-tools",
+            },
+            ns.core.ports.DoctorCheckResult {
+                id: "xcode",
+                category: "apple",
+                title: "Xcode & CocoaPods",
+                status: .Skipped,
+                detail: "Apple toolchain checks are skipped on windows (requires macOS host with Xcode CLI tools)",
+            },
+        ],
+    }))
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: '6', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("▲ WARN")
+    assert app.contains("● PASS")
+    assert app.contains("○ SKIP")
+    assert !app.contains("…▲")
+    assert !app.contains("…●")
+    // No focus underline on inactive sidebar Overview button
+    let doc_ansi = app.ansi_str()
+    assert !doc_ansi.contains("\x1b[4m")
+    assert !doc_ansi.contains(";4m")
+
+    // Devices with long AVD name must keep column spacing cleanly separated
+    let _ = ns.tui.update.update(mut state, .DevicesLoaded([
+        ns.core.ports.DeviceInfo {
+            id: "Medium_Phone_API_36.1",
+            name: "Medium Phone API 36.1",
+            platform: .Android,
+            os_version: "android-36.1",
+            is_emulator: true,
+            state: .EmulatorAvailable,
+        },
+    ]))
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: '3', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("Medium Phone API 36.1")
+    assert app.contains("EmulatorAvailable")
+    assert !app.contains("36.1(Medium")
+
+    // Command Palette rows must be left-aligned (not centered)
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'k', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("❯ create")
+    assert app.contains("clean")
+    assert !app.contains("--dry-ru")
+}

@@ -266,7 +266,7 @@ priv fn draw_pump(mut s: ns.tui.state.TuiState, mut v: tui.View<ns.tui.state.Tui
 
 priv fn on_msg_pump(mut s: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -> tui.Action {
     let act = ns.tui.update.update(mut s, move msg)
-    if !s.pending_actions.is_empty() {
+    if !s.pending_actions.is_empty() || s.theme_sync_needed {
         return .Quit
     }
     act
@@ -274,7 +274,7 @@ priv fn on_msg_pump(mut s: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg)
 
 priv fn on_event_pump(mut s: ns.tui.state.TuiState, ev: terminal.Event, raw: [u8]) -> tui.Action {
     let act = ns.tui.update.handle_event(mut s, ev, raw)
-    if !s.pending_actions.is_empty() {
+    if !s.pending_actions.is_empty() || s.theme_sync_needed {
         return .Quit
     }
     act
@@ -308,12 +308,16 @@ pub fn run_tui(
         tick_ms: 50u64,
     }
     let rt = tui.Runtime.new<ns.tui.state.TuiMsg>(120u16, 40u16, .Dark, caps, cfg)
+    rt.set_ground_follow(false)
     let wch = terminal.WakeChannel.open()
     let rx: std.sync.Channel<ns.tui.state.TuiMsg> = std.sync.Channel.new(64)
     let progress_buf = std.sync.Shared.new_mutex(ProgressBuffer.new(PROGRESS_BUFFER_CAP))
 
     let exit_code: u8 = 0u8
     loop {
+        state.theme_sync_needed = false
+        let active_theme = ns.tui.theme.palette(state.theme_mode).to_tui_theme(state.theme_mode)
+        rt.set_theme(active_theme)
         let rc = tui.run(mut rt, mut state, cfg, wch, rx, draw_pump, on_msg_pump, on_event_pump)
         if state.user_quit {
             exit_code = if rc == 0 { 0u8 } else { 1u8 }
@@ -321,6 +325,9 @@ pub fn run_tui(
         }
         if !state.pending_actions.is_empty() {
             execute_pending_actions(mut state, progress_buf)
+            continue
+        }
+        if state.theme_sync_needed {
             continue
         }
         exit_code = if rc == 0 { 0u8 } else { 1u8 }

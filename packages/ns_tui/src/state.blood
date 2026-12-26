@@ -140,6 +140,7 @@ pub struct TuiState {
     pub pending_actions: Vec<PendingAction> = []
     pub devices_loaded: bool = false
     pub doctor_loaded: bool = false
+    pub theme_sync_needed: bool = false
     pub user_quit: bool = false
 }
 

@@ -314,6 +314,7 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
         }
         .CycleTheme => {
             state.theme_mode = state.theme_mode.next()
+            state.theme_sync_needed = true
             state.toast = .Some("Theme: ${state.theme_mode.label()}")
             .Redraw
         }

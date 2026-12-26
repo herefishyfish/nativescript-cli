@@ -1,5 +1,33 @@
 namespace ns.tui.views
 
+priv fn config_file_basename(path: str) -> str {
+    let last_slash: Option<u64> = match try std.text.rfind(path, "/") {
+        .Ok(i) => .Some(i)
+        .Err(_) => .None
+    }
+    let last_bslash: Option<u64> = match try std.text.rfind(path, "\\") {
+        .Ok(i) => .Some(i)
+        .Err(_) => .None
+    }
+    let sep_idx: Option<u64> = match (last_slash, last_bslash) {
+        (.Some(a), .Some(b)) => .Some(if a > b { a } else { b })
+        (.Some(a), .None) => .Some(a)
+        (.None, .Some(b)) => .Some(b)
+        (.None, .None) => .None
+    }
+    match sep_idx {
+        .Some(idx) => {
+            if idx + 1 < path.len() {
+                let tail: view str = path[(idx + 1)..path.len()]
+                tail.to_owned()
+            } else {
+                path.clone()
+            }
+        }
+        .None => path.clone()
+    }
+}
+
 priv fn level_tag(lvl: ns.core.progress.ProgressLevel) -> str {
     match lvl {
         .Debug => "DBG"
@@ -65,55 +93,11 @@ priv fn render_overview_tab(
             justify: .SpaceBetween,
         }) { v =>
             v.row(tui.Box { background: pal.bg, gap: 1 }) { v =>
-                v.button(
-                    "act-prepare",
-                    "[p] Prepare",
-                    .RunCommand { command_id: "prepare", args: ["android"] },
-                    tui.ButtonOptions {
-                        foreground: pal.accent_fg,
-                        background: pal.accent,
-                        bold: true,
-                    },
-                )
-                v.button(
-                    "act-build-and",
-                    "[b] Build",
-                    .RunCommand { command_id: "build|android", args: [] },
-                    tui.ButtonOptions {
-                        foreground: pal.title,
-                        background: pal.elevated,
-                        bold: true,
-                    },
-                )
-                v.button(
-                    "act-run",
-                    "[r] Run",
-                    .RunCommand { command_id: "run|*all", args: [] },
-                    tui.ButtonOptions {
-                        foreground: pal.title,
-                        background: pal.elevated,
-                        bold: true,
-                    },
-                )
-                v.button(
-                    "act-doctor",
-                    "[d] Doctor",
-                    .SwitchTab(.Doctor),
-                    tui.ButtonOptions {
-                        foreground: pal.title,
-                        background: pal.elevated,
-                        bold: true,
-                    },
-                )
-                v.button(
-                    "act-clean",
-                    "[c] Clean",
-                    .RunCommand { command_id: "clean", args: ["--dry-run"] },
-                    tui.ButtonOptions {
-                        foreground: pal.muted,
-                        background: pal.elevated,
-                    },
-                )
+                render_action_pill("act-prepare", "[p] Prepare", .RunCommand { command_id: "prepare", args: ["android"] }, pal.accent_fg, pal.accent, true, 1u8, mut v)
+                render_action_pill("act-build-and", "[b] Build", .RunCommand { command_id: "build|android", args: [] }, pal.title, pal.elevated, true, 1u8, mut v)
+                render_action_pill("act-run", "[r] Run", .RunCommand { command_id: "run|*all", args: [] }, pal.title, pal.elevated, true, 1u8, mut v)
+                render_action_pill("act-doctor", "[d] Doctor", .SwitchTab(.Doctor), pal.title, pal.elevated, true, 1u8, mut v)
+                render_action_pill("act-clean", "[c] Clean", .RunCommand { command_id: "clean", args: ["--dry-run"] }, pal.muted, pal.elevated, false, 1u8, mut v)
             }
             v.text_untrusted(primary_target_label(state), tui.TextOptions { foreground: pal.muted, background: pal.bg })
         }
@@ -130,12 +114,15 @@ priv fn render_overview_tab(
                 padding: tui.Insets.xy(1, 0),
             }) { v =>
                 let cfg_hdr = match state.project {
-                    .Some(snap) => snap.config.source_file ?? "nsconfig"
+                    .Some(snap) => match snap.config.source_file {
+                        .Some(src) => config_file_basename(src)
+                        .None => "nsconfig"
+                    }
                     .None => "no project"
                 }
-                v.row(tui.Box { width: .Fill, background: pal.surface, justify: .SpaceBetween }) { v =>
-                    v.text("Project", tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
-                    v.text_untrusted(cfg_hdr, tui.TextOptions { foreground: pal.faint, background: pal.surface })
+                v.row(tui.Box { width: .Fill, background: pal.surface, justify: .SpaceBetween, gap: 1 }) { v =>
+                    v.text("Project", tui.TextOptions { width: .Fixed { cells: 7 }, bold: true, foreground: pal.title, background: pal.surface })
+                    v.text_untrusted(cfg_hdr, tui.TextOptions { width: .Fill, align: .End, foreground: pal.faint, background: pal.surface, cut: .Right })
                 }
                 v.divider(tui.DividerOptions { foreground: pal.border, background: pal.surface })
 
@@ -288,15 +275,17 @@ priv fn render_runner_tab(
                     v.text_untrusted(cmd_txt, tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
                 }
                 let tail_label = if state.follow_tail { "Follow: ON" } else { "Follow: OFF" }
-                v.button("run-tail", tail_label, .ToggleFollowTail, tui.ButtonOptions {
-                    foreground: if state.follow_tail { pal.accent_fg } else { pal.text },
-                    background: if state.follow_tail { pal.accent } else { pal.elevated },
-                    bold: state.follow_tail,
-                })
-                v.button("run-clear", "Clear Logs", .ClearLogs, tui.ButtonOptions {
-                    foreground: pal.text,
-                    background: pal.elevated,
-                })
+                render_action_pill(
+                    "run-tail",
+                    tail_label,
+                    .ToggleFollowTail,
+                    if state.follow_tail { pal.accent_fg } else { pal.text },
+                    if state.follow_tail { pal.accent } else { pal.elevated },
+                    state.follow_tail,
+                    1u8,
+                    mut v,
+                )
+                render_action_pill("run-clear", "Clear Logs", .ClearLogs, pal.text, pal.elevated, false, 1u8, mut v)
             }
             v.text("${state.logs.len()} lines", tui.TextOptions { foreground: pal.muted, background: pal.surface })
         }
@@ -356,13 +345,13 @@ priv fn render_devices_tab(
         }) { v =>
             v.text("Devices & Emulators (${state.devices.len()})", tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
             v.row(tui.Box { background: pal.surface, gap: 1 }) { v =>
-                v.button("dev-refresh", "Refresh", .RefreshDevices, tui.ButtonOptions { foreground: pal.title, background: pal.elevated })
-                v.button("dev-run-and", "Run Android", .RunCommand { command_id: "run|android", args: [] }, tui.ButtonOptions { foreground: pal.accent_fg, background: pal.accent, bold: true })
+                render_action_pill("dev-refresh", "Refresh", .RefreshDevices, pal.title, pal.elevated, false, 1u8, mut v)
+                render_action_pill("dev-run-and", "Run Android", .RunCommand { command_id: "run|android", args: [] }, pal.accent_fg, pal.accent, true, 1u8, mut v)
                 let dev_log_args: Vec<str> = match state.devices.get_view(state.selected_row()) {
                     .Some(d) => ["--device", d.id.clone()]
                     .None => []
                 }
-                v.button("dev-logs", "Device Logs", .RunCommand { command_id: "device|log", args: move dev_log_args }, tui.ButtonOptions { foreground: pal.muted, background: pal.elevated })
+                render_action_pill("dev-logs", "Device Logs", .RunCommand { command_id: "device|log", args: move dev_log_args }, pal.muted, pal.elevated, false, 1u8, mut v)
             }
         }
 
@@ -394,12 +383,12 @@ priv fn render_devices_tab(
                         background: row_bg,
                         gap: 1,
                     }) { v =>
-                        v.text(prefix, tui.TextOptions { foreground: if is_sel { pal.accent } else { pal.muted }, background: row_bg, bold: is_sel })
-                        v.text(dot, tui.TextOptions { foreground: badge_fg, background: row_bg })
-                        v.text_untrusted(d.name, tui.TextOptions { foreground: pal.title, background: row_bg, bold: is_sel })
-                        v.text_untrusted("(${d.id})", tui.TextOptions { foreground: pal.muted, background: row_bg })
-                        v.text("${d.platform.canonical_name()}/${d.os_version} [$kind_tag]", tui.TextOptions { foreground: pal.faint, background: row_bg })
-                        v.badge(d.state.label(), tui.Style { foreground: badge_fg, background: row_bg, bold: true })
+                        v.text(prefix, tui.TextOptions { width: .Fixed { cells: 2 }, foreground: if is_sel { pal.accent } else { pal.muted }, background: row_bg, bold: is_sel })
+                        v.text(dot, tui.TextOptions { width: .Fixed { cells: 1 }, foreground: badge_fg, background: row_bg })
+                        v.text_untrusted(d.name, tui.TextOptions { width: .FillWeight { weight: 7 }, foreground: pal.title, background: row_bg, bold: is_sel, cut: .Right })
+                        v.text_untrusted("(${d.id})", tui.TextOptions { width: .FillWeight { weight: 5 }, foreground: pal.muted, background: row_bg, cut: .Right })
+                        v.text("${d.platform.canonical_name()}/${d.os_version} [$kind_tag]", tui.TextOptions { width: .FillWeight { weight: 8 }, foreground: pal.faint, background: row_bg, cut: .Right })
+                        v.text(d.state.label(), tui.TextOptions { width: .Fixed { cells: 17 }, align: .End, foreground: badge_fg, background: row_bg, bold: true })
                     }
                 }
             }
@@ -441,7 +430,7 @@ priv fn render_plugins_hooks_tab(
         }) { v =>
             v.row(tui.Box { width: .Fill, background: pal.surface, justify: .SpaceBetween }) { v =>
                 v.text("NativeScript Plugins", tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
-                v.button("plg-refresh", "Scan", .RefreshPluginsHooks, tui.ButtonOptions { foreground: pal.title, background: pal.elevated })
+                render_action_pill("plg-refresh", "Scan", .RefreshPluginsHooks, pal.title, pal.elevated, false, 1u8, mut v)
             }
             v.divider(tui.DividerOptions { foreground: pal.border, background: pal.surface })
             match state.plugins {
@@ -508,8 +497,8 @@ priv fn render_plugins_hooks_tab(
             v.row(tui.Box { width: .Fill, background: pal.surface, justify: .SpaceBetween }) { v =>
                 v.text("Lifecycle Hooks (${state.hooks.len()})", tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
                 v.row(tui.Box { background: pal.surface, gap: 1 }) { v =>
-                    v.button("hk-lock", "Lock", .RunCommand { command_id: "hooks|lock", args: [] }, tui.ButtonOptions { foreground: pal.title, background: pal.elevated })
-                    v.button("hk-verify", "Verify", .RunCommand { command_id: "hooks|verify", args: [] }, tui.ButtonOptions { foreground: pal.title, background: pal.elevated })
+                    render_action_pill("hk-lock", "Lock", .RunCommand { command_id: "hooks|lock", args: [] }, pal.title, pal.elevated, false, 1u8, mut v)
+                    render_action_pill("hk-verify", "Verify", .RunCommand { command_id: "hooks|verify", args: [] }, pal.title, pal.elevated, false, 1u8, mut v)
                 }
             }
             v.divider(tui.DividerOptions { foreground: pal.border, background: pal.surface })
@@ -670,11 +659,7 @@ priv fn render_doctor_tab(
                     v.text("Environment Doctor", tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
                 }
             }
-            v.button("doc-rerun", "Re-run Doctor", .RefreshDoctor, tui.ButtonOptions {
-                foreground: pal.accent_fg,
-                background: pal.accent,
-                bold: true,
-            })
+            render_action_pill("doc-rerun", "Re-run Doctor", .RefreshDoctor, pal.accent_fg, pal.accent, true, 1u8, mut v)
         }
 
         v.col(tui.Box {
@@ -707,10 +692,9 @@ priv fn render_doctor_tab(
                                 background: row_bg,
                                 gap: 1,
                             }) { v =>
-                                v.text(prefix, tui.TextOptions { foreground: if is_sel { pal.accent } else { pal.muted }, background: row_bg, bold: is_sel })
-                                v.text(dot, tui.TextOptions { foreground: badge_fg, background: row_bg })
-                                v.badge(chk.status.label(), tui.Style { foreground: badge_fg, background: row_bg, bold: true })
-                                v.text_untrusted("[${chk.category}] ${chk.title}: ${chk.detail}", tui.TextOptions { foreground: if is_sel { pal.title } else { pal.text }, background: row_bg, bold: is_sel })
+                                v.text(prefix, tui.TextOptions { width: .Fixed { cells: 2 }, foreground: if is_sel { pal.accent } else { pal.muted }, background: row_bg, bold: is_sel })
+                                v.text("$dot ${chk.status.label()}", tui.TextOptions { width: .Fixed { cells: 6 }, foreground: badge_fg, background: row_bg, bold: true })
+                                v.text_untrusted("[${chk.category}] ${chk.title}: ${chk.detail}", tui.TextOptions { width: .Fill, foreground: if is_sel { pal.title } else { pal.text }, background: row_bg, bold: is_sel, cut: .Right })
                             }
                             if chk.remediation is .Some(rem) {
                                 v.text_untrusted("      Fix: $rem", tui.TextOptions { foreground: pal.warn, background: pal.surface })

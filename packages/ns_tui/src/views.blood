@@ -1,5 +1,24 @@
 namespace ns.tui.views
 
+priv fn render_action_pill(
+    key: str,
+    label: str,
+    move on_press: ns.tui.state.TuiMsg,
+    fg: tui.Color,
+    bg: tui.Color,
+    bold: bool,
+    pad_x: u8,
+    mut v: tui.View<ns.tui.state.TuiMsg>,
+) {
+    v.box_keyed(key, tui.Box {
+        background: bg,
+        padding: tui.Insets.x(pad_x),
+    }) { v =>
+        v.on_click(move on_press)
+        v.text(label, tui.TextOptions { foreground: fg, background: bg, bold })
+    }
+}
+
 priv fn config_source_label(kind: ns.core.config.ConfigSourceKind) -> str {
     match kind {
         .NativeStaticTs => "Static TS"
@@ -202,37 +221,32 @@ priv fn render_sidebar_rail(
             v.text("WORKSPACE", tui.TextOptions { foreground: pal.faint, background: pal.rail_bg, bold: true })
         }
 
-        // 6 vertical navigation items
+        // 6 vertical navigation items (clickable rows, non-focusable so inactive tabs never get focus underline)
         for i in 0..6u64 {
             let tab = tabs[i]
             let is_active = state.active_tab == tab
             let num = i + 1
             let row_bg = if is_active { pal.elevated } else { pal.rail_bg }
             let (badge_txt, badge_fg) = nav_badge(state, tab, pal)
-            v.row(tui.Box {
+            v.row_keyed("nav-$num", tui.Box {
                 width: .Fill,
                 height: .Fixed { cells: 1 },
                 background: row_bg,
                 justify: .SpaceBetween,
                 padding: tui.Insets { right: 1 },
             }) { v =>
+                v.on_click(.SwitchTab(tab))
                 v.row(tui.Box { background: row_bg }) { v =>
                     if is_active {
                         v.text("▎ ", tui.TextOptions { foreground: pal.accent, background: row_bg, bold: true })
                     } else {
                         v.text("  ", tui.TextOptions { foreground: pal.muted, background: row_bg })
                     }
-                    v.button(
-                        "nav-$num",
-                        tab.label(),
-                        .SwitchTab(tab),
-                        tui.ButtonOptions {
-                            foreground: if is_active { pal.title } else { pal.muted },
-                            background: row_bg,
-                            bold: is_active,
-                            padding: tui.Insets.zero(),
-                        },
-                    )
+                    v.text(tab.label(), tui.TextOptions {
+                        foreground: if is_active { pal.title } else { pal.muted },
+                        background: row_bg,
+                        bold: is_active,
+                    })
                 }
                 if !badge_txt.is_empty() {
                     v.text(badge_txt, tui.TextOptions { foreground: badge_fg, background: row_bg, bold: is_active || badge_txt == "✓" })
@@ -252,45 +266,35 @@ priv fn render_sidebar_rail(
             padding: tui.Insets { top: 1, right: 1, bottom: 0, left: 1 },
             gap: 0,
         }) { v =>
-            v.row(tui.Box {
+            v.row_keyed("rail-theme", tui.Box {
                 width: .Fill,
                 height: .Fixed { cells: 1 },
                 background: pal.elevated,
                 justify: .SpaceBetween,
                 padding: tui.Insets.x(1),
             }) { v =>
-                v.button(
-                    "rail-theme",
-                    state.theme_mode.label(),
-                    .CycleTheme,
-                    tui.ButtonOptions {
-                        foreground: pal.title,
-                        background: pal.elevated,
-                        bold: true,
-                        padding: tui.Insets.zero(),
-                    },
-                )
+                v.on_click(.CycleTheme)
+                v.text(state.theme_mode.label(), tui.TextOptions {
+                    foreground: pal.title,
+                    background: pal.elevated,
+                    bold: true,
+                })
                 v.text("[t]", tui.TextOptions { foreground: pal.muted, background: pal.elevated })
             }
 
-            v.row(tui.Box {
+            v.row_keyed("rail-palette", tui.Box {
                 width: .Fill,
                 height: .Fixed { cells: 1 },
                 background: pal.elevated,
                 justify: .SpaceBetween,
                 padding: tui.Insets.x(1),
             }) { v =>
-                v.button(
-                    "rail-palette",
-                    "Ctrl+K",
-                    .TogglePalette,
-                    tui.ButtonOptions {
-                        foreground: pal.title,
-                        background: pal.elevated,
-                        bold: true,
-                        padding: tui.Insets.zero(),
-                    },
-                )
+                v.on_click(.TogglePalette)
+                v.text("Ctrl+K", tui.TextOptions {
+                    foreground: pal.title,
+                    background: pal.elevated,
+                    bold: true,
+                })
                 v.text("Palette", tui.TextOptions { foreground: pal.muted, background: pal.elevated })
             }
         }
@@ -386,21 +390,9 @@ priv fn render_output_drawer(
             }
             v.row(tui.Box { background: pal.surface, gap: 1 }) { v =>
                 let follow_lbl = if state.follow_tail { "[f] Follow" } else { "[f] Paused" }
-                v.button("drw-follow", follow_lbl, .ToggleFollowTail, tui.ButtonOptions {
-                    foreground: if state.follow_tail { pal.title } else { pal.muted },
-                    background: pal.surface,
-                    padding: tui.Insets.zero(),
-                })
-                v.button("drw-clear", "[c] Clear", .ClearLogs, tui.ButtonOptions {
-                    foreground: pal.muted,
-                    background: pal.surface,
-                    padding: tui.Insets.zero(),
-                })
-                v.button("drw-hide", "[L] Hide", .ToggleDrawer, tui.ButtonOptions {
-                    foreground: pal.muted,
-                    background: pal.surface,
-                    padding: tui.Insets.zero(),
-                })
+                render_action_pill("drw-follow", follow_lbl, .ToggleFollowTail, if state.follow_tail { pal.title } else { pal.muted }, pal.surface, false, 0u8, mut v)
+                render_action_pill("drw-clear", "[c] Clear", .ClearLogs, pal.muted, pal.surface, false, 0u8, mut v)
+                render_action_pill("drw-hide", "[L] Hide", .ToggleDrawer, pal.muted, pal.surface, false, 0u8, mut v)
             }
         }
 
@@ -455,11 +447,7 @@ priv fn render_toast_and_status(
             padding: tui.Insets.x(1),
         }) { v =>
             v.text_untrusted("▲ $toast_msg", tui.TextOptions { foreground: pal.warn, background: pal.surface, bold: true })
-            v.button("toast-dismiss", "[Esc] Dismiss", .ClearToast, tui.ButtonOptions {
-                foreground: pal.muted,
-                background: pal.surface,
-                padding: tui.Insets.zero(),
-            })
+            render_action_pill("toast-dismiss", "[Esc] Dismiss", .ClearToast, pal.muted, pal.surface, false, 0u8, mut v)
         }
     }
 
@@ -497,7 +485,7 @@ priv fn render_palette_overlay(
 ) {
     v.overlay("cmd-palette", tui.Overlay {
         width: .Percent { percent: 72 },
-        height: .Fixed { cells: 18 },
+        height: .Fixed { cells: 20 },
         background: pal.surface,
         border: .Rounded,
         border_color: pal.border_active,
@@ -532,36 +520,48 @@ priv fn render_palette_overlay(
             cursor_col: state.palette_query.len().to_u32(),
         })
 
-        if state.palette_filtered.is_empty() {
-            v.text("No matching NativeScript commands.", tui.TextOptions { foreground: pal.warn, background: pal.surface })
-        } else {
-            let total = state.palette_filtered.len()
-            let max_rows: u64 = 10
-            let win_start: u64 = if state.palette_selected >= max_rows {
-                state.palette_selected + 1 - max_rows
+        v.col(tui.Box {
+            width: .Fill,
+            height: .Fill,
+            background: pal.surface,
+            gap: 0,
+        }) { v =>
+            if state.palette_filtered.is_empty() {
+                v.text("No matching NativeScript commands.", tui.TextOptions { foreground: pal.warn, background: pal.surface })
             } else {
-                0
-            }
-            let win_end = if win_start + max_rows < total { win_start + max_rows } else { total }
-            for row_i in win_start..win_end {
-                let spec_idx = state.palette_filtered[row_i]
-                let item = state.palette_specs[spec_idx]
-                let is_sel = row_i == state.palette_selected
-                let marker = if is_sel { "❯" } else { " " }
-                let row_bg = if is_sel { pal.accent } else { pal.surface }
-                let row_fg = if is_sel { pal.accent_fg } else { pal.text }
-                let label = "$marker ${item.title}  [${item.group}]  ${item.hint}"
-                v.button(
-                    "pal-row-$row_i",
-                    label,
-                    .PaletteSelectIndex(row_i),
-                    tui.ButtonOptions {
+                let total = state.palette_filtered.len()
+                let max_rows: u64 = 10
+                let win_start: u64 = if state.palette_selected >= max_rows {
+                    state.palette_selected + 1 - max_rows
+                } else {
+                    0
+                }
+                let win_end = if win_start + max_rows < total { win_start + max_rows } else { total }
+                for row_i in win_start..win_end {
+                    let spec_idx = state.palette_filtered[row_i]
+                    let item = state.palette_specs[spec_idx]
+                    let is_sel = row_i == state.palette_selected
+                    let marker = if is_sel { "❯" } else { " " }
+                    let row_bg = if is_sel { pal.accent } else { pal.surface }
+                    let row_fg = if is_sel { pal.accent_fg } else { pal.text }
+                    let group_fg = if is_sel { pal.accent_fg } else { pal.muted }
+                    let hint_fg = if is_sel { pal.accent_fg } else { pal.muted }
+                    v.row_keyed("pal-row-$row_i", tui.Box {
                         width: .Fill,
+                        height: .Fixed { cells: 1 },
                         background: row_bg,
-                        foreground: row_fg,
-                        bold: is_sel,
-                    },
-                )
+                        padding: tui.Insets.x(1),
+                        justify: .Start,
+                        align: .Start,
+                        gap: 1,
+                    }) { v =>
+                        v.on_click(.PaletteSelectIndex(row_i))
+                        v.text(marker, tui.TextOptions { width: .Fixed { cells: 1 }, foreground: row_fg, background: row_bg, bold: is_sel })
+                        v.text(item.title, tui.TextOptions { width: .Fixed { cells: 16 }, foreground: row_fg, background: row_bg, bold: is_sel, cut: .Right })
+                        v.text("[${item.group}]", tui.TextOptions { width: .Fixed { cells: 17 }, foreground: group_fg, background: row_bg, cut: .Right })
+                        v.text(item.hint, tui.TextOptions { width: .Fill, foreground: hint_fg, background: row_bg, cut: .Right })
+                    }
+                }
             }
         }
     }
