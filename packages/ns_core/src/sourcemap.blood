@@ -1,0 +1,460 @@
+namespace ns.core.sourcemap
+
+/// Single decoded Source Map v3 entry using 1-based line and column coordinates
+/// so remapped locations format directly as `source:orig_line:orig_col`.
+@derive(Eq, Show, std.Json)
+pub struct SourceMapping {
+    pub gen_line: u32
+    pub gen_col: u32
+    pub source: str
+    pub orig_line: u32
+    pub orig_col: u32
+    pub name: Option<str> = .None
+}
+
+/// Decoded Source Map v3 table indexed by 0-based generated line (`lines[gen_line - 1]`).
+@derive(Eq, Show, std.Json)
+pub struct SourceMap {
+    pub sources: Vec<str> = []
+    pub names: Vec<str> = []
+    pub lines: Vec<Vec<SourceMapping>> = []
+}
+
+priv fn b64_vlq_digit(c: u8) -> Option<u8> {
+    if c >= 'A' && c <= 'Z' {
+        .Some(c - 'A')
+    } else if c >= 'a' && c <= 'z' {
+        .Some((c - 'a') + 26u8)
+    } else if c >= '0' && c <= '9' {
+        .Some((c - '0') + 52u8)
+    } else if c == '+' {
+        .Some(62u8)
+    } else if c == '/' {
+        .Some(63u8)
+    } else {
+        .None
+    }
+}
+
+priv fn sourcemap_err(msg: str) -> ns.core.error.CliError {
+    ns.core.error.CliError.new(.JsonParse, "NS_SOURCEMAP_INVALID", msg)
+}
+
+/// Decodes a single comma-delimited Base64 VLQ segment into signed integers.
+pub fn decode_vlq_segment(seg: str) -> Vec<i64> fails { ns.core.error.CliError } {
+    let out: Vec<i64> = []
+    let n = seg.len()
+    let i: u64 = 0
+    while i < n {
+        let acc: u64 = 0
+        let shift: u64 = 0
+        let cont = true
+        while cont {
+            if i >= n {
+                fail sourcemap_err("Truncated VLQ continuation in segment '$seg'")
+            }
+            let ch = seg.byte(i)
+            i += 1
+            let digit = match b64_vlq_digit(ch) {
+                .Some(d) => d
+                .None => fail sourcemap_err("Invalid Base64 VLQ character in segment '$seg'")
+            }
+            if shift >= 60u64 {
+                fail sourcemap_err("VLQ integer overflow in segment '$seg'")
+            }
+            let chunk = (digit & 31u8).to_u64()
+            acc = acc | (chunk << shift)
+            shift += 5u64
+            cont = (digit & 32u8) != 0u8
+        }
+        let is_neg = (acc & 1u64) != 0u64
+        let mag = (acc >> 1u64).to_i64()
+        let val = if is_neg { -mag } else { mag }
+        out.push(val)
+    }
+    out
+}
+
+priv fn join_source_root(source_root: str, src: str) -> str {
+    if source_root.is_empty()
+        || src.starts_with("/")
+        || src.starts_with("http://")
+        || src.starts_with("https://")
+        || src.starts_with("file://")
+    {
+        return src.clone()
+    }
+    if source_root.ends_with("/") {
+        "$source_root$src"
+    } else {
+        "$source_root/$src"
+    }
+}
+
+priv fn read_str_array(root: std.json.Value, field: str, required: bool) -> Vec<str> fails { ns.core.error.CliError } {
+    let out: Vec<str> = []
+    match root.get_view(field) {
+        .None => {
+            if required {
+                fail sourcemap_err("Missing required '$field' array in sourcemap")
+            }
+        }
+        .Some(v) => {
+            let owned = v.to_owned()
+            match owned {
+                .List { items } => {
+                    for idx in 0..items.len() {
+                        let item = std.buf.get(items, idx)
+                        match item.as_str() {
+                            .Some(s) => out.push(s)
+                            .None => fail sourcemap_err("Non-string entry in sourcemap '$field' array")
+                        }
+                    }
+                }
+                _ => fail sourcemap_err("Sourcemap field '$field' must be a JSON array")
+            }
+        }
+    }
+    out
+}
+
+priv fn checked_u32_plus_one(v: i64, label: str) -> u32 fails { ns.core.error.CliError } {
+    if v < 0 || v >= 4_294_967_295i64 {
+        fail sourcemap_err("Out-of-range sourcemap $label coordinate: $v")
+    }
+    (v + 1i64).to_u32()
+}
+
+/// Parses a Source Map v3 JSON document into a decoded lookup table with 1-based coordinates.
+pub fn parse_sourcemap(json_text: str) -> SourceMap fails { ns.core.error.CliError } {
+    let trimmed = ns.core.strip_utf8_bom(json_text).trim()
+    let root = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => fail sourcemap_err("Malformed sourcemap JSON")
+    }
+
+    let source_root: str = match root.get_view("sourceRoot") {
+        .Some(v) => v.to_owned().as_str() ?? ""
+        .None => ""
+    }
+    let raw_sources = read_str_array(root, "sources", true)?
+    let sources: Vec<str> = []
+    for s in raw_sources {
+        sources.push(join_source_root(source_root, s))
+    }
+    let names = read_str_array(root, "names", false)?
+
+    let mappings_str: str = match root.get_view("mappings") {
+        .Some(v) => match v.to_owned().as_str() {
+            .Some(s) => s
+            .None => fail sourcemap_err("Sourcemap field 'mappings' must be a string")
+        }
+        .None => fail sourcemap_err("Missing required 'mappings' field in sourcemap")
+    }
+
+    let lines: Vec<Vec<SourceMapping>> = []
+    let src_idx: i64 = 0
+    let orig_line: i64 = 0
+    let orig_col: i64 = 0
+    let name_idx: i64 = 0
+    let gen_line_idx: i64 = 0
+
+    if !mappings_str.is_empty() {
+        let raw_lines = mappings_str.split(";")
+        for line_str in raw_lines {
+            let line_entries: Vec<SourceMapping> = []
+            let gen_col: i64 = 0
+            if !line_str.is_empty() {
+                let segs = line_str.split(",")
+                for seg in segs {
+                    if seg.is_empty() {
+                        continue
+                    }
+                    let fields = decode_vlq_segment(seg)?
+                    let flen = fields.len()
+                    if flen == 0 {
+                        continue
+                    }
+                    gen_col += fields[0]
+                    if flen == 1 {
+                        continue
+                    }
+                    if flen < 4 {
+                        fail sourcemap_err("Invalid sourcemap segment length $flen in '$seg'")
+                    }
+                    src_idx += fields[1]
+                    orig_line += fields[2]
+                    orig_col += fields[3]
+                    if src_idx < 0 || src_idx.to_u64() >= sources.len() {
+                        fail sourcemap_err("Sourcemap source index out of range: $src_idx")
+                    }
+                    let mapped_name: Option<str> = if flen >= 5 {
+                        name_idx += fields[4]
+                        if name_idx < 0 || name_idx.to_u64() >= names.len() {
+                            fail sourcemap_err("Sourcemap name index out of range: $name_idx")
+                        }
+                        .Some(names[name_idx.to_u64()].clone())
+                    } else {
+                        .None
+                    }
+                    line_entries.push(SourceMapping {
+                        gen_line: checked_u32_plus_one(gen_line_idx, "generated line")?,
+                        gen_col: checked_u32_plus_one(gen_col, "generated column")?,
+                        source: sources[src_idx.to_u64()].clone(),
+                        orig_line: checked_u32_plus_one(orig_line, "original line")?,
+                        orig_col: checked_u32_plus_one(orig_col, "original column")?,
+                        name: mapped_name,
+                    })
+                }
+            }
+            lines.push(line_entries)
+            gen_line_idx += 1i64
+        }
+    }
+
+    SourceMap { sources, names, lines }
+}
+
+priv fn find_last_marker(haystack: str, needle: str) -> Option<u64> {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0 || nlen > hlen {
+        return .None
+    }
+    let found: Option<u64> = .None
+    let pos: u64 = 0
+    while pos + nlen <= hlen {
+        let slice_v: view str = haystack[pos..hlen]
+        match (try slice_v.find(needle)).ok() {
+            .Some(rel) => {
+                let hit = pos + rel
+                found = .Some(hit)
+                pos = hit + nlen
+            }
+            .None => break
+        }
+    }
+    found
+}
+
+/// Extracts the base64 payload of the last inline `sourceMappingURL=data:application/json;...;base64,...` comment.
+pub fn extract_inline_sourcemap_b64(js_text: str) -> Option<str> {
+    let pos_slash = find_last_marker(js_text, "//# sourceMappingURL=")
+    let pos_at = find_last_marker(js_text, "//@ sourceMappingURL=")
+    let pos_block = find_last_marker(js_text, "/*# sourceMappingURL=")
+
+    let best: Option<(u64, u64)> = .None
+    if pos_slash is .Some(p) {
+        best = .Some((p, 21u64))
+    }
+    if pos_at is .Some(p) {
+        match best {
+            .None => best = .Some((p, 21u64))
+            .Some(cur) => if p > cur.0 { best = .Some((p, 21u64)) }
+        }
+    }
+    if pos_block is .Some(p) {
+        match best {
+            .None => best = .Some((p, 21u64))
+            .Some(cur) => if p > cur.0 { best = .Some((p, 21u64)) }
+        }
+    }
+    let .Some(hit) = best else { return .None }
+    let start = hit.0 + hit.1
+    if start >= js_text.len() {
+        return .None
+    }
+    let rest: view str = js_text[start..]
+    let end = rest.len()
+    let i: u64 = 0
+    while i < rest.len() {
+        let ch = rest.byte(i)
+        if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+            end = i
+            break
+        }
+        if ch == '*' && i + 1 < rest.len() && rest.byte(i + 1) == '/' {
+            end = i
+            break
+        }
+        i += 1
+    }
+    let url_v: view str = rest[0..end]
+    let url = url_v.to_owned()
+    if !url.starts_with("data:application/json") {
+        return .None
+    }
+    match (try url.find(";base64,")).ok() {
+        .Some(b64_pos) => {
+            let payload_start = b64_pos + 8u64
+            if payload_start >= url.len() {
+                return .None
+            }
+            let payload_v: view str = url[payload_start..]
+            .Some(payload_v.to_owned())
+        }
+        .None => .None
+    }
+}
+
+/// Convenience helper extracting and decoding an inline base64 Source Map v3 comment from JS text.
+pub fn decode_inline_sourcemap(js_text: str) -> Option<SourceMap> {
+    let .Some(b64) = extract_inline_sourcemap_b64(js_text) else { return .None }
+    let raw = (try std.enc.base64_decode_vec_with(std.bytes.of_str(b64), .Standard, .Lenient)).ok()
+    let .Some(bytes) = raw else { return .None }
+    let json_opt = (try std.text.from_utf8(bytes)).ok()
+    let .Some(json_text) = json_opt else { return .None }
+    (try parse_sourcemap(json_text)).ok()
+}
+
+/// Looks up the original source position for 1-based generated line and column coordinates.
+/// Returns the last mapping on that line whose `gen_col <= gen_col_1based`.
+pub fn lookup_original(
+    sm: SourceMap,
+    gen_line_1based: u32,
+    gen_col_1based: u32,
+) -> Option<SourceMapping> {
+    if gen_line_1based == 0u32 {
+        return .None
+    }
+    let line_idx = (gen_line_1based - 1u32).to_u64()
+    if line_idx >= sm.lines.len() {
+        return .None
+    }
+    let target_col = if gen_col_1based == 0u32 { 1u32 } else { gen_col_1based }
+    let line = sm.lines[line_idx]
+    let best: Option<SourceMapping> = .None
+    for entry in line {
+        if entry.gen_col <= target_col {
+            match best {
+                .None => best = .Some(entry.clone())
+                .Some(prev) => {
+                    if entry.gen_col >= prev.gen_col {
+                        best = .Some(entry.clone())
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_file_delim(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '(' || c == '[' || c == '\'' || c == '"' || c == ',' || c == '<' || c == '>'
+}
+
+priv fn looks_like_source_file(tok: str) -> bool {
+    if tok.is_empty() {
+        return false
+    }
+    if tok.starts_with("http://")
+        || tok.starts_with("https://")
+        || tok.starts_with("ws://")
+        || tok.starts_with("wss://")
+        || tok.starts_with("devtools://")
+    {
+        return false
+    }
+    let has_dot_or_slash = false
+    let all_digits = true
+    for i in 0..tok.len() {
+        let c = tok.byte(i)
+        if c == '.' || c == '/' {
+            has_dot_or_slash = true
+        }
+        if !is_digit(c) {
+            all_digits = false
+        }
+    }
+    !all_digits && has_dot_or_slash
+}
+
+priv fn strip_file_scheme(tok: str) -> str {
+    if tok.starts_with("file://") {
+        let v: view str = tok[7..]
+        v.to_owned()
+    } else {
+        tok.clone()
+    }
+}
+
+/// Remaps generated stack-frame references like `file:///app/bundle.js:12:34` or `(bundle.js:12:34)`
+/// in a log line using `lookup_fn(file_path, line_1based, col_1based)`.
+pub fn remap_log_line(
+    line: str,
+    lookup_fn: (str, u32, u32) -> Option<SourceMapping>,
+) -> str {
+    let n = line.len()
+    let out = std.bytes.Bytes.new()
+    let emitted: u64 = 0
+    let i: u64 = 0
+
+    while i < n {
+        if line.byte(i) != ':' {
+            i += 1
+            continue
+        }
+        let line_start = i + 1
+        let j = line_start
+        while j < n && is_digit(line.byte(j)) {
+            j += 1
+        }
+        if j == line_start || j >= n || line.byte(j) != ':' {
+            i += 1
+            continue
+        }
+        let col_start = j + 1
+        let k = col_start
+        while k < n && is_digit(line.byte(k)) {
+            k += 1
+        }
+        if k == col_start {
+            i = j
+            continue
+        }
+        // Do not match triples like 12:34:56 or values glued to trailing identifier chars.
+        if k < n && (line.byte(k) == ':' || is_digit(line.byte(k))) {
+            i = j
+            continue
+        }
+
+        let file_start = i
+        while file_start > emitted && !is_file_delim(line.byte(file_start - 1)) {
+            file_start -= 1
+        }
+        let file_tok_v: view str = line[file_start..i]
+        let file_tok = file_tok_v.to_owned()
+        if !looks_like_source_file(file_tok) {
+            i = k
+            continue
+        }
+        let line_num_v: view str = line[line_start..j]
+        let col_num_v: view str = line[col_start..k]
+        let line_u = (try std.num.parse_u32(line_num_v.to_owned())).ok()
+        let col_u = (try std.num.parse_u32(col_num_v.to_owned())).ok()
+        if line_u is .Some(ln) && col_u is .Some(cl) && ln > 0u32 {
+            let lookup_key = strip_file_scheme(file_tok)
+            if lookup_fn(lookup_key, ln, cl) is .Some(mapped) {
+                let prefix_v: view str = line[emitted..file_start]
+                out.push_str(prefix_v.to_owned())
+                out.push_str("${mapped.source}:${mapped.orig_line}:${mapped.orig_col}")
+                emitted = k
+            }
+        }
+        i = k
+    }
+
+    if emitted == 0 {
+        return line.clone()
+    }
+    if emitted < n {
+        let tail_v: view str = line[emitted..n]
+        out.push_str(tail_v.to_owned())
+    }
+    out.to_str() ?? line.clone()
+}

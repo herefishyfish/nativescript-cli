@@ -833,6 +833,15 @@ priv layer FakeBundlerOk: ns.core.ports.Bundler {
     fn compile(_req: ns.core.ports.BundleRequest) -> ns.core.ports.BundleResult fails { ns.core.error.CliError } {
         ns.core.ports.BundleResult { bundler: .Webpack, output_dir: "/work/flow/platforms/out" }
     }
+
+    fn start_watch_session(req: ns.core.ports.WatchSessionRequest) -> ns.core.ports.WatchSessionReport fails { ns.core.error.CliError } {
+        ns.core.ports.WatchSessionReport {
+            cycles: req.max_cycles ?? 1u64,
+            syncs: 1u64,
+            files_synced: 2u64,
+            hmr_origin: if req.hmr { .Some("http://10.0.2.2:5173") } else { .None },
+        }
+    }
 }
 
 priv layer RecordingPlatformDriver(
@@ -1009,4 +1018,88 @@ test "cli_debug_android_launches_app_unless_start_and_dispatches_custom_build_an
     assert events[9] == "build:windows:false"
     assert events[10] == "install:win-dev:windows"
     assert events[11] == "run:win-dev:windows:org.nativescript.demo:false"
+}
+
+test "cli_run_watch_hmr_and_debug_inspector_sourcemap" {
+    let fake = std.sync.Shared.new(std.sync.Mutex.new(make_test_fake()))
+    defer release_fake(move fake)
+    let flow = std.sync.Shared.new(std.sync.Mutex.new(RecordingFlowState {}))
+    defer std.sync.Shared.release_mutex(move flow)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Empty,
+        std.sys.Clock.Fixed,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Random.Live,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(fake),
+        ns.infra.settings.SettingsStoreLive(.Some("/profile-w2")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+        ns.infra.hooks.HookRunnerLive(false),
+        ns.infra.extensions.ExtensionHostLive,
+        ns.infra.scanner.ProjectScannerLive,
+        FakeBundlerOk,
+        RecordingPlatformDriver(flow),
+        RecordingDeviceBridge(flow),
+        ns.platforms.doctor.DoctorService.Live,
+        ns.platforms.scaffold.ScaffoldService.Live,
+        ns.platforms.appstore.AppStoreService.Live,
+        ns.cli.dispatch.CommandExecutor.Live,
+    } {
+        seed_sample_project("/work/flow")?
+        std.sys.Fs.make_dir_all("/work/flow/platforms/out")?
+        std.sys.write_text(
+            "/work/flow/platforms/out/bundle.js.map",
+            "{\"version\":3,\"sources\":[\"app.ts\"],\"names\":[],\"mappings\":\"AAAA\"}",
+        )?
+
+        let g = ns.core.model.GlobalOptions {
+            project_path: .Some("/work/flow"),
+            profile_dir: .Some("/profile-w2"),
+            output_mode: .Human,
+        }
+
+        // 1. `run android --watch --watch-cycles 2` activates LiveSync watch session.
+        let watch_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "run|android",
+            args: ["--watch", "--hmr", "--watch-cycles", "2"],
+            global: g.clone(),
+        })?
+        assert watch_out.exit_code == 0
+        assert watch_out.summary.contains("LiveSync")
+        assert (watch_out.data_json ?? "").contains("\"watch\":true")
+        assert (watch_out.data_json ?? "").contains("\"cycles\":2")
+        assert (watch_out.data_json ?? "").contains("http://10.0.2.2:5173")
+
+        // 2. `--no-watch` and `--justlaunch` stay one-shot.
+        let no_watch = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "run|android",
+            args: ["--watch", "--no-watch"],
+            global: g.clone(),
+        })?
+        assert (no_watch.data_json ?? "").contains("\"watch\":false")
+
+        let jl_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "run|android",
+            args: ["--watch", "--justlaunch"],
+            global: g.clone(),
+        })?
+        assert (jl_out.data_json ?? "").contains("\"watch\":false")
+
+        // 3. `debug android --inspector` upgrades ws:// URL to devtools:// and loads sourcemap.
+        let dbg_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "debug|android",
+            args: ["--inspector", "--debug-port", "40009"],
+            global: g,
+        })?
+        assert dbg_out.exit_code == 0
+        assert dbg_out.summary.contains("devtools://devtools/bundled/inspector.html?ws=localhost:40009")
+        assert dbg_out.summary.contains("sourcemap ready")
+        assert (dbg_out.data_json ?? "").contains("\"inspector\":true")
+        assert (dbg_out.data_json ?? "").contains("\"sourcemapLoaded\":true")
+    }
 }

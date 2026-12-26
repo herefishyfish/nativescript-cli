@@ -382,6 +382,68 @@ priv fn build_custom_process_spec(
     }
 }
 
+/// Builds a persistent watch-mode / dev-server `ProcessSpec` for Webpack `--watch`, Rspack `--watch`,
+/// Vite dev server (`--host 127.0.0.1 --port <p>` with `NS_HMR_TOKEN` and `NATIVESCRIPT_RESOLVED_CONFIG`),
+/// or custom bundlers (`--watch`).
+pub fn build_watch_process_spec(
+    req: ns.core.ports.BundleRequest,
+    cfg: ns.core.config.NativeScriptConfig,
+    hmr_port: Option<u16>,
+    hmr_token: Option<str>,
+    resolved_config_json: Option<str>,
+) -> ns.core.ports.ProcessSpec needs { std.sys.Fs, std.sys.Env } {
+    let spec: ns.core.ports.ProcessSpec = match req.bundler {
+        .Webpack => {
+            let s = build_webpack_process_spec(req, cfg)
+            s.args.push("--watch")
+            s
+        }
+        .Rspack => {
+            let s = build_rspack_process_spec(req, cfg)
+            s.args.push("--watch")
+            s
+        }
+        .Vite => {
+            let env_json = build_bundler_env_json(req)
+            let env = build_common_bundler_env(req, env_json)
+            let port = hmr_port ?? 5173u16
+            env.insert("NATIVESCRIPT_PLATFORM", req.platform.canonical_name())
+            env.insert("NS_HMR_PORT", "$port")
+            if hmr_token is .Some(tok) {
+                env.insert("NS_HMR_TOKEN", tok.clone())
+            }
+            let args: Vec<str> = []
+            let program = resolve_bundler_program(req.project_dir, "vite", mut args)
+            if resolve_config_path(req.config_path, cfg.bundler_config_path, .None) is .Some(cfg_path) {
+                args.push("--config")
+                args.push(cfg_path)
+            }
+            args.push("--host")
+            args.push("127.0.0.1")
+            args.push("--port")
+            args.push("$port")
+            args.push("--mode")
+            args.push(if req.release { "production" } else { "development" })
+            ns.core.ports.ProcessSpec {
+                program,
+                args,
+                cwd: .Some(req.project_dir.clone()),
+                env,
+                stream_tag: .Some("vite-dev"),
+            }
+        }
+        .Custom(name) => {
+            let s = build_custom_process_spec(req, cfg, name)
+            s.args.push("--watch")
+            s
+        }
+    }
+    if resolved_config_json is .Some(rc) {
+        spec.env.insert("NATIVESCRIPT_RESOLVED_CONFIG", rc.clone())
+    }
+    spec
+}
+
 priv struct BundlerPlan {
     pub spec: ns.core.ports.ProcessSpec
     pub error_code: str
@@ -454,6 +516,7 @@ pub layer Bundler.Live: ns.core.ports.Bundler
         std.sys.Random,
         ns.core.ports.ProcessRunner,
         ns.core.ports.ConfigLoader,
+        ns.core.ports.HookRunner,
         ns.core.progress.ProgressSink,
     }
 {
@@ -525,5 +588,11 @@ pub layer Bundler.Live: ns.core.ports.Bundler
             hmr_port: plan.hmr_port,
             hmr_token: plan.hmr_token,
         }
+    }
+
+    fn start_watch_session(
+        req: ns.core.ports.WatchSessionRequest,
+    ) -> ns.core.ports.WatchSessionReport fails { ns.core.error.CliError } {
+        ns.platforms.run_session.run_watch_loop(req)?
     }
 }

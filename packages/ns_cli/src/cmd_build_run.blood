@@ -79,14 +79,18 @@ priv fn bundle_and_prepare(
     existing_cfg: Option<ns.core.config.NativeScriptConfig>,
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
-) -> (ns.core.config.NativeScriptConfig, str) needs {
+) -> (ns.core.config.NativeScriptConfig, ns.core.ports.BundleResult, str) needs {
     ns.core.ports.ConfigLoader,
     ns.core.ports.Bundler,
     ns.core.ports.PlatformDriver,
+    ns.core.ports.HookRunner,
 } fails { ns.core.error.CliError } {
     let release = parsed.flag_bool("release", false)
-    let watch = parsed.flag_bool("watch", false)
+    let just_launch = parsed.flag_bool("justlaunch", false)
+    let no_watch = parsed.flag_bool("no-watch", false)
     let hmr = parsed.flag_bool("hmr", false) && !release
+    let watch = (parsed.flag_bool("watch", false) || hmr) && !no_watch && !just_launch && !release
+    let skip_native = parsed.flag_bool("skip-native", false)
 
     let cfg = match existing_cfg {
         .Some(c) => c.clone()
@@ -103,7 +107,7 @@ priv fn bundle_and_prepare(
     }
 
     let bundler_kind = ns.core.ports.Bundler.detect_bundler(project_dir, cfg)?
-    let _ = ns.core.ports.Bundler.compile(ns.core.ports.BundleRequest {
+    let bundle_res = ns.core.ports.Bundler.compile(ns.core.ports.BundleRequest {
         project_dir: project_dir.clone(),
         platform: platform.clone(),
         bundler: bundler_kind,
@@ -114,18 +118,26 @@ priv fn bundle_and_prepare(
         env_vars: parsed.env_vars.clone(),
     })?
 
-    let out_dir = ns.core.ports.PlatformDriver.prepare(ns.core.ports.PrepareRequest {
+    let prep_req = ns.core.ports.PrepareRequest {
         project_dir: project_dir.clone(),
         platform: platform.clone(),
         release,
         watch,
         hmr,
-        skip_native: parsed.flag_bool("skip-native", false),
+        skip_native,
         force: parsed.flag_bool("force", false),
         env_vars: parsed.env_vars.clone(),
-    })?
+    }
+    let prep_json = std.json.encode(prep_req)
+    if !skip_native {
+        ns.core.ports.HookRunner.run_hook(project_dir, "before-prepareNativeApp", prep_json)?
+    }
+    let out_dir = ns.core.ports.PlatformDriver.prepare(prep_req)?
+    if !skip_native {
+        ns.core.ports.HookRunner.run_hook(project_dir, "after-prepareNativeApp", prep_json)?
+    }
 
-    (cfg, out_dir)
+    (cfg, bundle_res, out_dir)
 }
 
 priv fn handle_prepare(
@@ -136,6 +148,7 @@ priv fn handle_prepare(
     ns.core.ports.ConfigLoader,
     ns.core.ports.Bundler,
     ns.core.ports.PlatformDriver,
+    ns.core.ports.HookRunner,
 } fails { ns.core.error.CliError } {
     let plat_raw = match parsed.positional(0) {
         .Some(p) => p
@@ -143,7 +156,7 @@ priv fn handle_prepare(
     }
     let project_dir = ns.cli.output.resolve_project_dir(global)?
     let platform = ns.core.model.PlatformKind.parse(plat_raw)
-    let (_cfg, out_dir) = bundle_and_prepare(project_dir, platform, "prepare", .None, parsed, global)?
+    let (_cfg, _bundle_res, out_dir) = bundle_and_prepare(project_dir, platform, "prepare", .None, parsed, global)?
 
     let data = "{\"platform\":${std.json.encode(platform.canonical_name())},\"outputDir\":${std.json.encode(out_dir)}}"
     ns.core.ports.CommandOutcome {
@@ -162,6 +175,7 @@ priv fn handle_build(
     ns.core.ports.ConfigLoader,
     ns.core.ports.Bundler,
     ns.core.ports.PlatformDriver,
+    ns.core.ports.HookRunner,
 } fails { ns.core.error.CliError } {
     let project_dir = ns.cli.output.resolve_project_dir(global)?
     let req = make_build_request(project_dir, platform, parsed)?
@@ -182,6 +196,7 @@ priv fn handle_deploy(
     ns.core.ports.ConfigLoader,
     ns.core.ports.Bundler,
     ns.core.ports.PlatformDriver,
+    ns.core.ports.HookRunner,
     ns.core.ports.DeviceBridge,
 } fails { ns.core.error.CliError } {
     let plat_raw = match parsed.positional(0) {
@@ -212,17 +227,61 @@ priv fn run_single_platform(
     ns.core.ports.ConfigLoader,
     ns.core.ports.Bundler,
     ns.core.ports.PlatformDriver,
+    ns.core.ports.HookRunner,
     ns.core.ports.DeviceBridge,
 } fails { ns.core.error.CliError } {
     let req = make_build_request(project_dir, platform, parsed)?
-    let (cfg, _out_dir) = bundle_and_prepare(project_dir, platform, "run", .None, parsed, global)?
+    let (cfg, bundle_res, _out_dir) = bundle_and_prepare(project_dir, platform, "run", .None, parsed, global)?
     let app_id = cfg.effective_app_id(platform)
     let build_res = ns.core.ports.PlatformDriver.build(req)?
     let dev = pick_device(platform, parsed)?
     ns.core.ports.DeviceBridge.install_app(dev.id, platform, build_res.artifact_path)?
     let just_launch = parsed.flag_bool("justlaunch", false)
     ns.core.ports.DeviceBridge.run_app(dev.id, platform, app_id, just_launch)?
-    let data = "{\"platform\":${std.json.encode(platform.canonical_name())},\"device\":${std.json.encode(dev.id)},\"appId\":${std.json.encode(app_id)},\"artifact\":${std.json.encode(build_res.artifact_path)}}"
+
+    let release = parsed.flag_bool("release", false)
+    let no_watch = parsed.flag_bool("no-watch", false)
+    let hmr = parsed.flag_bool("hmr", false) && !release
+    let want_watch = (parsed.flag_bool("watch", false) || hmr)
+        && !no_watch
+        && !just_launch
+        && !release
+        && !(global.output_mode is .Json)
+
+    if want_watch {
+        let max_cycles = parsed.flag_u64("watch-cycles")
+        let poll_ms = parsed.flag_u64("poll-ms") ?? 250u64
+        let settle_ms = parsed.flag_u64("settle-ms") ?? 150u64
+        let report = ns.core.ports.Bundler.start_watch_session(ns.core.ports.WatchSessionRequest {
+            project_dir: project_dir.clone(),
+            platform: platform.clone(),
+            bundler: bundle_res.bundler.clone(),
+            device_id: dev.id.clone(),
+            is_emulator: dev.is_emulator,
+            app_id: app_id.clone(),
+            output_dir: bundle_res.output_dir.clone(),
+            config_path: cfg.bundler_config_path.clone(),
+            hmr,
+            hmr_port: bundle_res.hmr_port,
+            hmr_token: bundle_res.hmr_token.clone(),
+            poll_interval_ms: poll_ms,
+            settle_ms,
+            max_cycles,
+            env_vars: parsed.env_vars.clone(),
+        })?
+        let hmr_json = match report.hmr_origin {
+            .Some(o) => std.json.encode(o)
+            .None => "null"
+        }
+        let data = "{\"platform\":${std.json.encode(platform.canonical_name())},\"device\":${std.json.encode(dev.id)},\"appId\":${std.json.encode(app_id)},\"artifact\":${std.json.encode(build_res.artifact_path)},\"watch\":true,\"cycles\":${report.cycles},\"syncs\":${report.syncs},\"filesSynced\":${report.files_synced},\"hmrOrigin\":$hmr_json}"
+        return ns.core.ports.CommandOutcome {
+            exit_code: 0,
+            summary: "Running $app_id on ${dev.name} (${dev.id}) with LiveSync (${report.cycles} cycle(s), ${report.files_synced} file(s) synced).",
+            data_json: .Some(data),
+        }
+    }
+
+    let data = "{\"platform\":${std.json.encode(platform.canonical_name())},\"device\":${std.json.encode(dev.id)},\"appId\":${std.json.encode(app_id)},\"artifact\":${std.json.encode(build_res.artifact_path)},\"watch\":false}"
     ns.core.ports.CommandOutcome {
         exit_code: 0,
         summary: "Running $app_id on ${dev.name} (${dev.id}).",
@@ -239,6 +298,7 @@ priv fn handle_run(
     ns.core.ports.ConfigLoader,
     ns.core.ports.Bundler,
     ns.core.ports.PlatformDriver,
+    ns.core.ports.HookRunner,
     ns.core.ports.DeviceBridge,
 } fails { ns.core.error.CliError } {
     let project_dir = ns.cli.output.resolve_project_dir(global)?
@@ -277,15 +337,39 @@ priv fn handle_run(
     run_single_platform(project_dir, platform, parsed, global)?
 }
 
+priv fn load_bundle_sourcemap(out_dir: str) -> Option<ns.core.sourcemap.SourceMap> needs { std.sys.Fs } {
+    let candidates: Vec<str> = ["bundle.js.map", "bundle.mjs.map"]
+    for name in candidates {
+        let map_path = ns.fs.join_path(out_dir, name)
+        if ns.fs.read_text_opt(map_path) is .Some(raw) {
+            if (try ns.core.sourcemap.parse_sourcemap(raw)).ok() is .Some(sm) {
+                return .Some(sm)
+            }
+        }
+    }
+    let js_candidates: Vec<str> = ["bundle.js", "bundle.mjs"]
+    for js_name in js_candidates {
+        let js_path = ns.fs.join_path(out_dir, js_name)
+        if ns.fs.read_text_opt(js_path) is .Some(js_text) {
+            if ns.core.sourcemap.decode_inline_sourcemap(js_text) is .Some(sm) {
+                return .Some(sm)
+            }
+        }
+    }
+    .None
+}
+
 priv fn handle_debug(
     platform: ns.core.model.PlatformKind,
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
 ) -> ns.core.ports.CommandOutcome needs {
+    std.sys.Fs,
     ns.core.ports.ProjectScanner,
     ns.core.ports.ConfigLoader,
     ns.core.ports.Bundler,
     ns.core.ports.PlatformDriver,
+    ns.core.ports.HookRunner,
     ns.core.ports.DeviceBridge,
 } fails { ns.core.error.CliError } {
     if parsed.flag_bool("release", false) {
@@ -303,9 +387,11 @@ priv fn handle_debug(
     let attach_only = parsed.flag_bool("start", false)
     let project_dir = ns.cli.output.resolve_project_dir(global)?
     let dev = pick_device(platform, parsed)?
+    let bundle_out_dir: Option<str> = .None
     let app_id: str = if !attach_only {
         let req = make_build_request(project_dir, platform, parsed)?
-        let (cfg, _out_dir) = bundle_and_prepare(project_dir, platform, "debug", .None, parsed, global)?
+        let (cfg, bundle_res, _out_dir) = bundle_and_prepare(project_dir, platform, "debug", .None, parsed, global)?
+        bundle_out_dir = .Some(bundle_res.output_dir.clone())
         let build_res = ns.core.ports.PlatformDriver.build(req)?
         ns.core.ports.DeviceBridge.install_app(dev.id, platform, build_res.artifact_path)?
         cfg.effective_app_id(platform)
@@ -319,14 +405,30 @@ priv fn handle_debug(
     }
     let brk = parsed.flag_bool("debug-brk", false)
     let inspector = parsed.flag_bool("inspector", false)
-    let url = ns.core.ports.DeviceBridge.start_debug(dev.id, platform, app_id, port, brk, inspector)?
+    let raw_url = ns.core.ports.DeviceBridge.start_debug(dev.id, platform, app_id, port, brk, inspector)?
+    let url = if inspector && raw_url.starts_with("ws://") {
+        let stripped: view str = raw_url[5..]
+        "devtools://devtools/bundled/inspector.html?ws=${stripped.to_owned()}"
+    } else {
+        raw_url
+    }
+    let loaded_map: Option<ns.core.sourcemap.SourceMap> = match bundle_out_dir {
+        .Some(od) => load_bundle_sourcemap(od)
+        .None => .None
+    }
+    let has_sourcemap = loaded_map.is_some()
     if !attach_only {
         ns.core.ports.DeviceBridge.run_app(dev.id, platform, app_id, true)?
     }
-    let data = "{\"platform\":${std.json.encode(platform.canonical_name())},\"device\":${std.json.encode(dev.id)},\"appId\":${std.json.encode(app_id)},\"debugUrl\":${std.json.encode(url)}}"
+    let summary_base = if has_sourcemap {
+        "Debugger listening: $url (sourcemap ready)"
+    } else {
+        "Debugger listening: $url"
+    }
+    let data = "{\"platform\":${std.json.encode(platform.canonical_name())},\"device\":${std.json.encode(dev.id)},\"appId\":${std.json.encode(app_id)},\"debugUrl\":${std.json.encode(url)},\"inspector\":$inspector,\"sourcemapLoaded\":$has_sourcemap}"
     ns.core.ports.CommandOutcome {
         exit_code: 0,
-        summary: "Debugger listening: $url",
+        summary: summary_base,
         data_json: .Some(data),
     }
 }
@@ -528,6 +630,7 @@ pub fn dispatch(
     ns.core.ports.ConfigLoader,
     ns.core.ports.Bundler,
     ns.core.ports.PlatformDriver,
+    ns.core.ports.HookRunner,
     ns.core.ports.DeviceBridge,
     ns.core.ports.ScaffoldService,
     ns.core.ports.ProcessRunner,

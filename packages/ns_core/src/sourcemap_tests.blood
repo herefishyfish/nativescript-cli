@@ -1,0 +1,96 @@
+namespace ns.core.sourcemap
+
+test "sourcemap_decode_vlq_segment_values_and_errors" {
+    let z = decode_vlq_segment("AAAA")?
+    assert z.len() == 4
+    assert z[0] == 0i64
+    assert z[1] == 0i64
+    assert z[2] == 0i64
+    assert z[3] == 0i64
+
+    // S = 18 -> +9, T = 19 -> -9, gB = 16 + 32 = 32 -> +16, hB = -16
+    let multi = decode_vlq_segment("STgBhB")?
+    assert multi.len() == 4
+    assert multi[0] == 9i64
+    assert multi[1] == -9i64
+    assert multi[2] == 16i64
+    assert multi[3] == -16i64
+
+    assert (try decode_vlq_segment("!")).is_err()
+    assert (try decode_vlq_segment("g")).is_err()
+}
+
+test "sourcemap_parse_lookup_and_state_persistence" {
+    // Line 1: gen_col 0 -> src 0, line 0, col 0, name 0 ("AAAAA"); gen_col +4 -> src 0, line 0, col +4 ("IAAI")
+    // Line 2: gen_col 0 -> src 0, line +1 (1), col -4 (0) ("AACJ"); unmapped gen_col +10 ("U")
+    let json = "{\"version\":3,\"sourceRoot\":\"src\",\"sources\":[\"app.ts\"],\"names\":[\"greet\"],\"mappings\":\"AAAAA,IAAI;AACJ,U\"}"
+    let sm = parse_sourcemap(json)?
+    assert sm.sources.len() == 1
+    assert sm.sources[0] == "src/app.ts"
+    assert sm.lines.len() == 2
+
+    let m1 = lookup_original(sm, 1u32, 1u32)
+    assert m1.is_some()
+    let hit1 = m1 ?? SourceMapping { gen_line: 0u32, gen_col: 0u32, source: "", orig_line: 0u32, orig_col: 0u32 }
+    assert hit1.source == "src/app.ts"
+    assert hit1.orig_line == 1u32
+    assert hit1.orig_col == 1u32
+    assert hit1.name == .Some("greet")
+
+    // Column 3 snaps left to column 1 mapping; column 6 snaps to column 5 mapping (orig_col 5).
+    let m1_mid = lookup_original(sm, 1u32, 3u32)
+    assert m1_mid.map { move m => m.orig_col } == .Some(1u32)
+    let m1_col6 = lookup_original(sm, 1u32, 6u32)
+    assert m1_col6.map { move m => m.orig_col } == .Some(5u32)
+
+    // Line 2 persists src_idx and advances orig_line to 2, orig_col resets to 1.
+    let m2 = lookup_original(sm, 2u32, 1u32)
+    assert m2.is_some()
+    let hit2 = m2 ?? SourceMapping { gen_line: 0u32, gen_col: 0u32, source: "", orig_line: 0u32, orig_col: 0u32 }
+    assert hit2.orig_line == 2u32
+    assert hit2.orig_col == 1u32
+
+    // Out-of-range lookups return .None
+    assert lookup_original(sm, 0u32, 1u32).is_none()
+    assert lookup_original(sm, 99u32, 1u32).is_none()
+
+    // Invalid inputs fail cleanly
+    assert (try parse_sourcemap("{not json")).is_err()
+    assert (try parse_sourcemap("{\"version\":3,\"sources\":[\"a.ts\"],\"mappings\":\"AA\"}")).is_err()
+    assert (try parse_sourcemap("{\"version\":3,\"sources\":[],\"mappings\":\"AAAA\"}")).is_err()
+}
+
+test "sourcemap_inline_extract_decode_and_remap_log_line" {
+    let raw_map = "{\"version\":3,\"sources\":[\"main.ts\"],\"names\":[],\"mappings\":\"AAAA;AACA\"}"
+    let b64 = std.enc.base64_str(std.bytes.of_str(raw_map), .Standard)
+    let js = "console.log(1);\n//# sourceMappingURL=data:application/json;charset=utf-8;base64,OLD\n//# sourceMappingURL=data:application/json;charset=utf-8;base64,$b64\n"
+
+    let extracted = extract_inline_sourcemap_b64(js)
+    assert extracted == .Some(b64)
+    assert extract_inline_sourcemap_b64("console.log(1);").is_none()
+    assert extract_inline_sourcemap_b64("//# sourceMappingURL=bundle.js.map").is_none()
+
+    let decoded = decode_inline_sourcemap(js)
+    assert decoded.is_some()
+    let sm = decoded ?? SourceMap {}
+
+    let line1 = "Error at foo (file:///app/bundle.js:2:1)"
+    let remapped1 = remap_log_line(line1, { file, ln, cl =>
+        if file.ends_with("bundle.js") {
+            lookup_original(sm, ln, cl)
+        } else {
+            .None
+        }
+    })
+    assert remapped1 == "Error at foo (main.ts:2:1)"
+
+    let line2 = "  at bar (bundle.js:1:1) 12:34:56 http://localhost:5173:1"
+    let remapped2 = remap_log_line(line2, { file, ln, cl =>
+        if file == "bundle.js" {
+            lookup_original(sm, ln, cl)
+        } else {
+            .None
+        }
+    })
+    assert remapped2 == "  at bar (main.ts:1:1) 12:34:56 http://localhost:5173:1"
+}

@@ -96,3 +96,58 @@ pub fn send_livesync_frame(port: u16, frame: [u8]) -> Vec<u8> needs { std.sys.Ne
     }
     std.bytes.Bytes.into_vec(move resp)
 }
+
+/// Single file mutation in an Android LiveSync batch (`content == .None` encodes DELETE op 7).
+pub struct LiveSyncFileOp {
+    pub rel_path: str
+    pub content: Option<Vec<u8>> = .None
+}
+
+/// Generates a CSPRNG 32-char lowercase hex LiveSync operation UID via `std.sys.Random`.
+pub fn make_operation_uid() -> str needs { std.sys.Random } fails { ns.core.error.CliError } {
+    let bytes = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        std.os.Errno { code } => fail ns.core.error.CliError.new(
+            .DeviceActionFailed,
+            "NS_LIVESYNC_RANDOM",
+            "Failed to generate CSPRNG LiveSync operation UID (errno $code)",
+        )
+    }
+    std.enc.hex_str(bytes)
+}
+
+/// Sets up `adb -s <device_id> forward tcp:<port> localabstract:<app_id>-livesync`.
+pub fn setup_android_livesync_forward(
+    device_id: str,
+    app_id: str,
+    port: u16,
+) needs { ns.core.ports.ProcessRunner } fails { ns.core.error.CliError } {
+    let valid_app = ns.core.validate_app_id(app_id)?
+    let adb = ns.core.ports.ProcessRunner.which("adb") ?? "adb"
+    let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+        program: adb,
+        args: ["-s", device_id.clone(), "forward", "tcp:$port", "localabstract:$valid_app-livesync"],
+    })?
+}
+
+/// Sends a batch of DELETE/CREATE frames followed by a DO_SYNC frame with a fresh CSPRNG UID.
+pub fn push_livesync_batch(
+    port: u16,
+    ops: Vec<LiveSyncFileOp>,
+) -> str needs { std.sys.Net, std.sys.Random } fails { ns.core.error.CliError } {
+    let uid = make_operation_uid()?
+    if ops.is_empty() {
+        return uid
+    }
+    for op in ops {
+        let frame: Vec<u8> = match op.content {
+            .None => encode_livesync_delete_frame(op.rel_path)
+            .Some(data) => encode_livesync_create_frame(op.rel_path, data)
+        }
+        let _ = send_livesync_frame(port, frame)?
+    }
+    let sync_frame = encode_livesync_sync_frame(uid)
+    let _ = send_livesync_frame(port, sync_frame)?
+    uid
+}

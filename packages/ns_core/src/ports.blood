@@ -326,9 +326,39 @@ pub struct BundleResult {
     pub hmr_token: Option<str> = .None
 }
 
+@derive(Eq, Show, std.Json)
+pub struct WatchSessionRequest {
+    pub project_dir: str
+    pub platform: ns.core.model.PlatformKind
+    pub bundler: ns.core.model.BundlerKind
+    pub device_id: str
+    pub is_emulator: bool = false
+    pub app_id: str
+    pub output_dir: str
+    pub config_path: Option<str> = .None
+    pub hmr: bool = false
+    pub hmr_port: Option<u16> = .None
+    pub hmr_token: Option<str> = .None
+    pub livesync_port: u16 = 18181u16
+    pub poll_interval_ms: u64 = 250u64
+    pub settle_ms: u64 = 150u64
+    pub max_cycles: Option<u64> = .None
+    pub env_vars: Map<str, str> = Map.new()
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WatchSessionReport {
+    pub cycles: u64 = 0
+    pub syncs: u64 = 0
+    pub files_synced: u64 = 0
+    pub hmr_origin: Option<str> = .None
+    pub cleartext_manifest: Option<str> = .None
+}
+
 pub service Bundler {
     fn detect_bundler(project_dir: str, cfg: ns.core.config.NativeScriptConfig) -> ns.core.model.BundlerKind fails { ns.core.error.CliError }
     fn compile(req: BundleRequest) -> BundleResult fails { ns.core.error.CliError }
+    fn start_watch_session(req: WatchSessionRequest) -> WatchSessionReport fails { ns.core.error.CliError }
 }
 
 // =========================================================================

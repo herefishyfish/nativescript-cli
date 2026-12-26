@@ -1,0 +1,118 @@
+namespace ns.platforms.devtools_proxy
+
+test "devtools_origin_allowlist_blocks_external_and_prefix_spoofs" {
+    assert is_allowed_devtools_origin(.None)
+    assert is_allowed_devtools_origin(.Some(""))
+    assert is_allowed_devtools_origin(.Some("devtools://devtools/bundled/inspector.html"))
+    assert is_allowed_devtools_origin(.Some("chrome-devtools://devtools/bundled/js_app.html"))
+    assert is_allowed_devtools_origin(.Some("https://chrome-devtools-frontend.appspot.com/serve_file"))
+    assert is_allowed_devtools_origin(.Some("http://localhost"))
+    assert is_allowed_devtools_origin(.Some("http://localhost:5173"))
+    assert is_allowed_devtools_origin(.Some("http://127.0.0.1:40000/inspector"))
+    assert is_allowed_devtools_origin(.Some("http://[::1]:9222"))
+
+    // Reject external origins and hostname prefix spoofs
+    assert !is_allowed_devtools_origin(.Some("https://evil.example.com"))
+    assert !is_allowed_devtools_origin(.Some("http://localhost.evil.com"))
+    assert !is_allowed_devtools_origin(.Some("http://127.0.0.1.evil.com:80"))
+    assert !is_allowed_devtools_origin(.Some("https://chrome-devtools-frontend.appspot.com.evil.com"))
+    assert !is_allowed_devtools_origin(.Some("http://localhost:abc"))
+}
+
+test "devtools_rfc6455_handshake_accept_and_upgrade_responses" {
+    // RFC 6455 Section 1.3 canonical test vector
+    let accept = compute_websocket_accept("dGhlIHNhbXBsZSBub25jZQ==")
+    assert accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    let raw = "GET / HTTP/1.1\r\nHost: 127.0.0.1:40000\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: devtools://devtools\r\n\r\n"
+    let parsed = parse_http_upgrade_request(raw)
+    assert parsed.is_some()
+    let (key, orig) = parsed ?? ("", .None)
+    assert key == "dGhlIHNhbXBsZSBub25jZQ=="
+    assert orig == .Some("devtools://devtools")
+    assert is_allowed_devtools_origin(orig)
+
+    let ok_resp = build_http_upgrade_response(accept)
+    assert ok_resp.contains("101 Switching Protocols")
+    assert ok_resp.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+    let bad_resp = build_http_forbidden_response()
+    assert bad_resp.contains("403 Forbidden")
+
+    assert parse_http_upgrade_request("POST / HTTP/1.1\r\n\r\n").is_none()
+    assert parse_http_upgrade_request("GET / HTTP/1.1\r\nUpgrade: h2c\r\nSec-WebSocket-Key: abc\r\n\r\n").is_none()
+}
+
+test "devtools_ws_frame_codec_unmasked_masked_and_extended_lengths" {
+    let text_frame = encode_ws_text_frame("{\"id\":1}")
+    assert text_frame[0] == 129u8
+    let dec1 = decode_ws_frame(text_frame)
+    assert dec1.is_some()
+    let (op1, pay1, used1) = dec1 ?? (0u8, [], 0u64)
+    assert op1 == WS_OP_TEXT
+    assert used1 == text_frame.len()
+    assert (std.text.from_utf8(pay1) ?? "") == "{\"id\":1}"
+
+    // Masked client->server frame with payload "Hi"
+    let mask: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    let masked_frame: Vec<u8> = [
+        0x81u8,
+        0x82u8,
+        mask[0], mask[1], mask[2], mask[3],
+        'H' ^ mask[0],
+        'i' ^ mask[1],
+    ]
+    let dec2 = decode_ws_frame(masked_frame)
+    assert dec2.is_some()
+    let (op2, pay2, used2) = dec2 ?? (0u8, [], 0u64)
+    assert op2 == WS_OP_TEXT
+    assert used2 == 8u64
+    assert (std.text.from_utf8(pay2) ?? "") == "Hi"
+
+    // 16-bit extended length (200 bytes)
+    let big_bytes = std.bytes.Bytes.new()
+    for _i in 0..200u64 {
+        big_bytes.push_byte('a')
+    }
+    let big_str = big_bytes.to_str() ?? ""
+    let big_frame = encode_ws_text_frame(big_str)
+    assert big_frame[1] == 126u8
+    let dec3 = decode_ws_frame(big_frame)
+    assert dec3.is_some()
+    let (_op3, pay3, used3) = dec3 ?? (0u8, [], 0u64)
+    assert pay3.len() == 200u64
+    assert used3 == 204u64
+
+    // Truncated frame returns .None
+    let short_v: Vec<u8> = [0x81u8, 0x05u8, 'a']
+    assert decode_ws_frame(short_v).is_none()
+}
+
+test "devtools_apple_inspector_utf16le_packet_roundtrip_and_surrogates" {
+    let msg = "{\"method\":\"Console.messageAdded\",\"text\":\"hi 🚀 é\"}"
+    let pkt = encode_apple_inspector_packet(msg)
+    assert pkt.len() > 4u64
+    let byte_len = (pkt[0].to_u64() << 24u64) | (pkt[1].to_u64() << 16u64) | (pkt[2].to_u64() << 8u64) | pkt[3].to_u64()
+    assert byte_len == pkt.len() - 4u64
+    assert (byte_len & 1u64) == 0u64
+
+    let dec = decode_apple_inspector_packet(pkt)
+    assert dec.is_some()
+    let (roundtrip, consumed) = dec ?? ("", 0u64)
+    assert roundtrip == msg
+    assert consumed == pkt.len()
+
+    // Reject odd byte length and unpaired high surrogate
+    let odd_pkt: Vec<u8> = [0u8, 0u8, 0u8, 3u8, 65u8, 0u8, 0u8]
+    assert decode_apple_inspector_packet(odd_pkt).is_none()
+    let lone_surr: Vec<u8> = [0u8, 0u8, 0u8, 2u8, 0x00u8, 0xD8u8]
+    assert decode_apple_inspector_packet(lone_surr).is_none()
+}
+
+test "devtools_bind_localhost_proxy_binds_ephemeral_port" {
+    provide { std.sys.Net.Live } {
+        let (fd, port) = bind_localhost_proxy(0u16)?
+        defer std.sys.Net.close_quiet(move fd)
+        assert port > 0u16
+    }
+}

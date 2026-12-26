@@ -1,0 +1,364 @@
+namespace ns.platforms.run_session
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SyncChangeKind {
+    Created
+    Modified
+    Deleted
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SyncChange {
+    pub rel_path: str
+    pub kind: SyncChangeKind
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct FileFingerprint {
+    pub size: u64
+    pub mtime_ns: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TreeSnapshot {
+    pub entries: Map<str, FileFingerprint> = Map.new()
+}
+
+/// Default directory names excluded when snapshotting a NativeScript project source tree.
+pub fn default_ignore_dirs() -> Vec<str> {
+    ["node_modules", ".git", "platforms", ".ns-vite-build"]
+}
+
+/// Records an own-write path and mtime so `diff_snapshots` suppresses self-inflicted watch churn.
+pub fn record_own_write(mut own_writes: Map<str, i64>, rel_path: str, mtime_ns: i64) {
+    own_writes.insert(ns.fs.normalize_slashes(rel_path), mtime_ns)
+}
+
+priv fn is_ignored_dir(name: str, ignore_dirs: Vec<str>) -> bool {
+    for ig in ignore_dirs {
+        if ig == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Walks `root` iteratively and records `(size, mtime_ns)` fingerprints keyed by forward-slash relative path.
+pub fn snapshot_tree(root: str, ignore_dirs: Vec<str>) -> TreeSnapshot needs { std.sys.Fs } {
+    let entries: Map<str, FileFingerprint> = Map.new()
+    if !ns.fs.is_dir(root) {
+        return TreeSnapshot { entries }
+    }
+    let stack: Vec<(str, str)> = [(root.clone(), "")]
+    while (try stack.pop()).ok() is .Some(frame) {
+        let cur_dir = frame.0
+        let rel_dir = frame.1
+        let items = (try std.sys.Fs.list(cur_dir)).ok() ?? []
+        for entry in items {
+            let full = ns.fs.join_path(cur_dir, entry.name)
+            let rel = if rel_dir.is_empty() {
+                entry.name.clone()
+            } else {
+                "$rel_dir/${entry.name}"
+            }
+            if entry.kind is .Dir {
+                if !is_ignored_dir(entry.name, ignore_dirs) {
+                    stack.push((full, rel))
+                }
+            } else if entry.kind is .File {
+                if (try std.sys.Fs.stat(full)).ok() is .Some(st) {
+                    entries.insert(
+                        ns.fs.normalize_slashes(rel),
+                        FileFingerprint { size: st.len, mtime_ns: st.modified.ns },
+                    )
+                }
+            }
+        }
+    }
+    TreeSnapshot { entries }
+}
+
+/// Pure diff between two snapshots, suppressing self-written paths whose `mtime_ns` matches `own_writes`.
+pub fn diff_snapshots(
+    prev: TreeSnapshot,
+    next: TreeSnapshot,
+    own_writes: Map<str, i64>,
+) -> Vec<SyncChange> {
+    let changes: Vec<SyncChange> = []
+
+    next.entries.for_each { path, fp =>
+        let suppressed = match own_writes.get_view(path) {
+            .Some(wm) => wm.to_owned() == fp.mtime_ns
+            .None => false
+        }
+        if !suppressed {
+            match prev.entries.get_view(path) {
+                .None => changes.push(SyncChange { rel_path: path.clone(), kind: .Created })
+                .Some(prev_fp) => {
+                    let old_fp = prev_fp.to_owned()
+                    if old_fp.size != fp.size || old_fp.mtime_ns != fp.mtime_ns {
+                        changes.push(SyncChange { rel_path: path.clone(), kind: .Modified })
+                    }
+                }
+            }
+        }
+    }
+
+    prev.entries.for_each { path, _prev_fp =>
+        if !next.entries.contains(path) {
+            changes.push(SyncChange { rel_path: path.clone(), kind: .Deleted })
+        }
+    }
+
+    // Deterministic lexical sort by `rel_path`.
+    let n = changes.len()
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        while j < n {
+            if changes[j].rel_path < changes[i].rel_path {
+                let tmp = changes[i].clone()
+                changes[i] = changes[j].clone()
+                changes[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    changes
+}
+
+/// Atomically writes `app/src/debug/AndroidManifest.xml` allowing cleartext HTTP traffic for Vite HMR debug builds.
+pub fn write_android_cleartext_debug_manifest(
+    platform_dir: str,
+) -> str needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let manifest_path = ns.fs.join_path(platform_dir, "app/src/debug/AndroidManifest.xml")
+    let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"\n    xmlns:tools=\"http://schemas.android.com/tools\">\n    <application\n        android:usesCleartextTraffic=\"true\"\n        tools:replace=\"android:usesCleartextTraffic\" />\n</manifest>\n"
+    ns.fs.write_text_atomic(manifest_path, xml)?
+    manifest_path
+}
+
+/// Configures HMR origin routing for Vite dev server (`adb reverse` on Android; loopback on Apple).
+pub fn setup_vite_hmr_origin(
+    device_id: str,
+    platform: ns.core.model.PlatformKind,
+    port: u16,
+    is_emulator: bool,
+) -> str needs { ns.core.ports.ProcessRunner } fails { ns.core.error.CliError } {
+    match platform {
+        .Android => {
+            let adb = ns.core.ports.ProcessRunner.which("adb") ?? "adb"
+            let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                program: adb,
+                args: ["-s", device_id.clone(), "reverse", "tcp:$port", "tcp:$port"],
+            })?
+            if is_emulator {
+                "http://10.0.2.2:$port"
+            } else {
+                "http://127.0.0.1:$port"
+            }
+        }
+        _ => "http://127.0.0.1:$port"
+    }
+}
+
+/// Pushes incremental file mutations to Android via `adb forward` + LiveSync binary TCP frames.
+pub fn sync_changes_to_android(
+    device_id: str,
+    app_id: str,
+    app_out_dir: str,
+    changes: Vec<SyncChange>,
+    port: u16,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Random, ns.core.ports.ProcessRunner } fails { ns.core.error.CliError } {
+    if changes.is_empty() {
+        return 0u64
+    }
+    ns.platforms.devices.setup_android_livesync_forward(device_id, app_id, port)?
+    let ops: Vec<ns.platforms.devices.LiveSyncFileOp> = []
+    for ch in changes {
+        let local_path = ns.fs.resolve_contained_descendant(app_out_dir, ch.rel_path)?
+        let remote_rel = "app/${ns.fs.normalize_slashes(ch.rel_path)}"
+        match ch.kind {
+            .Deleted => ops.push(ns.platforms.devices.LiveSyncFileOp {
+                rel_path: remote_rel,
+                content: .None,
+            })
+            .Created | .Modified => {
+                let bytes = ns.fs.read_bytes_cli(local_path)?
+                ops.push(ns.platforms.devices.LiveSyncFileOp {
+                    rel_path: remote_rel,
+                    content: .Some(bytes),
+                })
+            }
+        }
+    }
+    let count = ops.len()
+    let _ = ns.platforms.devices.push_livesync_batch(port, ops)?
+    count
+}
+
+/// Syncs incremental file mutations into an Apple simulator app container with strict path containment,
+/// then relaunches the app via `simctl terminate`/`launch`.
+pub fn sync_changes_to_apple_sim(
+    device_id: str,
+    app_id: str,
+    app_out_dir: str,
+    changes: Vec<SyncChange>,
+) -> u64 needs { std.sys.Fs, ns.core.ports.ProcessRunner } fails { ns.core.error.CliError } {
+    if changes.is_empty() {
+        return 0u64
+    }
+    let valid_app = ns.core.validate_app_id(app_id)?
+    let container_out = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+        program: "xcrun",
+        args: ["simctl", "get_app_container", device_id.clone(), valid_app.clone(), "app"],
+    })?
+    let container = container_out.stdout.trim()
+    let synced: u64 = 0
+    for ch in changes {
+        let src = ns.fs.resolve_contained_descendant(app_out_dir, ch.rel_path)?
+        let dst = ns.fs.resolve_contained_descendant(container, "app/${ch.rel_path}")?
+        match ch.kind {
+            .Deleted => {
+                ns.fs.remove_file_if_exists(dst)?
+                synced += 1u64
+            }
+            .Created | .Modified => {
+                ns.fs.copy_file_ensured(src, dst)?
+                synced += 1u64
+            }
+        }
+    }
+    let _ = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+        program: "xcrun",
+        args: ["simctl", "terminate", device_id.clone(), valid_app.clone()],
+    })).ok()
+    let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+        program: "xcrun",
+        args: ["simctl", "launch", device_id.clone(), valid_app],
+    })?
+    synced
+}
+
+priv fn build_hook_json(req: ns.core.ports.WatchSessionRequest, files_count: u64) -> str {
+    "{\"projectDir\":${std.json.encode(req.project_dir)},\"platform\":${std.json.encode(req.platform.canonical_name())},\"deviceId\":${std.json.encode(req.device_id)},\"appId\":${std.json.encode(req.app_id)},\"hmr\":${req.hmr},\"files\":$files_count}"
+}
+
+priv fn sync_platform_changes(
+    req: ns.core.ports.WatchSessionRequest,
+    changes: Vec<SyncChange>,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Random, ns.core.ports.ProcessRunner } fails { ns.core.error.CliError } {
+    if changes.is_empty() {
+        return 0u64
+    }
+    match req.platform {
+        .Android => sync_changes_to_android(req.device_id, req.app_id, req.output_dir, changes, req.livesync_port)?
+        .Ios | .VisionOs | .Tvos => sync_changes_to_apple_sim(req.device_id, req.app_id, req.output_dir, changes)?
+        .Custom(_) => changes.len()
+    }
+}
+
+priv fn filter_changes_for_output(output_dir: str, src_changes: Vec<SyncChange>) -> Vec<SyncChange> needs { std.sys.Fs } {
+    let out: Vec<SyncChange> = []
+    for ch in src_changes {
+        let cand_opt = (try ns.fs.resolve_contained_descendant(output_dir, ch.rel_path)).ok()
+        if cand_opt is .Some(p) {
+            if (ch.kind is .Deleted) || ns.fs.is_file(p) {
+                out.push(ch.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Runs the LiveSync watch loop with snapshot diffing, settle debounce, own-write suppression,
+/// lifecycle hooks (`before-watch`, `before-liveSync`, `after-liveSync`), and optional bounded `max_cycles`.
+pub fn run_watch_loop(
+    req: ns.core.ports.WatchSessionRequest,
+) -> ns.core.ports.WatchSessionReport needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Random,
+    ns.core.ports.ProcessRunner,
+    ns.core.ports.HookRunner,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let report = ns.core.ports.WatchSessionReport {}
+
+    if req.hmr && req.bundler == .Vite {
+        if req.platform == .Android {
+            let plat_dir = ns.fs.join_path(req.project_dir, "platforms/android")
+            let manifest = write_android_cleartext_debug_manifest(plat_dir)?
+            report.cleartext_manifest = .Some(manifest)
+        }
+        if req.hmr_port is .Some(hp) {
+            let origin = setup_vite_hmr_origin(req.device_id, req.platform, hp, req.is_emulator)?
+            report.hmr_origin = .Some(origin)
+        }
+    }
+
+    let watch_payload = build_hook_json(req, 0u64)
+    ns.core.ports.HookRunner.run_hook(req.project_dir, "before-watch", watch_payload)?
+
+    ns.core.progress.ProgressSink.emit(.LogLine {
+        source: "watch",
+        level: .Info,
+        text: "Watching ${req.project_dir} for ${req.platform.canonical_name()} LiveSync...",
+    })
+
+    let ignore = default_ignore_dirs()
+    let prev_src = snapshot_tree(req.project_dir, ignore)
+    let prev_out = snapshot_tree(req.output_dir, [])
+    let own_writes: Map<str, i64> = Map.new()
+
+    loop {
+        if req.max_cycles is .Some(limit) && report.cycles >= limit {
+            break
+        }
+        if req.poll_interval_ms > 0u64 {
+            std.sys.Clock.sleep(std.time.Duration { ns: req.poll_interval_ms.to_i64() * 1_000_000i64 })
+        }
+        report.cycles += 1u64
+
+        let next_src = snapshot_tree(req.project_dir, ignore)
+        let next_out = snapshot_tree(req.output_dir, [])
+        let src_changes = diff_snapshots(prev_src, next_src, own_writes)
+        let out_changes = diff_snapshots(prev_out, next_out, own_writes)
+
+        if !src_changes.is_empty() || !out_changes.is_empty() {
+            if req.settle_ms > 0u64 {
+                std.sys.Clock.sleep(std.time.Duration { ns: req.settle_ms.to_i64() * 1_000_000i64 })
+                next_src = snapshot_tree(req.project_dir, ignore)
+                next_out = snapshot_tree(req.output_dir, [])
+                src_changes = diff_snapshots(prev_src, next_src, own_writes)
+                out_changes = diff_snapshots(prev_out, next_out, own_writes)
+            }
+
+            let to_sync: Vec<SyncChange> = if !out_changes.is_empty() {
+                out_changes
+            } else {
+                filter_changes_for_output(req.output_dir, src_changes)
+            }
+
+            let sync_payload = build_hook_json(req, to_sync.len())
+            ns.core.ports.HookRunner.run_hook(req.project_dir, "before-liveSync", sync_payload)?
+            let pushed = sync_platform_changes(req, to_sync)?
+            ns.core.ports.HookRunner.run_hook(req.project_dir, "after-liveSync", sync_payload)?
+
+            report.syncs += 1u64
+            report.files_synced += pushed
+            if pushed > 0u64 {
+                ns.core.progress.ProgressSink.emit(.LogLine {
+                    source: "livesync",
+                    level: .Success,
+                    text: "Synced $pushed file(s) to ${req.device_id}.",
+                })
+            }
+            prev_src = next_src
+            prev_out = next_out
+        }
+    }
+
+    report
+}
