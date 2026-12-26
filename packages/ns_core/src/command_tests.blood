@@ -119,3 +119,18 @@ test "generate_completion_scripts_all_shells" {
     assert fish.contains("complete -c ns")
     assert ps.contains("Register-ArgumentCompleter")
 }
+
+test "parse_command_args_preserves_dash_values_for_known_value_flags" {
+    let parsed = parse_command_args([
+        "--v8-flags", "--expose_gc --max-old-space-size=4096",
+        "--gradle-args", "-Pfoo=bar -x lint",
+        "--key-store-password", "-secret-pass",
+        "--jar", "a.jar",
+        "--jar", "b.jar",
+    ])
+    assert parsed.flag_str("v8-flags") == .Some("--expose_gc --max-old-space-size=4096")
+    assert parsed.flag_str("gradle-args") == .Some("-Pfoo=bar -x lint")
+    assert parsed.flag_str("key-store-password") == .Some("-secret-pass")
+    let jars = parsed.flag_list("jar")
+    assert jars.len() == 2 && jars[0] == "a.jar" && jars[1] == "b.jar"
+}

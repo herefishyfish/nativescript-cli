@@ -25,10 +25,10 @@ test "HookRunnerLive lists, runs, skips on no_hooks, and installs plugin hooks" 
         let listed = ns.core.ports.HookRunner.list_hooks("/hproj")?
         assert listed.len() == 2
         assert listed[0].hook_type == "after-prepare"
-        assert listed[0].source == "project_dir"
+        assert listed[0].source == .ProjectDir
         assert listed[0].sha256.len() == 64
         assert listed[1].hook_type == "before-prepare"
-        assert listed[1].source == "config_inline"
+        assert listed[1].source == .ConfigInline
 
         ns.core.ports.HookRunner.run_hook("/hproj", "after-prepare", "{\"platform\":\"android\"}")?
         ns.core.ports.HookRunner.run_hook("/hproj", "before-prepare", "{}")?

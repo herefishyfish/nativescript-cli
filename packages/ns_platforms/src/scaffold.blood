@@ -355,7 +355,7 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
 
     fn add_native_file(
         project_dir: str,
-        language: str,
+        language: ns.core.ports.NativeLanguage,
         class_name: str,
     ) -> Vec<str> fails { ns.core.error.CliError } {
         let cls = sanitize_class_name(class_name)?
@@ -365,11 +365,10 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
             .None,
         )?
         let res_root = ns.platforms.assets.join_path(project_dir, cfg.app_resources_path)
-        let lang = std.text.ascii_lower_str(language.trim())
         let created: Vec<str> = []
 
-        match lang {
-            "java" => {
+        match language {
+            .Java => {
                 let app_id = ns.core.config.effective_app_id(cfg, .Android)
                 let pkg = if app_id.is_empty() { "org.nativescript.app" } else { app_id }
                 let pkg_path = app_id_to_package_path(pkg)
@@ -377,7 +376,7 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
                 ns.platforms.assets.write_text_ensured(out_path, render_java_class(pkg, cls))?
                 created.push(out_path)
             }
-            "kotlin" | "kt" => {
+            .Kotlin => {
                 let app_id = ns.core.config.effective_app_id(cfg, .Android)
                 let pkg = if app_id.is_empty() { "org.nativescript.app" } else { app_id }
                 let pkg_path = app_id_to_package_path(pkg)
@@ -385,12 +384,12 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
                 ns.platforms.assets.write_text_ensured(out_path, render_kotlin_class(pkg, cls))?
                 created.push(out_path)
             }
-            "swift" => {
+            .Swift => {
                 let out_path = ns.platforms.assets.join_path3(res_root, "iOS/src", "$cls.swift")
                 ns.platforms.assets.write_text_ensured(out_path, render_swift_class(cls))?
                 created.push(out_path)
             }
-            "objective-c" | "objc" | "obj-c" => {
+            .ObjectiveC => {
                 let h_path = ns.platforms.assets.join_path3(res_root, "iOS/src", "$cls.h")
                 let m_path = ns.platforms.assets.join_path3(res_root, "iOS/src", "$cls.m")
                 ns.platforms.assets.write_text_ensured(h_path, render_objc_header(cls))?
@@ -398,9 +397,6 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
                 created.push(h_path)
                 created.push(m_path)
             }
-            _ => fail ns.core.error.usage(
-                "Unsupported native language '$language'. Expected java, kotlin, swift, or objective-c.",
-            )
         }
 
         created
@@ -437,17 +433,17 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
 
     fn generate_resources(
         project_dir: str,
-        kind: str,
+        kind: ns.core.ports.ResourceKind,
         source_image: str,
         background: Option<str>,
     ) -> Vec<str> fails { ns.core.error.CliError } {
         let start_ms = ns.platforms.assets.now_ms()
         ns.core.progress.ProgressSink.emit(.StageStart {
             stage: "resources-generate",
-            detail: "Generating $kind resources from $source_image",
+            detail: "Generating ${kind.canonical_name()} resources from $source_image",
         })
 
-        let defs_path = ns.platforms.assets.resolve_asset_path(ns.platforms.assets.ASSET_IMAGE_DEFINITIONS)?
+        let defs_path = ns.fs.resolve_asset_path(ns.fs.ASSET_IMAGE_DEFINITIONS)?
         let defs_text = ns.platforms.assets.read_text_cli(defs_path)?
         let root = try {
             std.json.Value.parse(defs_text)?
@@ -464,9 +460,8 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
         let android_res = ns.platforms.assets.join_path(res_root, "Android/src/main/res")
         let ios_res = ns.platforms.assets.join_path(res_root, "iOS")
 
-        let kind_low = std.text.ascii_lower_str(kind.trim())
-        let do_icons = kind_low == "icons" || kind_low == "icon" || kind_low == "all" || kind_low.is_empty()
-        let do_splashes = kind_low == "splashes" || kind_low == "splash" || kind_low == "all"
+        let do_icons = kind is .Icons
+        let do_splashes = kind is .Splashes
 
         let created: Vec<str> = []
 
@@ -553,13 +548,10 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
 
     fn init_tests(
         project_dir: str,
-        framework: str,
+        framework: ns.core.ports.TestFramework,
         disable_install: bool,
     ) -> Vec<str> fails { ns.core.error.CliError } {
-        let fw = std.text.ascii_lower_str(framework.trim())
-        if fw != "vitest" && fw != "jasmine" && fw != "mocha" && fw != "qunit" {
-            fail ns.core.error.usage("Unsupported test framework '$framework'. Expected vitest, jasmine, mocha, or qunit.")
-        }
+        let fw = framework.canonical_name()
 
         let cfg = ns.core.ports.ConfigLoader.load_project_config(
             project_dir,
@@ -569,7 +561,7 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
         let is_ts = ns.platforms.assets.path_exists(ns.platforms.assets.join_path(project_dir, "tsconfig.json"))
         let ext = if is_ts { "ts" } else { "js" }
 
-        let test_res_dir = ns.platforms.assets.resolve_asset_path(ns.platforms.assets.ASSET_TEST_RESOURCES_DIR)?
+        let test_res_dir = ns.fs.resolve_asset_path(ns.fs.ASSET_TEST_RESOURCES_DIR)?
         let copied: Vec<str> = []
 
         // Copy example test file into `<appPath>/tests/example.<ext>`.
@@ -618,7 +610,7 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
         }
 
         if !disable_install {
-            let deps_path = ns.platforms.assets.resolve_asset_path(ns.platforms.assets.ASSET_TEST_DEPENDENCIES)?
+            let deps_path = ns.fs.resolve_asset_path(ns.fs.ASSET_TEST_DEPENDENCIES)?
             let deps_raw = ns.platforms.assets.read_text_cli(deps_path)?
             let (dev_pkgs, prod_pkgs) = select_test_dependencies(deps_raw, fw, is_ts)?
             let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), .None)?

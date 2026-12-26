@@ -116,7 +116,7 @@ test "parse_sfnt_font reads TTF and OTF name + OS/2 tables natively" {
         false,
     )
     let ttf = ns.infra.fonts.parse_sfnt_font(ttf_bytes, "inter-b.ttf", "/app/fonts/inter-b.ttf")
-    assert ttf.format == "ttf"
+    assert ttf.format == .Ttf
     assert ttf.font_family == "Inter"
     assert ttf.font_subfamily == "Bold"
     assert ttf.css_weight == 700u32
@@ -132,7 +132,7 @@ test "parse_sfnt_font reads TTF and OTF name + OS/2 tables natively" {
         false,
     )
     let otf = ns.infra.fonts.parse_sfnt_font(otf_bytes, "ssp.otf", "/app/fonts/ssp.otf")
-    assert otf.format == "otf"
+    assert otf.format == .Otf
     assert otf.font_family == "Source Sans Pro"
     assert otf.font_subfamily == "SemiBold"
     assert otf.css_weight == 600u32
@@ -148,7 +148,7 @@ test "parse_sfnt_font reads TTF and OTF name + OS/2 tables natively" {
         true,
     )
     let mac = ns.infra.fonts.parse_sfnt_font(mac_bytes, "hn.ttf", "/app/fonts/hn.ttf")
-    assert mac.format == "ttf"
+    assert mac.format == .Ttf
     assert mac.font_family == "Helvetica Neue"
     assert mac.font_subfamily == "Light"
     assert mac.css_weight == 300u32
@@ -160,7 +160,7 @@ test "parse_sfnt_font falls back safely to filename on invalid bytes and scan_fo
     assert fb.font_family == "Roboto"
     assert fb.font_subfamily == "ExtraBold"
     assert fb.css_weight == 800u32
-    assert fb.format == "ttf"
+    assert fb.format == .Ttf
 
     provide {
         std.sys.MemFs(),
@@ -176,9 +176,9 @@ test "parse_sfnt_font falls back safely to filename on invalid bytes and scan_fo
         assert scanned.len() == 2
         assert scanned[0].font_family == "Fira Code"
         assert scanned[0].css_weight == 500u32
-        assert scanned[0].format == "otf"
+        assert scanned[0].format == .Otf
         assert scanned[1].font_family == "Lato"
         assert scanned[1].css_weight == 400u32
-        assert scanned[1].format == "ttf"
+        assert scanned[1].format == .Ttf
     }
 }

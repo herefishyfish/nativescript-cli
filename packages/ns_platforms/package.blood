@@ -1,10 +1,11 @@
 Package {
     name: "ns_platforms"
     src: "src"
-    caps: [.Fs, .Env, .Process, .Net, .Clock, .Stdio]
-    test_caps: [.Fs, .Env, .Process, .Net, .Clock, .Stdio]
+    caps: [.Fs, .Env, .Process, .Net, .Clock, .Stdio, .Random]
+    test_caps: [.Fs, .Env, .Process, .Net, .Clock, .Stdio, .Random]
     deps: [
         Dep { name: "ns_core" },
+        Dep { name: "ns_fs", caps: [.Fs, .Env, .Process, .Clock] },
         Dep { name: "xml", source: .Blood },
         Dep { name: "semver", source: .Blood },
     ]

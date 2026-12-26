@@ -20,6 +20,15 @@ pub fn PluginPackageInfo.has_any_native(p: PluginPackageInfo) -> bool {
     p.has_android_native || p.has_ios_native || p.has_visionos_native || p.has_tvos_native
 }
 
+pub fn PluginPackageInfo.native_tags(p: PluginPackageInfo) -> str {
+    let tags: Vec<str> = []
+    if p.has_android_native { tags.push("Android") }
+    if p.has_ios_native { tags.push("iOS") }
+    if p.has_visionos_native { tags.push("visionOS") }
+    if p.has_tvos_native { tags.push("tvOS") }
+    if tags.is_empty() { "JS" } else { std.text.join(tags, ",") }
+}
+
 @derive(Eq, Show, std.Json)
 pub struct ResolvedPluginGraph {
     /// Topologically sorted plugins (`@nativescript/core` closure first).

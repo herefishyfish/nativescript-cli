@@ -142,6 +142,15 @@ pub fn PackageManagerKind.canonical_name(pm: PackageManagerKind) -> str {
     }
 }
 
+pub fn PackageManagerKind.program_name(pm: PackageManagerKind) -> str {
+    match pm {
+        .Npm => "npm"
+        .Yarn | .Yarn2 => "yarn"
+        .Pnpm => "pnpm"
+        .Bun => "bun"
+    }
+}
+
 @derive(Copy, Eq, Hash, Show, std.Json)
 pub enum ProjectFramework {
     Angular

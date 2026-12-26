@@ -65,6 +65,7 @@ pub struct NativeSourceSpec {
 
 @derive(Eq, Show, std.Json)
 pub struct AndroidPlatformConfig {
+    @std.Json(omit_empty)
     pub id: Option<str> = .None
     @std.Json(rename: "runtimePackageName", omit_empty)
     pub runtime_package_name: Option<str> = .None
@@ -101,6 +102,7 @@ pub struct AndroidPlatformConfig {
 
 @derive(Eq, Show, std.Json)
 pub struct ApplePlatformConfig {
+    @std.Json(omit_empty)
     pub id: Option<str> = .None
     @std.Json(rename: "runtimePackageName", omit_empty)
     pub runtime_package_name: Option<str> = .None
@@ -115,6 +117,7 @@ pub struct ApplePlatformConfig {
 @derive(Eq, Show, std.Json)
 pub struct NativeScriptConfig {
     pub id: str = ""
+    @std.Json(omit_empty)
     pub main: Option<str> = .None
     @std.Json(rename: "appPath")
     pub app_path: str = "app"
@@ -125,7 +128,8 @@ pub struct NativeScriptConfig {
     @std.Json(rename: "projectName")
     pub project_name: str = ""
     pub shared: bool = false
-    pub bundler: str = "webpack"
+    @std.Json(omit_empty)
+    pub bundler: Option<str> = .None
     @std.Json(rename: "bundlerConfigPath", omit_empty)
     pub bundler_config_path: Option<str> = .None
     @std.Json(rename: "webpackConfigPath", omit_empty)
@@ -136,6 +140,7 @@ pub struct NativeScriptConfig {
     pub legacy_package_manager: Option<str> = .None
     @std.Json(rename: "overridePods", omit_empty)
     pub override_pods: Option<bool> = .None
+    @std.Json(omit_empty)
     pub profiling: Option<str> = .None
     @std.Json(rename: "cssParser", omit_empty)
     pub css_parser: Option<str> = .None
@@ -165,6 +170,68 @@ pub struct NativeScriptConfig {
 pub enum StaticParseOutcome {
     Resolved(NativeScriptConfig)
     NeedsDynamicEval(str)
+}
+
+@derive(Eq, Show)
+pub enum StaticPatchOutcome {
+    Patched(str)
+    NeedsDynamicEval(str)
+}
+
+/// Returns the effective bundler name (`"webpack"` when not explicitly set in config).
+pub fn NativeScriptConfig.effective_bundler(cfg: NativeScriptConfig) -> str {
+    match cfg.bundler {
+        .Some(b) if !b.trim().is_empty() => b.clone()
+        _ => "webpack"
+    }
+}
+
+/// Effective app ID for a given platform (`cfg.<platform>.id ?? cfg.id`).
+pub fn NativeScriptConfig.effective_app_id(cfg: NativeScriptConfig, platform: ns.core.model.PlatformKind) -> str {
+    let plat_id: Option<str> = match platform {
+        .Android => cfg.android.id.clone()
+        .Ios => cfg.ios.id.clone()
+        .VisionOs => cfg.visionos.id.clone()
+        .Tvos => cfg.tvos.id.clone()
+        .Custom(_) => .None
+    }
+    match plat_id {
+        .Some(s) if !s.is_empty() => s
+        _ => cfg.id.clone()
+    }
+}
+
+/// Returns the configured runtime package override (`<platform>.runtimePackageName`), if any.
+pub fn NativeScriptConfig.runtime_package_override(cfg: NativeScriptConfig, platform: ns.core.model.PlatformKind) -> Option<str> {
+    let raw: Option<str> = match platform {
+        .Android => cfg.android.runtime_package_name.clone()
+        .Ios => cfg.ios.runtime_package_name.clone()
+        .VisionOs => cfg.visionos.runtime_package_name.clone()
+        .Tvos => cfg.tvos.runtime_package_name.clone()
+        .Custom(_) => .None
+    }
+    match raw {
+        .Some(s) if !s.trim().is_empty() => .Some(s)
+        _ => .None
+    }
+}
+
+/// Returns the effective runtime package name for a platform (`override ?? platform.default_runtime_package()`).
+pub fn NativeScriptConfig.runtime_package(cfg: NativeScriptConfig, platform: ns.core.model.PlatformKind) -> str {
+    match cfg.runtime_package_override(platform) {
+        .Some(over) => over
+        .None => platform.default_runtime_package()
+    }
+}
+
+/// Returns the Apple platform config block corresponding to `platform` (`.Ios`, `.VisionOs`, `.Tvos`).
+pub fn NativeScriptConfig.apple_config(cfg: NativeScriptConfig, platform: ns.core.model.PlatformKind) -> ApplePlatformConfig {
+    match platform {
+        .Ios => cfg.ios.clone()
+        .VisionOs => cfg.visionos.clone()
+        .Tvos => cfg.tvos.clone()
+        _ => ApplePlatformConfig {}
+    }
 }
 
 // Static TS/JS/JSON lexer/transcoder and `parse_static_config` live in sibling `config_parser.blood`.
@@ -422,7 +489,12 @@ pub fn config_from_json(json_text: str, source_kind: ConfigSourceKind, source_fi
                     "buildPath" => cfg.build_path = v.as_str() ?? "platforms"
                     "projectName" => cfg.project_name = v.as_str() ?? ""
                     "shared" => cfg.shared = v.as_bool() ?? false
-                    "bundler" => cfg.bundler = v.as_str() ?? "webpack"
+                    "bundler" => {
+                        cfg.bundler = match v.as_str() {
+                            .Some(s) if !s.trim().is_empty() => .Some(s)
+                            _ => .None
+                        }
+                    }
                     "bundlerConfigPath" => cfg.bundler_config_path = v.as_str()
                     "webpackConfigPath" => cfg.webpack_config_path = v.as_str()
                     "webpackPackageName" => cfg.webpack_package_name = v.as_str()
@@ -455,17 +527,7 @@ pub fn config_from_json(json_text: str, source_kind: ConfigSourceKind, source_fi
 
 /// Effective app ID for a given platform (`cfg.<platform>.id ?? cfg.id`).
 pub fn effective_app_id(cfg: NativeScriptConfig, platform: ns.core.model.PlatformKind) -> str {
-    let plat_id: Option<str> = match platform {
-        .Android => cfg.android.id.clone()
-        .Ios => cfg.ios.id.clone()
-        .VisionOs => cfg.visionos.id.clone()
-        .Tvos => cfg.tvos.id.clone()
-        .Custom(_) => .None
-    }
-    match plat_id {
-        .Some(s) if !s.is_empty() => s
-        _ => cfg.id.clone()
-    }
+    cfg.effective_app_id(platform)
 }
 
 priv fn lookup_json_path(raw_json: str, parts: Vec<str>, start_idx: u64) -> Option<str> {
@@ -481,13 +543,29 @@ priv fn lookup_json_path(raw_json: str, parts: Vec<str>, start_idx: u64) -> Opti
         }
         idx += 1
     }
-    match cur.as_str() {
-        .Some(s) => .Some(s)
-        .None => .Some(cur.encode())
+    match cur {
+        .Null => .None
+        _ => match cur.as_str() {
+            .Some(s) => .Some(s)
+            .None => .Some(cur.encode())
+        }
     }
 }
 
-/// Dot-path reader (`"id"`, `"android.v8Flags"`, `"android.release.pluginReplacements"`, `"cli.packageManager"`, `"windows"`, etc.).
+priv fn lookup_apple_path(apple: ApplePlatformConfig, parts: Vec<str>) -> Option<str> {
+    if parts.len() == 2 {
+        match parts[1] {
+            "SPMPackages" => return .Some(std.json.encode(apple.spm_packages))
+            "NativeSource" => return .Some(std.json.encode(apple.native_source))
+            _ => {}
+        }
+    }
+    lookup_json_path(std.json.encode(apple), parts, 1)
+}
+
+/// Dot-path reader covering every field on `NativeScriptConfig`, `AndroidPlatformConfig`,
+/// `ApplePlatformConfig` (`ios`/`visionos`/`tvos`), `CliConfigSection`, `EmbedConfig`,
+/// `runtimeOptions`, `android.extra_raw_json`, and `custom_blocks_raw_json`.
 pub fn config_get_path(cfg: NativeScriptConfig, dot_path: str) -> Option<str> {
     let trimmed = dot_path.trim()
     if trimmed.is_empty() { return .None }
@@ -495,93 +573,42 @@ pub fn config_get_path(cfg: NativeScriptConfig, dot_path: str) -> Option<str> {
     let head = parts[0]
     if parts.len() == 1 {
         return match head {
-            "id" => .Some(cfg.id.clone())
-            "main" => cfg.main.clone()
-            "appPath" => .Some(cfg.app_path.clone())
-            "appResourcesPath" => .Some(cfg.app_resources_path.clone())
-            "buildPath" => .Some(cfg.build_path.clone())
-            "projectName" => .Some(cfg.project_name.clone())
-            "shared" => .Some(if cfg.shared { "true" } else { "false" })
-            "bundler" => .Some(cfg.bundler.clone())
-            "bundlerConfigPath" => cfg.bundler_config_path.clone()
-            "webpackConfigPath" => cfg.webpack_config_path.clone()
-            "webpackPackageName" => cfg.webpack_package_name.clone()
+            "bundler" => .Some(cfg.effective_bundler())
             "packageManager" => match cfg.cli.package_manager {
                 .Some(pm) => .Some(pm.clone())
                 .None => cfg.legacy_package_manager.clone()
             }
-            "profiling" => cfg.profiling.clone()
-            "cssParser" => cfg.css_parser.clone()
             "runtimeOptions" => cfg.runtime_options_raw_json.clone()
-            "android" => .Some(std.json.encode(cfg.android))
-            "ios" => .Some(std.json.encode(cfg.ios))
-            "visionos" => .Some(std.json.encode(cfg.visionos))
-            "tvos" => .Some(std.json.encode(cfg.tvos))
-            "cli" => .Some(std.json.encode(cfg.cli))
-            "embed" => .Some(std.json.encode(cfg.embed))
-            _ => match cfg.custom_blocks_raw_json.get_view(head) {
-                .Some(v) => .Some(v.to_owned())
-                .None => .None
+            "hooks" => .Some(std.json.encode(cfg.hooks))
+            "ignoredNativeDependencies" => .Some(std.json.encode(cfg.ignored_native_dependencies))
+            "source_kind" | "source_file" | "custom_blocks_raw_json" | "runtimeOptionsRawJson" => .None
+            _ => match lookup_json_path(std.json.encode(cfg), parts, 0) {
+                .Some(v) => .Some(v)
+                .None => match cfg.custom_blocks_raw_json.get_view(head) {
+                    .Some(v) => .Some(v.to_owned())
+                    .None => .None
+                }
             }
         }
     }
 
-    let second = parts[1]
     match head {
-        "cli" => match second {
-            "packageManager" => cfg.cli.package_manager.clone()
-            "pathsToClean" => match cfg.cli.paths_to_clean {
-                .Some(v) => .Some(std.json.encode(v))
-                .None => .None
-            }
-            "additionalPathsToClean" => match cfg.cli.additional_paths_to_clean {
-                .Some(v) => .Some(std.json.encode(v))
-                .None => .None
-            }
-            _ => .None
-        }
-        "embed" => match second {
-            "hostProjectPath" => cfg.embed.host_project_path.clone()
-            "hostProjectModuleName" => cfg.embed.host_project_module_name.clone()
-            _ => .None
-        }
         "android" => {
-            if parts.len() == 2 {
-                let direct: Option<str> = match second {
-                    "id" => cfg.android.id.clone()
-                    "runtimePackageName" => cfg.android.runtime_package_name.clone()
-                    "pluginBuildLocation" => cfg.android.plugin_build_location.clone()
-                    "v8Flags" => cfg.android.v8_flags.clone()
-                    "markingMode" => cfg.android.marking_mode.clone()
-                    "codeCache" => match cfg.android.code_cache { .Some(b) => .Some(if b { "true" } else { "false" }), .None => .None }
-                    "forceLog" => match cfg.android.force_log { .Some(b) => .Some(if b { "true" } else { "false" }), .None => .None }
-                    "suppressCallJSMethodExceptions" => match cfg.android.suppress_call_js_method_exceptions { .Some(b) => .Some(if b { "true" } else { "false" }), .None => .None }
-                    _ => .None
+            if parts[1] != "extra_raw_json" {
+                if lookup_json_path(std.json.encode(cfg.android), parts, 1) is .Some(v) {
+                    return .Some(v)
                 }
-                if direct.is_some() { return direct }
             }
             match cfg.android.extra_raw_json {
                 .Some(raw) => lookup_json_path(raw, parts, 1)
                 .None => .None
             }
         }
-        "ios" => match second {
-            "id" => cfg.ios.id.clone()
-            "runtimePackageName" => cfg.ios.runtime_package_name.clone()
-            "SPMPackages" => .Some(std.json.encode(cfg.ios.spm_packages))
-            "NativeSource" => .Some(std.json.encode(cfg.ios.native_source))
-            _ => .None
-        }
-        "visionos" => match second {
-            "id" => cfg.visionos.id.clone()
-            "runtimePackageName" => cfg.visionos.runtime_package_name.clone()
-            _ => .None
-        }
-        "tvos" => match second {
-            "id" => cfg.tvos.id.clone()
-            "runtimePackageName" => cfg.tvos.runtime_package_name.clone()
-            _ => .None
-        }
+        "ios" => lookup_apple_path(cfg.ios, parts)
+        "visionos" => lookup_apple_path(cfg.visionos, parts)
+        "tvos" => lookup_apple_path(cfg.tvos, parts)
+        "cli" => lookup_json_path(std.json.encode(cfg.cli), parts, 1)
+        "embed" => lookup_json_path(std.json.encode(cfg.embed), parts, 1)
         "runtimeOptions" => match cfg.runtime_options_raw_json {
             .Some(raw) => lookup_json_path(raw, parts, 1)
             .None => .None

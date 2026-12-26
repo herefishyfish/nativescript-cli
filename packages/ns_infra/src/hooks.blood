@@ -62,7 +62,7 @@ priv fn discover_all_hooks(project_dir: str) -> Vec<ns.core.ports.DiscoveredHook
                     hook_type: te.name.clone(),
                     name: fe.name.clone(),
                     full_path,
-                    source: "project_dir",
+                    source: .ProjectDir,
                     sha256: digest,
                 })
             }
@@ -88,7 +88,7 @@ priv fn discover_all_hooks(project_dir: str) -> Vec<ns.core.ports.DiscoveredHook
                 hook_type: entry.r#type.clone(),
                 name: ns.infra.file_basename(full_path),
                 full_path,
-                source: "config_inline",
+                source: .ConfigInline,
                 sha256: digest,
             })
         }

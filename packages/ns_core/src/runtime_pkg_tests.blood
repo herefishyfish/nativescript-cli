@@ -8,6 +8,7 @@ test "project_runtime_package_json_android_strips_cli_fields" {
         android: ns.core.config.AndroidPlatformConfig {
             v8_flags: .Some("--expose_gc"),
             marking_mode: .Some("none"),
+            free_memory_ratio: .Some(0.35),
         },
         cli: ns.core.config.CliConfigSection { package_manager: .Some("pnpm") },
     }
@@ -24,6 +25,7 @@ test "project_runtime_package_json_android_strips_cli_fields" {
     assert out.contains("\"main\": \"bundle.abc123\"")
     assert out.contains("\"id\": \"org.ns.demo\"")
     assert out.contains("\"v8Flags\": \"--expose_gc\"")
+    assert out.contains("\"freeMemoryRatio\": 0.35")
     assert out.contains("\"version\": \"9.0.0\"")
     assert out.contains("\"gradle\": \"8.11\"")
     assert !out.contains("packageManager")
@@ -55,4 +57,38 @@ test "project_runtime_package_json_ios_debug_vs_release" {
     })?
     assert !rel_json.contains("forwardStdio")
     assert !rel_json.contains("logFormat")
+}
+
+test "project_runtime_package_json_uses_visionos_and_tvos_apple_config" {
+    let cfg = ns.core.config.NativeScriptConfig {
+        id: "org.ns.multi",
+        ios: ns.core.config.ApplePlatformConfig { discard_uncaught_js_exceptions: .Some(false) },
+        visionos: ns.core.config.ApplePlatformConfig {
+            id: .Some("org.ns.vision"),
+            discard_uncaught_js_exceptions: .Some(true),
+        },
+        tvos: ns.core.config.ApplePlatformConfig {
+            id: .Some("org.ns.tv"),
+            discard_uncaught_js_exceptions: .Some(true),
+        },
+    }
+    let vision_json = project_runtime_package_json(RuntimeProjectionInput {
+        project_name: "multi",
+        config: cfg.clone(),
+        platform: .VisionOs,
+        runtime_version: "9.1.0",
+        release: true,
+    })?
+    assert vision_json.contains("\"id\": \"org.ns.vision\"")
+    assert vision_json.contains("\"discardUncaughtJsExceptions\": true")
+
+    let tv_json = project_runtime_package_json(RuntimeProjectionInput {
+        project_name: "multi",
+        config: cfg,
+        platform: .Tvos,
+        runtime_version: "9.1.0",
+        release: true,
+    })?
+    assert tv_json.contains("\"id\": \"org.ns.tv\"")
+    assert tv_json.contains("\"discardUncaughtJsExceptions\": true")
 }

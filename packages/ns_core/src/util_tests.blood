@@ -1,0 +1,102 @@
+namespace ns.core
+
+test "core_util_helpers_bom_map_split_validation_and_escaping" {
+    // BOM strip
+    let bom = std.bytes.Bytes.new()
+    bom.push_byte(239u8)
+    bom.push_byte(187u8)
+    bom.push_byte(191u8)
+    bom.push_str("abc")
+    assert strip_utf8_bom(bom.to_str() ?? "") == "abc"
+    assert strip_utf8_bom("plain") == "plain"
+
+    // Sorted map encoding
+    let m: Map<str, str> = Map.new()
+    m.insert("z", "1")
+    m.insert("a", "2")
+    let enc = encode_sorted_str_map(m)
+    let a_pos = (try enc.find("\"a\"")).ok() ?? 999
+    let z_pos = (try enc.find("\"z\"")).ok() ?? 0
+    assert a_pos < z_pos
+
+    // split_eq
+    let (k1, v1) = split_eq("FOO=bar=baz")
+    assert k1 == "FOO" && v1 == .Some("bar=baz")
+    let (k2, v2) = split_eq("FLAG")
+    assert k2 == "FLAG" && v2 == .None
+
+    // validate_safe_segment & validate_app_id
+    assert validate_safe_segment("my-plugin")? == "my-plugin"
+    assert (try validate_safe_segment("..")).is_err()
+    assert (try validate_safe_segment("a/b")).is_err()
+    assert (try validate_safe_segment("C:x")).is_err()
+
+    assert validate_app_id("org.nativescript.my_app-1")? == "org.nativescript.my_app-1"
+    assert (try validate_app_id("")).is_err()
+    assert (try validate_app_id("com.a;rm -rf /")).is_err()
+    assert (try validate_app_id("-bad")).is_err()
+    assert (try validate_app_id("com..bad")).is_err()
+
+    // Escaping helpers
+    assert posix_shell_quote("a'b") == "'a'\\''b'"
+    assert escape_single_quoted_js("a'b\\c\n\r") == "a\\'b\\\\c\\n\\r"
+    assert escape_xml_text("<a & \"b\">") == "&lt;a &amp; &quot;b&quot;&gt;"
+
+    // Strict RFC 8259 numbers
+    assert is_strict_json_number("0")
+    assert is_strict_json_number("-42")
+    assert is_strict_json_number("3.14")
+    assert is_strict_json_number("1e10")
+    assert is_strict_json_number("-0.5E-2")
+    assert !is_strict_json_number("NaN")
+    assert !is_strict_json_number("Infinity")
+    assert !is_strict_json_number("-Infinity")
+    assert !is_strict_json_number("0123")
+    assert !is_strict_json_number("+1")
+    assert !is_strict_json_number(".5")
+    assert !is_strict_json_number("1.")
+    assert !is_strict_json_number("0x10")
+    assert !is_strict_json_number("1_000")
+
+    // short_hash
+    assert short_hash("0123456789abcdef") == "0123456789ab"
+    assert short_hash("abc") == "abc"
+}
+
+test "ports_enums_labels_and_sanitized_hook_build_payload" {
+    assert ns.core.model.PackageManagerKind.Yarn2.program_name() == "yarn"
+    assert ns.core.ports.DeviceState.EmulatorRunning.label() == "EmulatorRunning"
+    assert ns.core.ports.CheckStatus.Pass.label() == "PASS"
+    assert ns.core.ports.ExtensionKind.parse("blood_native") == .Some(.BloodNative)
+    assert ns.core.ports.ExtensionKind.NodeMap.label() == "node_map"
+    assert ns.core.ports.HookSource.parse("config_inline") == .Some(.ConfigInline)
+    assert ns.core.ports.FontFormat.parse("otf") == .Some(.Otf)
+    assert ns.core.ports.NativeLanguage.parse("objc") == .Some(.ObjectiveC)
+    assert ns.core.ports.ResourceKind.parse("splashes") == .Some(.Splashes)
+    assert ns.core.ports.TestFramework.parse("vitest") == .Some(.Vitest)
+    assert ns.core.ports.TypingsFormat.parse("moduleGlobalCompat") == .Some(.ModuleGlobalCompat)
+
+    let plug = ns.core.plugins.PluginPackageInfo {
+        name: "@acme/plug",
+        version: "1.0.0",
+        package_dir: "node_modules/@acme/plug",
+        has_android_native: true,
+        has_visionos_native: true,
+    }
+    assert plug.native_tags() == "Android,visionOS"
+
+    // Sanitized HookBuildPayload strips keystore secrets
+    let req = ns.core.ports.BuildRequest {
+        project_dir: "/proj",
+        platform: .Android,
+        release: true,
+        key_store_path: .Some("/keys/release.keystore"),
+        key_store_password: .Some("TOP_SECRET_STORE_PW"),
+        key_store_alias: .Some("myalias"),
+        key_store_alias_password: .Some("TOP_SECRET_ALIAS_PW"),
+    }
+    let payload_json = std.json.encode(req.to_hook_payload())
+    assert payload_json.contains("myalias")
+    assert !payload_json.contains("TOP_SECRET_STORE_PW")
+    assert !payload_json.contains("TOP_SECRET_ALIAS_PW")
+}

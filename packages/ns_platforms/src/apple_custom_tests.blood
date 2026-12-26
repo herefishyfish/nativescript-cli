@@ -90,8 +90,8 @@ test "assets_resolution_and_shell_arg_splitting" {
         std.sys.Process.Test,
     } {
         std.sys.Fs.make_dir_all("/override-assets/vendor/gradle-plugin")?
-        let found = ns.platforms.assets.resolve_asset_path(ns.platforms.assets.ASSET_GRADLE_PLUGIN_DIR)?
-        assert found == "/override-assets/vendor/gradle-plugin"
+        let found = ns.fs.resolve_asset_path(ns.fs.ASSET_GRADLE_PLUGIN_DIR)?
+        assert ns.fs.normalize_slashes(found) == "/override-assets/vendor/gradle-plugin"
     }
 }
 

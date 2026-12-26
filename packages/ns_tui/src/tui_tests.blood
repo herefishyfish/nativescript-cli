@@ -7,7 +7,7 @@ priv fn sample_state() -> ns.tui.state.TuiState {
         app_path: "src",
         app_resources_path: "App_Resources",
         build_path: "platforms",
-        bundler: "vite",
+        bundler: .Some("vite"),
         source_kind: .NativeStaticTs,
         source_file: .Some("nativescript.config.ts"),
     }
@@ -86,7 +86,7 @@ priv fn sample_state() -> ns.tui.state.TuiState {
             hook_type: "before-prepare",
             name: "check-env.js",
             full_path: "/workspace/demo-app/hooks/before-prepare/check-env.js",
-            source: "project",
+            source: .ProjectDir,
             sha256: "abcdef0123456789abcdef0123456789",
         },
     ]))
@@ -103,7 +103,7 @@ priv fn sample_state() -> ns.tui.state.TuiState {
             font_family: "Inter",
             font_subfamily: "Bold",
             css_weight: 700u32,
-            format: "ttf",
+            format: .Ttf,
         },
     ]))
 

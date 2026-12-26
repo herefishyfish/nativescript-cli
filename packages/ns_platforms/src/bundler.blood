@@ -122,12 +122,14 @@ pub fn detect_project_bundler(
     project_dir: str,
     cfg: ns.core.config.NativeScriptConfig,
 ) -> ns.core.model.BundlerKind needs { std.sys.Fs } {
-    let configured = cfg.bundler.trim()
-    if !configured.is_empty() && std.text.ascii_lower_str(configured) != "webpack" {
-        return ns.core.model.BundlerKind.parse(configured)
+    if cfg.bundler is .Some(configured) {
+        let trimmed = configured.trim()
+        if !trimmed.is_empty() {
+            return ns.core.model.BundlerKind.parse(trimmed)
+        }
     }
 
-    // If explicitly set to webpack or default, still auto-detect Vite or Rspack if webpack config is absent.
+    // No explicit `bundler` in config: auto-detect Webpack, Vite, or Rspack from project files.
     let has_webpack_cfg = ns.platforms.assets.path_exists(ns.platforms.assets.join_path(project_dir, "webpack.config.js"))
         || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(project_dir, "webpack.config.cjs"))
         || ns.platforms.assets.path_exists(ns.platforms.assets.join_path(project_dir, "webpack.config.mjs"))

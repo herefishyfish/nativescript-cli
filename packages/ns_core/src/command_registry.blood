@@ -1,0 +1,246 @@
+namespace ns.core.command
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CommandCategory {
+    Project
+    Platform
+    BuildRun
+    DebugTest
+    PluginHooks
+    Resources
+    Device
+    AppStore
+    Environment
+    HelpDev
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CommandSpec {
+    /// Pipe-delimited canonical key matching legacy CLI, e.g. `"platform|*list"`, `"build|android"`.
+    pub id: str
+    /// Normalized space-separated display form, e.g. `"platform list"`, `"build android"`.
+    pub display: str
+    /// Space-separated aliases (e.g. `["devices list", "devices"]`).
+    pub aliases: Vec<str> = []
+    pub category: CommandCategory
+    pub summary: str
+    pub usage: str
+    pub requires_project: bool = true
+    pub allow_unknown_options: bool = false
+    pub hidden: bool = false
+}
+
+@derive(Eq, Show)
+pub struct CommandRegistry {
+    pub commands: Vec<CommandSpec> = []
+}
+
+priv fn spec(
+    id: str,
+    display: str,
+    aliases: Vec<str>,
+    category: CommandCategory,
+    summary: str,
+    usage: str,
+    requires_project: bool,
+) -> CommandSpec {
+    CommandSpec {
+        id: id.clone(),
+        display: display.clone(),
+        aliases: aliases.clone(),
+        category,
+        summary: summary.clone(),
+        usage: usage.clone(),
+        requires_project,
+    }
+}
+
+priv fn add_project_commands(mut cmds: Vec<CommandSpec>) {
+    cmds.push(spec("create", "create", [], .Project, "Creates a new NativeScript project from a template.", "ns create [projectName] [--template <name>] [--appid <id>]", false))
+    cmds.push(spec("clean", "clean", [], .Project, "Cleans hooks, platforms, and node_modules (supports --dry-run).", "ns clean [--dry-run] [--json]", false))
+    cmds.push(spec("config|*list", "config list", ["config"], .Project, "Lists resolved nativescript.config settings.", "ns config [list] [--platform <p>] [--json]", true))
+    cmds.push(spec("config|get", "config get", [], .Project, "Reads a dot-path key from nativescript.config.", "ns config get <key> [--platform <p>]", true))
+    cmds.push(spec("config|set", "config set", [], .Project, "Updates a key in static nativescript.config.", "ns config set <key> <value>", true))
+    cmds.push(spec("install", "install", [], .Project, "Installs project dependencies and platforms or a module.", "ns install [moduleName]", true))
+    cmds.push(spec("migrate", "migrate", [], .Project, "Migrates project dependencies and configuration.", "ns migrate", true))
+    cmds.push(spec("update", "update", [], .Project, "Updates NativeScript core, runtimes, and bundler.", "ns update [version]", true))
+    cmds.push(spec("info", "info", [], .Project, "Displays CLI, core, runtime, and bundler versions.", "ns info [--json]", true))
+    cmds.push(spec("fonts", "fonts", [], .Project, "Scans app fonts (.ttf/.otf) and outputs CSS properties.", "ns fonts [--json]", true))
+    cmds.push(spec("generate", "generate", [], .Project, "Generates components/modules via Angular schematics.", "ns generate [schematic...]", true))
+    cmds.push(spec("start", "start", [], .Project, "Starts the interactive NativeScript TUI dashboard.", "ns start", false))
+    cmds.push(spec("tui", "tui", [], .Project, "Launches the interactive NativeScript TUI workspace.", "ns tui", false))
+    cmds.push(spec("embed", "embed", [], .Project, "Prepares project for embedding in a native host app.", "ns embed <platform> [hostProjectPath] [hostProjectModuleName]", true))
+    cmds.push(spec("native|add", "native add", [], .Project, "Adds native source files (java, kotlin, swift, objective-c).", "ns native add <java|kotlin|swift|objective-c> <ClassName>", true))
+    cmds.push(spec("native|add|java", "native add java", [], .Project, "Scaffolds a Java class in App_Resources/Android.", "ns native add java <ClassName>", true))
+    cmds.push(spec("native|add|kotlin", "native add kotlin", [], .Project, "Scaffolds a Kotlin class in App_Resources/Android.", "ns native add kotlin <ClassName>", true))
+    cmds.push(spec("native|add|swift", "native add swift", [], .Project, "Scaffolds a Swift source file in App_Resources/iOS.", "ns native add swift <ClassName>", true))
+    cmds.push(spec("native|add|objective-c", "native add objective-c", [], .Project, "Scaffolds Objective-C .h/.m files in App_Resources/iOS.", "ns native add objective-c <ClassName>", true))
+    cmds.push(spec("widget|ios", "widget ios", [], .Project, "Scaffolds an iOS Widget / Live Activity extension target.", "ns widget ios [name]", true))
+}
+
+priv fn add_platform_commands(mut cmds: Vec<CommandSpec>) {
+    cmds.push(spec("platform|*list", "platform list", ["platform"], .Platform, "Lists installed and available NativeScript platforms.", "ns platform [list] [--json]", true))
+    cmds.push(spec("platform|add", "platform add", [], .Platform, "Adds a target platform runtime to the project.", "ns platform add <platform[@version]>", true))
+    cmds.push(spec("platform|remove", "platform remove", [], .Platform, "Removes platform build directory and runtime.", "ns platform remove <platform...>", true))
+    cmds.push(spec("platform|update", "platform update", [], .Platform, "Updates installed platform runtime(s).", "ns platform update <platform[@version]...>", true))
+    cmds.push(spec("platform|clean", "platform clean", [], .Platform, "Removes and cleanly re-adds platform(s).", "ns platform clean <platform...>", true))
+}
+
+priv fn add_build_run_commands(mut cmds: Vec<CommandSpec>) {
+    cmds.push(spec("prepare", "prepare", [], .BuildRun, "Bundles app assets and prepares native platform project.", "ns prepare <platform> [--release] [--skip-native]", true))
+    cmds.push(spec("build|android", "build android", [], .BuildRun, "Prepares and builds Android .apk or .aab via Gradle.", "ns build android [--release] [--aab] [--copy-to <path>]", true))
+    cmds.push(spec("build|ios", "build ios", [], .BuildRun, "Prepares and builds iOS .app or .ipa via xcodebuild.", "ns build ios [--for-device] [--release] [--copy-to <path>]", true))
+    cmds.push(spec("build|vision", "build vision", [], .BuildRun, "Prepares and builds visionOS app via xcodebuild.", "ns build vision [--for-device] [--release]", true))
+    cmds.push(spec("build|visionos", "build visionos", [], .BuildRun, "Prepares and builds visionOS app via xcodebuild.", "ns build visionos [--for-device] [--release]", true))
+    cmds.push(spec("build|tvos", "build tvos", [], .BuildRun, "Prepares and builds tvOS app via xcodebuild.", "ns build tvos [--for-device] [--release]", true))
+    cmds.push(spec("deploy", "deploy", [], .BuildRun, "Builds and deploys app to a connected device/emulator.", "ns deploy <platform> [--device <id>]", true))
+    cmds.push(spec("run|*all", "run all", ["run"], .BuildRun, "Builds, deploys, launches, and LiveSyncs across platforms.", "ns run [all] [--device <id>] [--no-hmr] [--no-watch]", true))
+    cmds.push(spec("run|android", "run android", [], .BuildRun, "Runs and LiveSyncs app on Android device/emulator.", "ns run android [--device <id>] [--release] [--aab]", true))
+    cmds.push(spec("run|ios", "run ios", [], .BuildRun, "Runs and LiveSyncs app on iOS device/simulator.", "ns run ios [--device <id>] [--release]", true))
+    cmds.push(spec("run|vision", "run vision", [], .BuildRun, "Runs and LiveSyncs app on visionOS device/simulator.", "ns run vision [--device <id>]", true))
+    cmds.push(spec("run|visionos", "run visionos", [], .BuildRun, "Runs and LiveSyncs app on visionOS device/simulator.", "ns run visionos [--device <id>]", true))
+    cmds.push(spec("run|tvos", "run tvos", [], .BuildRun, "Runs app on tvOS simulator or Apple TV.", "ns run tvos [--device <id>]", true))
+    cmds.push(spec("debug|android", "debug android", [], .DebugTest, "Launches and attaches debugger on Android.", "ns debug android [--debug-brk] [--start] [--device <id>]", true))
+    cmds.push(spec("debug|ios", "debug ios", [], .DebugTest, "Launches and attaches debugger on iOS.", "ns debug ios [--debug-brk] [--inspector] [--device <id>]", true))
+    cmds.push(spec("debug|vision", "debug vision", [], .DebugTest, "Launches and attaches debugger on visionOS.", "ns debug vision [--debug-brk] [--device <id>]", true))
+    cmds.push(spec("debug|visionos", "debug visionos", [], .DebugTest, "Launches and attaches debugger on visionOS.", "ns debug visionos [--debug-brk] [--device <id>]", true))
+    cmds.push(spec("open|android", "open android", [], .BuildRun, "Opens platforms/android in Android Studio.", "ns open android", true))
+    cmds.push(spec("open|ios", "open ios", [], .BuildRun, "Opens iOS workspace/project in Xcode.", "ns open ios", true))
+    cmds.push(spec("open|vision", "open vision", [], .BuildRun, "Opens visionOS workspace/project in Xcode.", "ns open vision", true))
+    cmds.push(spec("open|visionos", "open visionos", [], .BuildRun, "Opens visionOS workspace/project in Xcode.", "ns open visionos", true))
+    cmds.push(CommandSpec {
+        id: "preview",
+        display: "preview",
+        category: .BuildRun,
+        summary: "Delegates live preview workflow to @nativescript/preview-cli.",
+        usage: "ns preview [args...]",
+        requires_project: true,
+        allow_unknown_options: true,
+    })
+    cmds.push(CommandSpec {
+        id: "live",
+        display: "live",
+        category: .BuildRun,
+        summary: "Starts browser IDE & live preview via @nativescript/edge-cli.",
+        usage: "ns live [args...]",
+        requires_project: false,
+        allow_unknown_options: true,
+    })
+    cmds.push(spec("test|init", "test init", [], .DebugTest, "Initializes unit testing (Vitest/Jasmine/Mocha/QUnit).", "ns test init [--framework <vitest|jasmine|mocha|qunit>]", true))
+    cmds.push(spec("test|android", "test android", [], .DebugTest, "Runs unit tests on Android device/emulator.", "ns test android [--watch] [--device <id>]", true))
+    cmds.push(spec("test|ios", "test ios", [], .DebugTest, "Runs unit tests on iOS device/simulator.", "ns test ios [--watch] [--device <id>]", true))
+    cmds.push(spec("test|vision", "test vision", [], .DebugTest, "Runs unit tests on visionOS.", "ns test vision [--device <id>]", true))
+    cmds.push(spec("test|visionos", "test visionos", [], .DebugTest, "Runs unit tests on visionOS.", "ns test visionos [--device <id>]", true))
+    cmds.push(spec("test|tvos", "test tvos", [], .DebugTest, "Runs unit tests on tvOS.", "ns test tvos [--device <id>]", true))
+    cmds.push(spec("typings", "typings", [], .DebugTest, "Generates native TypeScript .d.ts bindings.", "ns typings <platform> [--format <modules|global|moduleGlobalCompat>] [--jar ...] [--aar ...]", true))
+}
+
+priv fn add_plugin_hook_ext_commands(mut cmds: Vec<CommandSpec>) {
+    cmds.push(spec("plugin|*list", "plugin list", ["plugin"], .PluginHooks, "Lists installed NativeScript plugins.", "ns plugin [list] [--json]", true))
+    cmds.push(spec("plugin|scan", "plugin scan", [], .PluginHooks, "Audits installed native plugins vs project config.", "ns plugin scan [--json]", true))
+    cmds.push(spec("plugin|add", "plugin add", [], .PluginHooks, "Installs NativeScript plugin(s).", "ns plugin add <plugin...> [--var.<k>=<v>]", true))
+    cmds.push(spec("plugin|install", "plugin install", [], .PluginHooks, "Installs NativeScript plugin(s) (alias for plugin add).", "ns plugin install <plugin...>", true))
+    cmds.push(spec("plugin|remove", "plugin remove", [], .PluginHooks, "Uninstalls NativeScript plugin(s).", "ns plugin remove <plugin...>", true))
+    cmds.push(spec("plugin|update", "plugin update", [], .PluginHooks, "Reinstalls/updates NativeScript plugin(s).", "ns plugin update [plugin...]", true))
+    cmds.push(spec("plugin|build", "plugin build", [], .PluginHooks, "Compiles Android plugin sources into an .aar.", "ns plugin build [pluginDir] [--gradle-path <p>]", false))
+    cmds.push(spec("plugin|create", "plugin create", [], .PluginHooks, "Scaffolds a new NativeScript plugin repository.", "ns plugin create [pluginName]", false))
+    cmds.push(spec("hooks|*list", "hooks list", ["hooks"], .PluginHooks, "Lists project and plugin lifecycle hooks.", "ns hooks [list] [--json]", true))
+    cmds.push(spec("hooks|install", "hooks install", [], .PluginHooks, "Runs plugin postinstall hooks.", "ns hooks install", true))
+    cmds.push(spec("hooks|lock", "hooks lock", [], .PluginHooks, "Records SHA-256 digests of project hooks to lockfile.", "ns hooks lock", true))
+    cmds.push(spec("hooks|verify", "hooks verify", [], .PluginHooks, "Verifies project hooks against recorded lockfile hashes.", "ns hooks verify [--json]", true))
+    cmds.push(spec("extension|*list", "extension list", ["extension"], .PluginHooks, "Lists installed CLI extensions.", "ns extension [list] [--json]", false))
+    cmds.push(spec("extension|install", "extension install", [], .PluginHooks, "Installs a CLI extension into the profile directory.", "ns extension install <extensionName>", false))
+    cmds.push(spec("extension|uninstall", "extension uninstall", [], .PluginHooks, "Uninstalls a CLI extension from the profile directory.", "ns extension uninstall <extensionName>", false))
+}
+
+priv fn add_resource_appstore_device_commands(mut cmds: Vec<CommandSpec>) {
+    cmds.push(spec("resources|generate|icons", "resources generate icons", [], .Resources, "Generates Android and iOS app icons from a source image.", "ns resources generate icons <imagePath> [--background <color>]", true))
+    cmds.push(spec("resources|generate|splashes", "resources generate splashes", [], .Resources, "Generates Android and iOS splash screens from a source image.", "ns resources generate splashes <imagePath> [--background <color>]", true))
+    cmds.push(spec("resources|update", "resources update", [], .Resources, "Migrates legacy App_Resources/Android to Gradle src/main layout.", "ns resources update [platform]", true))
+    cmds.push(spec("apple-login", "apple-login", [], .AppStore, "Authenticates with Apple ID and outputs session token.", "ns apple-login [appleId] [password]", false))
+    cmds.push(spec("appstore|*list", "appstore list", ["appstore"], .AppStore, "Lists apps in App Store Connect.", "ns appstore [list] [appleId] [password]", false))
+    cmds.push(spec("appstore|upload", "appstore upload", [], .AppStore, "Builds and uploads .ipa to App Store Connect.", "ns appstore upload [appleId] [password] [--ipa <path>]", true))
+    cmds.push(spec("publish|ios", "publish ios", [], .AppStore, "Alias for appstore upload.", "ns publish ios [appleId] [password] [--ipa <path>]", true))
+    cmds.push(spec("device|*list", "device list", ["device"], .Device, "Lists connected devices and available emulators/simulators.", "ns device [list] [platform] [--available-devices] [--json]", false))
+    cmds.push(spec("devices|*list", "devices list", ["devices"], .Device, "Lists connected devices and available emulators/simulators.", "ns devices [list] [platform] [--available-devices] [--json]", false))
+    cmds.push(spec("device|android", "device android", [], .Device, "Lists connected Android devices and AVDs.", "ns device android [--available-devices] [--json]", false))
+    cmds.push(spec("devices|android", "devices android", [], .Device, "Lists connected Android devices and AVDs.", "ns devices android [--available-devices] [--json]", false))
+    cmds.push(spec("device|ios", "device ios", [], .Device, "Lists connected iOS devices and simulators.", "ns device ios [--available-devices] [--json]", false))
+    cmds.push(spec("devices|ios", "devices ios", [], .Device, "Lists connected iOS devices and simulators.", "ns devices ios [--available-devices] [--json]", false))
+    cmds.push(spec("device|log", "device log", ["devices log"], .Device, "Streams logs from a connected device or emulator.", "ns device log [--device <id>]", false))
+    cmds.push(spec("device|run", "device run", ["devices run"], .Device, "Launches an installed application on a device.", "ns device run <appId> [projectName] [--device <id>]", false))
+    cmds.push(spec("device|stop", "device stop", ["devices stop"], .Device, "Stops a running application on a device.", "ns device stop <appId> [platform] [projectName] [--device <id>]", false))
+    cmds.push(spec("device|list-applications", "device list-applications", ["devices list-applications"], .Device, "Lists applications installed on a device.", "ns device list-applications [--device <id>] [--json]", false))
+    cmds.push(spec("device|uninstall", "device uninstall", ["devices uninstall"], .Device, "Uninstalls an application from a device.", "ns device uninstall <appId> [--device <id>]", false))
+    cmds.push(spec("device|list-files", "device list-files", ["devices list-files"], .Device, "Lists files inside an application sandbox on a device.", "ns device list-files <path> [appId] [--device <id>]", false))
+    cmds.push(spec("device|get-file", "device get-file", ["devices get-file"], .Device, "Pulls a file from a device application sandbox.", "ns device get-file <path> [appId] [--file <dest>] [--device <id>]", false))
+    cmds.push(spec("device|put-file", "device put-file", ["devices put-file"], .Device, "Pushes a local file to a device application sandbox.", "ns device put-file <localPath> <devicePath> [appId] [--device <id>]", false))
+}
+
+priv fn add_env_help_dev_commands(mut cmds: Vec<CommandSpec>) {
+    cmds.push(spec("doctor|*all", "doctor all", ["doctor"], .Environment, "Checks local environment for Android/iOS NativeScript development.", "ns doctor [all] [--json]", false))
+    cmds.push(spec("doctor|android", "doctor android", [], .Environment, "Checks Android SDK, Java, and ADB setup.", "ns doctor android [--json]", false))
+    cmds.push(spec("doctor|ios", "doctor ios", [], .Environment, "Checks Xcode and CocoaPods setup (macOS).", "ns doctor ios [--json]", false))
+    cmds.push(spec("setup|*", "setup", [], .Environment, "Runs environment setup script for current OS.", "ns setup", false))
+    cmds.push(spec("package-manager|*get", "package-manager get", ["package-manager"], .Environment, "Prints configured package manager (npm/yarn/yarn2/pnpm/bun).", "ns package-manager [get] [--json]", false))
+    cmds.push(spec("package-manager|set", "package-manager set", [], .Environment, "Sets global default package manager.", "ns package-manager set <npm|yarn|yarn2|pnpm|bun>", false))
+    cmds.push(spec("proxy|*get", "proxy get", ["proxy"], .Environment, "Displays configured HTTP(S) proxy settings.", "ns proxy [get] [--json]", false))
+    cmds.push(spec("proxy|set", "proxy set", [], .Environment, "Configures CLI HTTP(S) proxy settings.", "ns proxy set [url] [username] [password] [--insecure]", false))
+    cmds.push(spec("proxy|clear", "proxy clear", [], .Environment, "Clears configured CLI proxy settings.", "ns proxy clear", false))
+    cmds.push(spec("autocomplete|*default", "autocomplete", [], .Environment, "Configures or prints shell autocompletion.", "ns autocomplete [enable|disable|status]", false))
+    cmds.push(spec("autocomplete|enable", "autocomplete enable", [], .Environment, "Enables shell autocompletion.", "ns autocomplete enable [bash|zsh|fish|powershell]", false))
+    cmds.push(spec("autocomplete|disable", "autocomplete disable", [], .Environment, "Disables shell autocompletion.", "ns autocomplete disable", false))
+    cmds.push(spec("autocomplete|status", "autocomplete status", [], .Environment, "Displays shell autocompletion status.", "ns autocomplete status [--json]", false))
+    cmds.push(spec("usage-reporting", "usage-reporting", [], .Environment, "Configures anonymous usage reporting (enable|disable|status).", "ns usage-reporting [enable|disable|status] [--json]", false))
+    cmds.push(spec("error-reporting", "error-reporting", [], .Environment, "Configures anonymous error reporting (enable|disable|status).", "ns error-reporting [enable|disable|status] [--json]", false))
+    cmds.push(spec("help", "help", [], .HelpDev, "Displays CLI usage and command reference.", "ns help [command...]", false))
+    cmds.push(CommandSpec {
+        id: "/?",
+        display: "/?",
+        aliases: ["?"],
+        category: .HelpDev,
+        summary: "Displays CLI usage and command reference.",
+        usage: "ns /? [command...]",
+        requires_project: false,
+        hidden: true,
+    })
+    cmds.push(CommandSpec {
+        id: "dev-generate-help",
+        display: "dev-generate-help",
+        category: .HelpDev,
+        summary: "Generates command reference documentation from the registry.",
+        usage: "ns dev-generate-help",
+        requires_project: false,
+        hidden: true,
+    })
+    cmds.push(CommandSpec {
+        id: "dev-generate-messages",
+        display: "dev-generate-messages",
+        category: .HelpDev,
+        summary: "Generates/validates internal CLI error and message catalog.",
+        usage: "ns dev-generate-messages [--default]",
+        requires_project: false,
+        hidden: true,
+    })
+}
+
+/// Builds the canonical 109 legacy + 1 additive (`tui`) = 110 command registry (pure data).
+pub fn default_registry() -> CommandRegistry {
+    let cmds: Vec<CommandSpec> = []
+    add_project_commands(mut cmds)
+    add_platform_commands(mut cmds)
+    add_build_run_commands(mut cmds)
+    add_plugin_hook_ext_commands(mut cmds)
+    add_resource_appstore_device_commands(mut cmds)
+    add_env_help_dev_commands(mut cmds)
+    CommandRegistry { commands: cmds }
+}
+
+pub fn find_spec_by_id(reg: CommandRegistry, command_id: str) -> Option<CommandSpec> {
+    for c in reg.commands {
+        if c.id == command_id {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}

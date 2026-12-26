@@ -292,7 +292,7 @@ priv fn handle_info(
     b.push_str("App ID:           ${snap.config.id}\n")
     b.push_str("Framework:        ${snap.framework.label()}\n")
     b.push_str("App Path:         ${snap.config.app_path}\n")
-    b.push_str("Bundler:          ${snap.config.bundler}")
+    b.push_str("Bundler:          ${snap.config.effective_bundler()}")
     if snap.bundler_version is .Some(bv) {
         b.push_str(" ($bv)")
     }
@@ -418,23 +418,24 @@ priv fn handle_native_add(
             data_json: .Some("{\"languages\":[\"java\",\"kotlin\",\"swift\",\"objective-c\"]}"),
         }
     }
-    let lang = match command_id {
-        "native|add|java" => "java"
-        "native|add|kotlin" => "kotlin"
-        "native|add|swift" => "swift"
-        "native|add|objective-c" => "objective-c"
+    let lang: ns.core.ports.NativeLanguage = match command_id {
+        "native|add|java" => .Java
+        "native|add|kotlin" => .Kotlin
+        "native|add|swift" => .Swift
+        "native|add|objective-c" => .ObjectiveC
         _ => fail ns.core.error.usage("Unsupported native language: $command_id")
     }
+    let lang_label = lang.canonical_name()
     let class_name = match parsed.positional(0) {
         .Some(c) if !c.trim().is_empty() => c
-        _ => fail ns.core.error.usage("Usage: ns native add $lang <ClassName>")
+        _ => fail ns.core.error.usage("Usage: ns native add $lang_label <ClassName>")
     }
     let project_dir = ns.cli.output.resolve_project_dir(global)?
     let created = ns.core.ports.ScaffoldService.add_native_file(project_dir, lang, class_name)?
     let joined = std.text.join(created, ", ")
     ns.core.ports.CommandOutcome {
         exit_code: 0,
-        summary: "Created native $lang source: $joined",
+        summary: "Created native $lang_label source: $joined",
         data_json: .Some(std.json.encode(created)),
     }
 }

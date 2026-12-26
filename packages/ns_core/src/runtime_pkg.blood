@@ -32,6 +32,10 @@ priv fn push_kv_u64(mut b: std.bytes.Bytes, mut first: bool, key: str, val: u64)
     push_kv_raw(mut b, mut first, key, "$val")
 }
 
+priv fn push_kv_f64(mut b: std.bytes.Bytes, mut first: bool, key: str, val: f64) -> bool {
+    push_kv_raw(mut b, mut first, key, std.json.encode(val))
+}
+
 priv fn build_android_runtime_block(input: RuntimeProjectionInput) -> str {
     let b = std.bytes.Bytes.new()
     b.push_byte('{')
@@ -48,6 +52,7 @@ priv fn build_android_runtime_block(input: RuntimeProjectionInput) -> str {
     if a.max_logcat_object_size is .Some(v) { first = push_kv_u64(mut b, mut first, "maxLogcatObjectSize", v) }
     if a.gc_throttle_time is .Some(v) { first = push_kv_u64(mut b, mut first, "gcThrottleTime", v) }
     if a.memory_check_interval is .Some(v) { first = push_kv_u64(mut b, mut first, "memoryCheckInterval", v) }
+    if a.free_memory_ratio is .Some(v) { first = push_kv_f64(mut b, mut first, "freeMemoryRatio", v) }
     if a.handle_time_zone_changes is .Some(v) { first = push_kv_bool(mut b, mut first, "handleTimeZoneChanges", v) }
     if a.enable_line_breakpoints is .Some(v) { first = push_kv_bool(mut b, mut first, "enableLineBreakpoints", v) }
     if a.enable_multithreaded_javascript is .Some(v) {
@@ -73,7 +78,8 @@ priv fn build_apple_runtime_block(input: RuntimeProjectionInput) -> str {
     let b = std.bytes.Bytes.new()
     b.push_byte('{')
     let first = true
-    if input.config.ios.discard_uncaught_js_exceptions is .Some(v) {
+    let apple = input.config.apple_config(input.platform)
+    if apple.discard_uncaught_js_exceptions is .Some(v) {
         first = push_kv_bool(mut b, mut first, "discardUncaughtJsExceptions", v)
     }
     let rt = std.bytes.Bytes.new()
@@ -104,7 +110,7 @@ pub fn project_runtime_package_json(input: RuntimeProjectionInput) -> str fails 
         _ => base_main
     }
 
-    let app_id = ns.core.config.effective_app_id(input.config, input.platform)
+    let app_id = input.config.effective_app_id(input.platform)
     let name = if !input.project_name.is_empty() {
         input.project_name.clone()
     } else if !input.config.project_name.is_empty() {

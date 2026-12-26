@@ -1,0 +1,91 @@
+namespace ns.fs
+
+test "resolve_contained_descendant_accepts_relative_and_rejects_escapes" {
+    // Valid strict descendants
+    let ok1 = resolve_contained_descendant("/proj", "platforms/android")?
+    assert normalize_slashes(ok1).ends_with("/proj/platforms/android")
+
+    let ok2 = resolve_contained_descendant("/proj", "./hooks/before-prepare")?
+    assert normalize_slashes(ok2).ends_with("/proj/hooks/before-prepare")
+
+    let ok3 = resolve_contained_descendant("/proj", "a/b/../c")?
+    assert normalize_slashes(ok3).ends_with("/proj/a/c")
+
+    // Reject .. escapes
+    assert (try resolve_contained_descendant("/proj", "../escape")).is_err()
+    assert (try resolve_contained_descendant("/proj", "a/../../escape")).is_err()
+    assert (try resolve_contained_descendant("/proj", "..")).is_err()
+
+    // Reject root-itself / empty / dot
+    assert (try resolve_contained_descendant("/proj", "")).is_err()
+    assert (try resolve_contained_descendant("/proj", ".")).is_err()
+    assert (try resolve_contained_descendant("/proj", "./")).is_err()
+    assert (try resolve_contained_descendant("/proj", "a/..")).is_err()
+
+    // Reject POSIX absolute paths
+    assert (try resolve_contained_descendant("/proj", "/abs/path")).is_err()
+    assert (try resolve_contained_descendant("/proj", "/proj/sub")).is_err()
+
+    // Reject Windows drive / UNC / root escapes
+    assert (try resolve_contained_descendant("/proj", "C:\\Windows\\System32")).is_err()
+    assert (try resolve_contained_descendant("/proj", "C:/Windows/System32")).is_err()
+    assert (try resolve_contained_descendant("/proj", "D:relative-drive")).is_err()
+    assert (try resolve_contained_descendant("/proj", "\\\\server\\share\\file")).is_err()
+    assert (try resolve_contained_descendant("/proj", "\\root-backslash")).is_err()
+}
+
+test "validate_single_segment_rejects_unsafe_names_and_optional_node_modules" {
+    assert validate_single_segment("my-ext", true)? == "my-ext"
+    assert validate_single_segment("node_modules", false)? == "node_modules"
+
+    assert (try validate_single_segment("", true)).is_err()
+    assert (try validate_single_segment(".", true)).is_err()
+    assert (try validate_single_segment("..", true)).is_err()
+    assert (try validate_single_segment("node_modules", true)).is_err()
+    assert (try validate_single_segment("NODE_MODULES", true)).is_err()
+    assert (try validate_single_segment("a/b", true)).is_err()
+    assert (try validate_single_segment("a\\b", true)).is_err()
+    assert (try validate_single_segment("C:foo", true)).is_err()
+}
+
+test "atomic_write_bom_read_copy_and_asset_locator" {
+    let env_map = std.sys.EnvMap.empty()
+        .set("NS_CLI_ASSETS_DIR", "/cli-assets")?
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Fixed(move env_map),
+        std.sys.Process.Test,
+    } {
+        // Atomic write automatically ensures parent directory
+        write_text_atomic("/work/nested/dir/hello.txt", "hello atomic")?
+        assert is_file("/work/nested/dir/hello.txt")
+        assert read_text_cli("/work/nested/dir/hello.txt")? == "hello atomic"
+
+        // BOM stripping on read_text_cli and read_text_opt
+        let bom_bytes = std.bytes.Bytes.new()
+        bom_bytes.push_byte(239u8)
+        bom_bytes.push_byte(187u8)
+        bom_bytes.push_byte(191u8)
+        bom_bytes.push_str("{\"ok\":true}")
+        write_bytes_atomic("/work/bom.json", std.bytes.Bytes.into_vec(move bom_bytes))?
+        assert read_text_cli("/work/bom.json")? == "{\"ok\":true}"
+        assert read_text_opt("/work/bom.json") == .Some("{\"ok\":true}")
+        let jv = read_json_value("/work/bom.json")?
+        assert jv.get_view("ok").is_some()
+
+        // Copy file & recursive dir
+        copy_file_ensured("/work/nested/dir/hello.txt", "/copy/sub/hello.txt")?
+        assert read_text_cli("/copy/sub/hello.txt")? == "hello atomic"
+        let count = copy_dir_recursive("/work/nested", "/copy2")?
+        assert count == 1
+        assert read_text_cli("/copy2/dir/hello.txt")? == "hello atomic"
+
+        remove_tree_if_exists("/copy2")?
+        assert !path_exists("/copy2")
+
+        // Asset locator via NS_CLI_ASSETS_DIR
+        write_text_atomic("/cli-assets/vendor/gradle-plugin/build.gradle", "// gradle")?
+        let resolved = resolve_asset_path(ASSET_GRADLE_PLUGIN_DIR)?
+        assert normalize_slashes(resolved) == "/cli-assets/vendor/gradle-plugin"
+    }
+}

@@ -123,12 +123,38 @@ pub service PackageManager {
 // 5. Hooks Port
 // =========================================================================
 
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum HookSource {
+    ProjectDir
+    ConfigInline
+}
+
+pub fn HookSource.parse(raw: str) -> Option<HookSource> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "project_dir" | "projectdir" => .Some(.ProjectDir)
+        "config_inline" | "configinline" => .Some(.ConfigInline)
+        _ => .None
+    }
+}
+
+pub fn HookSource.canonical_name(s: HookSource) -> str {
+    match s {
+        .ProjectDir => "project_dir"
+        .ConfigInline => "config_inline"
+    }
+}
+
+pub fn HookSource.label(s: HookSource) -> str {
+    HookSource.canonical_name(s)
+}
+
 @derive(Eq, Show, std.Json)
 pub struct DiscoveredHook {
     pub hook_type: str
     pub name: str
     pub full_path: str
-    pub source: str
+    pub source: HookSource
     pub sha256: str
 }
 
@@ -153,11 +179,40 @@ pub service HookRunner {
 // 6. CLI Extension Host Port
 // =========================================================================
 
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ExtensionKind {
+    BloodNative
+    NodeMap
+    NodeLegacy
+}
+
+pub fn ExtensionKind.parse(raw: str) -> Option<ExtensionKind> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "blood_native" | "bloodnative" => .Some(.BloodNative)
+        "node_map" | "nodemap" => .Some(.NodeMap)
+        "node_legacy" | "nodelegacy" => .Some(.NodeLegacy)
+        _ => .None
+    }
+}
+
+pub fn ExtensionKind.canonical_name(k: ExtensionKind) -> str {
+    match k {
+        .BloodNative => "blood_native"
+        .NodeMap => "node_map"
+        .NodeLegacy => "node_legacy"
+    }
+}
+
+pub fn ExtensionKind.label(k: ExtensionKind) -> str {
+    ExtensionKind.canonical_name(k)
+}
+
 @derive(Eq, Show, std.Json)
 pub struct ExtensionInfo {
     pub name: str
     pub version: str
-    pub kind: str
+    pub kind: ExtensionKind
     pub commands: Vec<str> = []
     pub install_dir: str
 }
@@ -177,6 +232,32 @@ pub service ExtensionHost {
 // 7. Project & Font Scanner Port
 // =========================================================================
 
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum FontFormat {
+    Ttf
+    Otf
+}
+
+pub fn FontFormat.parse(raw: str) -> Option<FontFormat> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "ttf" => .Some(.Ttf)
+        "otf" => .Some(.Otf)
+        _ => .None
+    }
+}
+
+pub fn FontFormat.canonical_name(f: FontFormat) -> str {
+    match f {
+        .Ttf => "ttf"
+        .Otf => "otf"
+    }
+}
+
+pub fn FontFormat.label(f: FontFormat) -> str {
+    FontFormat.canonical_name(f)
+}
+
 @derive(Eq, Show, std.Json)
 pub struct FontEntry {
     pub file_name: str
@@ -184,7 +265,7 @@ pub struct FontEntry {
     pub font_family: str
     pub font_subfamily: str
     pub css_weight: u32
-    pub format: str
+    pub format: FontFormat
 }
 
 @derive(Eq, Show, std.Json)
@@ -289,6 +370,80 @@ pub struct BuildRequest {
     pub env_vars: Map<str, str> = Map.new()
 }
 
+/// Sanitized build payload for lifecycle hooks — intentionally omits `key_store_password`
+/// and `key_store_alias_password` so signing secrets never leak into `NS_HOOK_ARGS` or process argv.
+@derive(Eq, Show, std.Json)
+pub struct HookBuildPayload {
+    pub project_dir: str
+    pub platform: ns.core.model.PlatformKind
+    pub release: bool = false
+    pub aab: bool = false
+    pub for_device: bool = false
+    pub for_appstore: bool = false
+    pub clean: bool = false
+    pub copy_to: Option<str> = .None
+    pub gradle_flavor: Option<str> = .None
+    pub gradle_path: Option<str> = .None
+    pub gradle_args: Option<str> = .None
+    pub compile_sdk: Option<u32> = .None
+    pub key_store_path: Option<str> = .None
+    pub key_store_alias: Option<str> = .None
+    pub provision: Option<str> = .None
+    pub team_id: Option<str> = .None
+    pub env_vars: Map<str, str> = Map.new()
+}
+
+pub fn BuildRequest.to_hook_payload(req: BuildRequest) -> HookBuildPayload {
+    HookBuildPayload {
+        project_dir: req.project_dir.clone(),
+        platform: req.platform.clone(),
+        release: req.release,
+        aab: req.aab,
+        for_device: req.for_device,
+        for_appstore: req.for_appstore,
+        clean: req.clean,
+        copy_to: req.copy_to.clone(),
+        gradle_flavor: req.gradle_flavor.clone(),
+        gradle_path: req.gradle_path.clone(),
+        gradle_args: req.gradle_args.clone(),
+        compile_sdk: req.compile_sdk,
+        key_store_path: req.key_store_path.clone(),
+        key_store_alias: req.key_store_alias.clone(),
+        provision: req.provision.clone(),
+        team_id: req.team_id.clone(),
+        env_vars: req.env_vars.clone(),
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum TypingsFormat {
+    Modules
+    Global
+    ModuleGlobalCompat
+}
+
+pub fn TypingsFormat.parse(raw: str) -> Option<TypingsFormat> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "modules" => .Some(.Modules)
+        "global" => .Some(.Global)
+        "moduleglobalcompat" | "module-global-compat" | "module_global_compat" => .Some(.ModuleGlobalCompat)
+        _ => .None
+    }
+}
+
+pub fn TypingsFormat.canonical_name(f: TypingsFormat) -> str {
+    match f {
+        .Modules => "modules"
+        .Global => "global"
+        .ModuleGlobalCompat => "moduleGlobalCompat"
+    }
+}
+
+pub fn TypingsFormat.label(f: TypingsFormat) -> str {
+    TypingsFormat.canonical_name(f)
+}
+
 @derive(Eq, Show, std.Json)
 pub struct BuildResult {
     pub platform: ns.core.model.PlatformKind
@@ -306,7 +461,7 @@ pub service PlatformDriver {
     fn build(req: BuildRequest) -> BuildResult fails { ns.core.error.CliError }
     fn open_ide(project_dir: str, platform: ns.core.model.PlatformKind) fails { ns.core.error.CliError }
     fn build_plugin_aar(plugin_dir: str, gradle_path: Option<str>, gradle_args: Option<str>) -> str fails { ns.core.error.CliError }
-    fn generate_typings(project_dir: str, platform: ns.core.model.PlatformKind, format: str, jars: Vec<str>, aars: Vec<str>, copy_to: Option<str>, filter: Option<str>) -> str fails { ns.core.error.CliError }
+    fn generate_typings(project_dir: str, platform: ns.core.model.PlatformKind, format: TypingsFormat, jars: Vec<str>, aars: Vec<str>, copy_to: Option<str>, filter: Option<str>) -> str fails { ns.core.error.CliError }
     fn embed(project_dir: str, platform: ns.core.model.PlatformKind, host_path: str, host_module: str) fails { ns.core.error.CliError }
 }
 
@@ -321,6 +476,16 @@ pub enum DeviceState {
     EmulatorAvailable
     Offline
     Unauthorized
+}
+
+pub fn DeviceState.label(s: DeviceState) -> str {
+    match s {
+        .Connected => "Connected"
+        .EmulatorRunning => "EmulatorRunning"
+        .EmulatorAvailable => "EmulatorAvailable"
+        .Offline => "Offline"
+        .Unauthorized => "Unauthorized"
+    }
 }
 
 @derive(Eq, Show, std.Json)
@@ -359,6 +524,15 @@ pub enum CheckStatus {
     Skipped
 }
 
+pub fn CheckStatus.label(s: CheckStatus) -> str {
+    match s {
+        .Pass => "PASS"
+        .Warn => "WARN"
+        .Fail => "FAIL"
+        .Skipped => "SKIP"
+    }
+}
+
 @derive(Eq, Show, std.Json)
 pub struct DoctorCheckResult {
     pub id: str
@@ -385,6 +559,96 @@ pub service DoctorService {
 // 12. Scaffolding & Assets Port
 // =========================================================================
 
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum NativeLanguage {
+    Java
+    Kotlin
+    Swift
+    ObjectiveC
+}
+
+pub fn NativeLanguage.parse(raw: str) -> Option<NativeLanguage> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "java" => .Some(.Java)
+        "kotlin" | "kt" => .Some(.Kotlin)
+        "swift" => .Some(.Swift)
+        "objective-c" | "objc" | "objectivec" | "m" => .Some(.ObjectiveC)
+        _ => .None
+    }
+}
+
+pub fn NativeLanguage.canonical_name(l: NativeLanguage) -> str {
+    match l {
+        .Java => "java"
+        .Kotlin => "kotlin"
+        .Swift => "swift"
+        .ObjectiveC => "objective-c"
+    }
+}
+
+pub fn NativeLanguage.label(l: NativeLanguage) -> str {
+    NativeLanguage.canonical_name(l)
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ResourceKind {
+    Icons
+    Splashes
+}
+
+pub fn ResourceKind.parse(raw: str) -> Option<ResourceKind> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "icons" | "icon" => .Some(.Icons)
+        "splashes" | "splash" => .Some(.Splashes)
+        _ => .None
+    }
+}
+
+pub fn ResourceKind.canonical_name(k: ResourceKind) -> str {
+    match k {
+        .Icons => "icons"
+        .Splashes => "splashes"
+    }
+}
+
+pub fn ResourceKind.label(k: ResourceKind) -> str {
+    ResourceKind.canonical_name(k)
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum TestFramework {
+    Vitest
+    Jasmine
+    Mocha
+    Qunit
+}
+
+pub fn TestFramework.parse(raw: str) -> Option<TestFramework> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "vitest" => .Some(.Vitest)
+        "jasmine" => .Some(.Jasmine)
+        "mocha" => .Some(.Mocha)
+        "qunit" => .Some(.Qunit)
+        _ => .None
+    }
+}
+
+pub fn TestFramework.canonical_name(f: TestFramework) -> str {
+    match f {
+        .Vitest => "vitest"
+        .Jasmine => "jasmine"
+        .Mocha => "mocha"
+        .Qunit => "qunit"
+    }
+}
+
+pub fn TestFramework.label(f: TestFramework) -> str {
+    TestFramework.canonical_name(f)
+}
+
 @derive(Eq, Show, std.Json)
 pub struct CreateProjectRequest {
     pub name: str
@@ -399,11 +663,11 @@ pub struct CreateProjectRequest {
 pub service ScaffoldService {
     fn create_project(req: CreateProjectRequest) -> str fails { ns.core.error.CliError }
     fn create_plugin(name: str, target_dir: str, template: Option<str>) -> str fails { ns.core.error.CliError }
-    fn add_native_file(project_dir: str, language: str, class_name: str) -> Vec<str> fails { ns.core.error.CliError }
+    fn add_native_file(project_dir: str, language: NativeLanguage, class_name: str) -> Vec<str> fails { ns.core.error.CliError }
     fn add_ios_widget(project_dir: str, args: Vec<str>) -> str fails { ns.core.error.CliError }
-    fn generate_resources(project_dir: str, kind: str, source_image: str, background: Option<str>) -> Vec<str> fails { ns.core.error.CliError }
+    fn generate_resources(project_dir: str, kind: ResourceKind, source_image: str, background: Option<str>) -> Vec<str> fails { ns.core.error.CliError }
     fn update_android_resources(project_dir: str) -> Vec<str> fails { ns.core.error.CliError }
-    fn init_tests(project_dir: str, framework: str, disable_install: bool) -> Vec<str> fails { ns.core.error.CliError }
+    fn init_tests(project_dir: str, framework: TestFramework, disable_install: bool) -> Vec<str> fails { ns.core.error.CliError }
 }
 
 // =========================================================================

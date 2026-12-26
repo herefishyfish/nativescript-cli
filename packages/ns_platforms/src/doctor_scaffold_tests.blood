@@ -168,19 +168,19 @@ test "scaffold_reserved_templates_and_native_files" {
         DoctorProcMock(proc_state),
         ScaffoldService.Live,
     } {
-        let java_files = ns.core.ports.ScaffoldService.add_native_file("/app", "java", "Greeter")?
+        let java_files = ns.core.ports.ScaffoldService.add_native_file("/app", .Java, "Greeter")?
         assert java_files.len() == 1
         assert java_files[0] == "/app/App_Resources/Android/src/main/java/com/acme/demo/Greeter.java"
         let java_src = std.sys.Fs.read_text(java_files[0])?
         assert java_src.contains("package com.acme.demo;")
 
-        let kt_files = ns.core.ports.ScaffoldService.add_native_file("/app", "kotlin", "Helper")?
+        let kt_files = ns.core.ports.ScaffoldService.add_native_file("/app", .Kotlin, "Helper")?
         assert kt_files[0] == "/app/App_Resources/Android/src/main/java/com/acme/demo/Helper.kt"
 
-        let swift_files = ns.core.ports.ScaffoldService.add_native_file("/app", "swift", "Bridge")?
+        let swift_files = ns.core.ports.ScaffoldService.add_native_file("/app", .Swift, "Bridge")?
         assert swift_files[0] == "/app/App_Resources/iOS/src/Bridge.swift"
 
-        let objc_files = ns.core.ports.ScaffoldService.add_native_file("/app", "objective-c", "NativeUtil")?
+        let objc_files = ns.core.ports.ScaffoldService.add_native_file("/app", .ObjectiveC, "NativeUtil")?
         assert objc_files.len() == 2
         assert objc_files[0] == "/app/App_Resources/iOS/src/NativeUtil.h"
         assert objc_files[1] == "/app/App_Resources/iOS/src/NativeUtil.m"
@@ -236,7 +236,7 @@ test "scaffold_generate_resources_update_android_and_init_tests" {
         // 1. generate_resources
         std.sys.Fs.make_dir_all("/app")?
         std.sys.write_text("/app/logo.png", "PNGDATA")?
-        let generated = ns.core.ports.ScaffoldService.generate_resources("/app", "icons", "/app/logo.png", .Some("#1E90FF"))?
+        let generated = ns.core.ports.ScaffoldService.generate_resources("/app", .Icons, "/app/logo.png", .Some("#1E90FF"))?
         assert generated.len() == 3
         let color_xml = std.sys.Fs.read_text("/app/App_Resources/Android/src/main/res/values/ic_launcher_background.xml")?
         assert color_xml.contains("#1E90FF")
@@ -254,7 +254,7 @@ test "scaffold_generate_resources_update_android_and_init_tests" {
 
         // 3. init_tests (vitest + TS)
         std.sys.write_text("/app/tsconfig.json", "{}")?
-        let test_files = ns.core.ports.ScaffoldService.init_tests("/app", "vitest", false)?
+        let test_files = ns.core.ports.ScaffoldService.init_tests("/app", .Vitest, false)?
         assert test_files.len() == 4
         assert std.sys.Fs.exists("/app/vitest.config.mts")?
         assert std.sys.Fs.exists("/app/src/tests/example.ts")?

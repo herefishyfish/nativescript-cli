@@ -61,17 +61,17 @@ priv fn parse_extension_dir(dir: str) -> Option<LoadedExtension> needs { std.sys
         .None => .None
     }
 
-    let kind: str = if blood_binary.is_some() {
-        "blood_native"
+    let kind: ns.core.ports.ExtensionKind = if blood_binary.is_some() {
+        .BloodNative
     } else {
-        "node_legacy"
+        .NodeLegacy
     }
 
     if ns_section.get_view("commands") is .Some(cv) {
         match cv.to_owned() {
             .Object { keys, values } => {
                 if blood_binary.is_none() {
-                    kind = "node_map"
+                    kind = .NodeMap
                 }
                 for i in 0..keys.len() {
                     let k = std.buf.get(keys, i)

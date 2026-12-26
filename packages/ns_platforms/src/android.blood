@@ -390,8 +390,8 @@ priv fn stage_plugin_aar_path(
     if !ns.platforms.assets.is_file(aar_path) && plugin_needs_aar_build(native_dir) {
         if build_in_platforms {
             ns.platforms.assets.ensure_dir(out_dir)?
-            if ns.platforms.assets.find_assets_root() is .Some(assets_root) {
-                let gp_dir = ns.platforms.assets.join_path(assets_root, ns.platforms.assets.ASSET_GRADLE_PLUGIN_DIR)
+            if ns.fs.find_assets_root() is .Some(assets_root) {
+                let gp_dir = ns.platforms.assets.join_path(assets_root, ns.fs.ASSET_GRADLE_PLUGIN_DIR)
                 if ns.platforms.assets.is_dir(gp_dir) {
                     let stage_marker = ns.platforms.assets.join_path(out_dir, ".ns-gradle-plugin-dir")
                     ns.platforms.assets.write_text_ensured(stage_marker, gp_dir)?
@@ -746,7 +746,7 @@ pub fn build_plugin_aar(
         detail: "Building Android plugin AAR for $plugin_dir",
     })
 
-    let gp_src = ns.platforms.assets.resolve_asset_path(ns.platforms.assets.ASSET_GRADLE_PLUGIN_DIR)?
+    let gp_src = ns.fs.resolve_asset_path(ns.fs.ASSET_GRADLE_PLUGIN_DIR)?
     let android_native_dir = ns.platforms.assets.join_path(plugin_dir, "platforms/android")
     let work_dir = if ns.platforms.assets.is_dir(android_native_dir) {
         android_native_dir
@@ -793,7 +793,7 @@ pub fn build_plugin_aar(
 
 pub fn generate_typings(
     project_dir: str,
-    format: str,
+    format: ns.core.ports.TypingsFormat,
     jars: Vec<str>,
     aars: Vec<str>,
     copy_to: Option<str>,
@@ -808,7 +808,7 @@ pub fn generate_typings(
     let start_ms = ns.platforms.assets.now_ms()
     ns.core.progress.ProgressSink.emit(.StageStart {
         stage: "typings-android",
-        detail: "Generating Android TypeScript declarations ($format)",
+        detail: "Generating Android TypeScript declarations (${format.canonical_name()})",
     })
 
     let cfg = ns.core.ports.ConfigLoader.load_project_config(

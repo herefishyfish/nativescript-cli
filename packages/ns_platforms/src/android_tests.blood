@@ -165,7 +165,7 @@ priv layer RecordingInnerDriver(log: std.sync.Shared<std.sync.Mutex<HookCallLog>
 
     fn open_ide(_project_dir: str, _platform: ns.core.model.PlatformKind) fails { ns.core.error.CliError } {}
     fn build_plugin_aar(_plugin_dir: str, _gradle_path: Option<str>, _gradle_args: Option<str>) -> str fails { ns.core.error.CliError } { "" }
-    fn generate_typings(_project_dir: str, _platform: ns.core.model.PlatformKind, _format: str, _jars: Vec<str>, _aars: Vec<str>, _copy_to: Option<str>, _filter: Option<str>) -> str fails { ns.core.error.CliError } { "" }
+    fn generate_typings(_project_dir: str, _platform: ns.core.model.PlatformKind, _format: ns.core.ports.TypingsFormat, _jars: Vec<str>, _aars: Vec<str>, _copy_to: Option<str>, _filter: Option<str>) -> str fails { ns.core.error.CliError } { "" }
     fn embed(_project_dir: str, _platform: ns.core.model.PlatformKind, _host_path: str, _host_module: str) fails { ns.core.error.CliError } {}
 }
 

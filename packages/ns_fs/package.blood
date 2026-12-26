@@ -1,0 +1,9 @@
+Package {
+    name: "ns_fs"
+    src: "src"
+    caps: [.Fs, .Env, .Process, .Clock]
+    test_caps: [.Fs, .Env, .Process, .Clock]
+    deps: [
+        Dep { name: "ns_core" },
+    ]
+}

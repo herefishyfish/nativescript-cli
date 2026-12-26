@@ -54,8 +54,12 @@ test "bundler_detect_webpack_rspack_vite_and_custom" {
         let b_rspack = detect_project_bundler("/p-rspack", ns.core.config.NativeScriptConfig {})
         assert b_rspack == .Rspack
 
-        let b_custom = detect_project_bundler("/p-vite", ns.core.config.NativeScriptConfig { bundler: "esbuild" })
+        let b_custom = detect_project_bundler("/p-vite", ns.core.config.NativeScriptConfig { bundler: .Some("esbuild") })
         assert b_custom == .Custom("esbuild")
+
+        // Explicit bundler: 'webpack' must NEVER be overridden by vite.config.ts
+        let b_explicit_wp = detect_project_bundler("/p-vite", ns.core.config.NativeScriptConfig { bundler: .Some("webpack") })
+        assert b_explicit_wp == .Webpack
 
         std.sys.Fs.make_dir_all("/p-wp")?
         std.sys.write_text("/p-wp/webpack.config.js", "module.exports = {}")?
@@ -97,7 +101,7 @@ test "bundler_vite_live_allocates_hmr_port_token_and_copies_staged_output" {
     let cfg = ns.core.config.NativeScriptConfig {
         project_name: "demo",
         build_path: "platforms",
-        bundler: "vite",
+        bundler: .Some("vite"),
     }
 
     provide {

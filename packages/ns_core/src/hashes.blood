@@ -63,25 +63,7 @@ pub fn diff_hashes(previous: HashManifest, current: HashManifest) -> HashDiff {
 
 /// Encodes `.nshashes` as deterministic JSON object (`{"path": "hash"}`), matching legacy CLI format.
 pub fn encode_nshashes(m: HashManifest) -> str {
-    let keys: Vec<str> = []
-    m.files.for_each { k, _v => keys.push(k.clone()) }
-    keys.sort()
-    let b = std.bytes.Bytes.new()
-    b.push_str("{")
-    for i in 0..keys.len() {
-        if i > 0 { b.push_str(",") }
-        let k = keys[i]
-        let v = match m.files.get_view(k) {
-            .Some(hv) => hv.to_owned()
-            .None => ""
-        }
-        b.push_str(std.json.encode(k))
-        b.push_str(":")
-        b.push_str(std.json.encode(v))
-    }
-    b.push_str("}")
-    let raw = b.to_str() ?? "{}"
-    std.json.format_pretty(raw) ?? raw
+    ns.core.encode_sorted_str_map(m.files)
 }
 
 /// Decodes `.nshashes` from JSON object (`{"path": "hash"}`).

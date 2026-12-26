@@ -49,7 +49,7 @@ priv fn handle_setup() -> ns.core.ports.CommandOutcome needs {
     ns.core.ports.ProcessRunner,
 } fails { ns.core.error.CliError } {
     if std.os.target() is .MacOs {
-        let script = ns.platforms.assets.resolve_asset_path(ns.platforms.assets.ASSET_MAC_SETUP_SCRIPT)?
+        let script = ns.fs.resolve_asset_path(ns.fs.ASSET_MAC_SETUP_SCRIPT)?
         let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
             program: "bash",
             args: [script.clone()],
@@ -268,10 +268,11 @@ priv fn handle_resources(
             data_json: .Some(std.json.encode(migrated)),
         }
     }
-    let kind = if command_id == "resources|generate|icons" { "icons" } else { "splashes" }
+    let kind: ns.core.ports.ResourceKind = if command_id == "resources|generate|icons" { .Icons } else { .Splashes }
+    let kind_label = kind.canonical_name()
     let source_image = match parsed.positional(0) {
         .Some(p) => p
-        .None => fail ns.core.error.usage("Usage: ns resources generate $kind <imagePath> [--background <color>]")
+        .None => fail ns.core.error.usage("Usage: ns resources generate $kind_label <imagePath> [--background <color>]")
     }
     let generated = ns.core.ports.ScaffoldService.generate_resources(
         project_dir,
@@ -281,7 +282,7 @@ priv fn handle_resources(
     )?
     ns.core.ports.CommandOutcome {
         exit_code: 0,
-        summary: "Generated ${generated.len()} $kind asset(s).",
+        summary: "Generated ${generated.len()} $kind_label asset(s).",
         data_json: .Some(std.json.encode(generated)),
     }
 }
@@ -365,7 +366,7 @@ pub fn render_help(command_id: Option<str>) -> str needs { std.sys.Fs, std.sys.E
             // Append preserved man-page excerpt if available on disk
             let man_slug = sp.display.replace(" ", "-")
             let candidate = "docs/man_pages/project/configuration/$man_slug.md"
-            if (try ns.platforms.assets.resolve_asset_path(candidate)).ok() is .Some(man_path) {
+            if (try ns.fs.resolve_asset_path(candidate)).ok() is .Some(man_path) {
                 if (try std.sys.Fs.read_text(man_path)).ok() is .Some(doc) {
                     b.push_str("\n---\n$doc")
                 }

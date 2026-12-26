@@ -79,7 +79,7 @@ priv fn render_overview_tab(state: ns.tui.state.TuiState, mut v: tui.View<ns.tui
                         v.text_untrusted("App ID:     $app_id")
                         v.text_untrusted("Directory:  ${snap.project_dir}")
                         v.text("Framework:  ${snap.framework.label()}")
-                        v.text_untrusted("Bundler:    ${snap.config.bundler} ($bundler_v)")
+                        v.text_untrusted("Bundler:    ${snap.config.effective_bundler()} ($bundler_v)")
                         v.text_untrusted("Core:       $core_v")
                         v.text_untrusted("Config:     ${config_source_label(snap.config.source_kind)} ($cfg_file)")
                         v.text("Deps:       ${snap.dependencies.len()} prod / ${snap.dev_dependencies.len()} dev")
@@ -368,7 +368,7 @@ priv fn render_config_fonts_tab(state: ns.tui.state.TuiState, mut v: tui.View<ns
                     v.text_untrusted("appPath:          ${cfg.app_path}")
                     v.text_untrusted("appResourcesPath: ${cfg.app_resources_path}")
                     v.text_untrusted("buildPath:        ${cfg.build_path}")
-                    v.text_untrusted("bundler:          ${cfg.bundler}")
+                    v.text_untrusted("bundler:          ${cfg.effective_bundler()}")
                     v.text("source:           ${config_source_label(cfg.source_kind)}")
                     if cfg.android.v8_flags is .Some(vf) {
                         v.text_untrusted("android.v8Flags:  $vf")

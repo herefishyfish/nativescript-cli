@@ -326,12 +326,16 @@ priv fn handle_test(
 } fails { ns.core.error.CliError } {
     let project_dir = ns.cli.output.resolve_project_dir(global)?
     if command_id == "test|init" {
-        let fw = parsed.flag_str("framework") ?? "vitest"
+        let fw_raw = parsed.flag_str("framework") ?? "vitest"
+        let fw = match ns.core.ports.TestFramework.parse(fw_raw) {
+            .Some(f) => f
+            .None => fail ns.core.error.usage("Unsupported test framework '$fw_raw'. Expected vitest, jasmine, mocha, or qunit.")
+        }
         let disable_install = parsed.flag_bool("disable-npm-install", false)
         let files = ns.core.ports.ScaffoldService.init_tests(project_dir, fw, disable_install)?
         return ns.core.ports.CommandOutcome {
             exit_code: 0,
-            summary: "Initialized $fw unit testing (${files.len()} file(s) created).",
+            summary: "Initialized ${fw.canonical_name()} unit testing (${files.len()} file(s) created).",
             data_json: .Some(std.json.encode(files)),
         }
     }
@@ -371,7 +375,11 @@ priv fn handle_typings(
     }
     let project_dir = ns.cli.output.resolve_project_dir(global)?
     let platform = ns.core.model.PlatformKind.parse(plat_raw)
-    let format = parsed.flag_str("format") ?? "modules"
+    let format_raw = parsed.flag_str("format") ?? "modules"
+    let format = match ns.core.ports.TypingsFormat.parse(format_raw) {
+        .Some(f) => f
+        .None => fail ns.core.error.usage("Unsupported typings format '$format_raw'. Expected modules, global, or moduleGlobalCompat.")
+    }
     let jars = parsed.flag_list("jar")
     let aars = parsed.flag_list("aar")
     let out_dir = ns.core.ports.PlatformDriver.generate_typings(

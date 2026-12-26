@@ -185,7 +185,7 @@ pub layer PlatformDriver.Live: ns.core.ports.PlatformDriver
     fn generate_typings(
         project_dir: str,
         platform: ns.core.model.PlatformKind,
-        format: str,
+        format: ns.core.ports.TypingsFormat,
         jars: Vec<str>,
         aars: Vec<str>,
         copy_to: Option<str>,
@@ -238,7 +238,7 @@ pub layer PlatformDriver.WithHooks: ns.core.ports.PlatformDriver
 
     fn build(req: ns.core.ports.BuildRequest) -> ns.core.ports.BuildResult fails { ns.core.error.CliError } {
         let suffix = build_hook_suffix(req.platform)
-        let args_json = std.json.encode(req)
+        let args_json = std.json.encode(req.to_hook_payload())
         ns.core.ports.HookRunner.run_hook(req.project_dir, "before-build$suffix", args_json)?
         let res = ns.core.ports.PlatformDriver.build(req)?
         ns.core.ports.HookRunner.run_hook(req.project_dir, "after-build$suffix", args_json)?

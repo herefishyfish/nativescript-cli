@@ -1,0 +1,521 @@
+namespace ns.core.command
+
+@derive(Eq, Show)
+pub enum RouteResult {
+    Matched {
+        command_id: str
+        remaining_args: Vec<str>
+    }
+    HelpRequested {
+        command_id: Option<str>
+    }
+    VersionRequested
+    LaunchTui
+    Unknown {
+        attempted: str
+        suggestions: Vec<str>
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RouteContext {
+    pub is_tty: bool = false
+    pub no_tui: bool = false
+}
+
+priv fn match_command_phrase(reg: CommandRegistry, phrase: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(phrase)
+    for c in reg.commands {
+        if std.text.ascii_lower_str(c.display) == low || std.text.ascii_lower_str(c.id) == low {
+            return .Some(c.id.clone())
+        }
+        for al in c.aliases {
+            if std.text.ascii_lower_str(al) == low {
+                return .Some(c.id.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_help_flag(tok: str) -> bool {
+    tok == "--help" || tok == "-h" || tok == "?" || tok == "/?"
+}
+
+priv fn is_version_flag(tok: str) -> bool {
+    tok == "--version" || tok == "-v"
+}
+
+/// Routes raw CLI args (with global flags optionally mixed in) using longest-prefix
+/// hierarchical matching, `*` default subcommands, aliases, help/version flags, TTY auto-TUI,
+/// and Jaro-Winkler fuzzy suggestions.
+pub fn route_args(reg: CommandRegistry, raw_args: Vec<str>, ctx: RouteContext) -> RouteResult {
+    let has_help = false
+    let has_version = false
+    let front_words: Vec<str> = []
+    let front_indices: Vec<u64> = []
+    let stopped_words = false
+
+    let i: u64 = 0
+    while i < raw_args.len() {
+        let tok = raw_args[i]
+        if tok == "--" {
+            stopped_words = true
+            break
+        }
+        if is_help_flag(tok) {
+            has_help = true
+            i += 1
+            continue
+        }
+        if is_version_flag(tok) && front_words.is_empty() {
+            has_version = true
+            i += 1
+            continue
+        }
+        if tok.starts_with("-") {
+            stopped_words = true
+            i += 1
+            continue
+        }
+        if !stopped_words && front_words.len() < 3 {
+            front_words.push(tok.clone())
+            front_indices.push(i)
+        }
+        i += 1
+    }
+
+    if has_version && !has_help && front_words.is_empty() {
+        return .VersionRequested
+    }
+
+    if front_words.is_empty() {
+        if has_help {
+            return .HelpRequested { command_id: .None }
+        }
+        if ctx.is_tty && !ctx.no_tui {
+            return .LaunchTui
+        }
+        return .HelpRequested { command_id: .None }
+    }
+
+    let matched_id: Option<str> = .None
+    let matched_word_count: u64 = 0
+    let try_len = front_words.len()
+    while try_len > 0 {
+        let parts: Vec<str> = []
+        for k in 0..try_len {
+            parts.push(front_words[k].clone())
+        }
+        let phrase = std.text.join(parts, " ")
+        if match_command_phrase(reg, phrase) is .Some(cid) {
+            matched_id = .Some(cid)
+            matched_word_count = try_len
+            break
+        }
+        try_len -= 1
+    }
+
+    match matched_id {
+        .Some(cid) => {
+            if has_help && cid != "help" && cid != "/?" {
+                return .HelpRequested { command_id: .Some(cid) }
+            }
+            if cid == "tui" || cid == "start" {
+                if ctx.is_tty && !ctx.no_tui {
+                    return .LaunchTui
+                }
+            }
+            let rem: Vec<str> = []
+            for j in 0..raw_args.len() {
+                let is_cmd_word = for m in 0..matched_word_count {
+                    if front_indices[m] == j { break true }
+                } else {
+                    false
+                }
+                if !is_cmd_word {
+                    rem.push(raw_args[j].clone())
+                }
+            }
+            if cid == "help" || cid == "/?" {
+                let help_words: Vec<str> = []
+                for r in rem {
+                    if !r.starts_with("-") && help_words.len() < 3 {
+                        help_words.push(r.clone())
+                    }
+                }
+                let target: Option<str> = .None
+                let hl = help_words.len()
+                while hl > 0 {
+                    let hp: Vec<str> = []
+                    for k in 0..hl { hp.push(help_words[k].clone()) }
+                    if match_command_phrase(reg, std.text.join(hp, " ")) is .Some(tid) {
+                        target = .Some(tid)
+                        break
+                    }
+                    hl -= 1
+                }
+                return .HelpRequested { command_id: target }
+            }
+            .Matched { command_id: cid, remaining_args: rem }
+        }
+        .None => {
+            let attempted = std.text.join(front_words, " ")
+            if has_help {
+                return .HelpRequested { command_id: .None }
+            }
+            let suggestions = suggest_commands(reg, attempted, 3)
+            .Unknown { attempted, suggestions }
+        }
+    }
+}
+
+/// Jaro-Winkler similarity score in [0.0, 1.0] (case-insensitive ASCII).
+pub fn jaro_winkler(a: str, b: str) -> f64 {
+    let s1 = std.text.ascii_lower_str(a.trim())
+    let s2 = std.text.ascii_lower_str(b.trim())
+    let n1 = s1.len()
+    let n2 = s2.len()
+    if n1 == 0 && n2 == 0 { return 1.0 }
+    if n1 == 0 || n2 == 0 { return 0.0 }
+    if s1 == s2 { return 1.0 }
+
+    let max_len = if n1 > n2 { n1 } else { n2 }
+    let match_dist: u64 = if max_len >= 2 { (max_len / 2) - 1 } else { 0 }
+
+    let s1_matched = Vec.filled(n1, false)
+    let s2_matched = Vec.filled(n2, false)
+    let matches: u64 = 0
+
+    for i in 0..n1 {
+        let start = if i > match_dist { i - match_dist } else { 0 }
+        let end_ex = if i + match_dist + 1 < n2 { i + match_dist + 1 } else { n2 }
+        let c1 = s1.byte(i)
+        for j in start..end_ex {
+            if s2_matched[j] { continue }
+            if c1 == s2.byte(j) {
+                s1_matched[i] = true
+                s2_matched[j] = true
+                matches += 1
+                break
+            }
+        }
+    }
+
+    if matches == 0 { return 0.0 }
+
+    let transpositions: u64 = 0
+    let k: u64 = 0
+    for i in 0..n1 {
+        if !s1_matched[i] { continue }
+        while k < n2 && !s2_matched[k] { k += 1 }
+        if k < n2 && s1.byte(i) != s2.byte(k) {
+            transpositions += 1
+        }
+        k += 1
+    }
+
+    let mf = matches.to_f64()
+    let jaro = ((mf / n1.to_f64()) + (mf / n2.to_f64()) + ((mf - (transpositions.to_f64() / 2.0)) / mf)) / 3.0
+
+    let prefix: u64 = 0
+    let pmax = if n1 < n2 { n1 } else { n2 }
+    let pbound = if pmax < 4 { pmax } else { 4 }
+    while prefix < pbound && s1.byte(prefix) == s2.byte(prefix) {
+        prefix += 1
+    }
+
+    jaro + (prefix.to_f64() * 0.1 * (1.0 - jaro))
+}
+
+/// Returns top-K fuzzy command suggestions for unknown input using Jaro-Winkler + prefix boost.
+pub fn suggest_commands(reg: CommandRegistry, input: str, max_results: u64) -> Vec<str> {
+    let scored: Vec<(f64, str)> = []
+    let low_in = std.text.ascii_lower_str(input.trim())
+    for c in reg.commands {
+        if c.hidden { continue }
+        let score = jaro_winkler(low_in, c.display)
+        let boosted = if std.text.ascii_lower_str(c.display).starts_with(low_in) && !low_in.is_empty() {
+            if score + 0.15 > 1.0 { 1.0 } else { score + 0.15 }
+        } else {
+            score
+        }
+        if boosted >= 0.60 {
+            scored.push((boosted, c.display.clone()))
+        }
+    }
+    scored.sort_by { a, b =>
+        if a.0 > b.0 {
+            .Less
+        } else if a.0 < b.0 {
+            .Greater
+        } else {
+            a.1.cmp(b.1)
+        }
+    }
+    let out: Vec<str> = []
+    for item in scored {
+        if out.len() >= max_results { break }
+        out.push(item.1.clone())
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum CompletionShell {
+    Bash
+    Zsh
+    Fish
+    PowerShell
+}
+
+/// Generates shell autocompletion scripts covering all registered non-hidden commands.
+pub fn generate_completion_script(reg: CommandRegistry, shell: CompletionShell) -> str {
+    let top_words: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for c in reg.commands {
+        if c.hidden { continue }
+        let parts = c.display.split(" ")
+        if !parts.is_empty() && !seen.contains(parts[0]) {
+            let _ = seen.insert(parts[0].clone())
+            top_words.push(parts[0].clone())
+        }
+    }
+    top_words.sort()
+    let joined = std.text.join(top_words, " ")
+
+    match shell {
+        .Bash => """
+_ns_completions() {
+    local cur="$${COMP_WORDS[COMP_CWORD]}"
+    COMPREPLY=( $$(compgen -W "$joined --help --version --json --no-tui" -- "$$cur") )
+}
+complete -F _ns_completions ns tns nativescript
+"""
+        .Zsh => """
+#compdef ns tns nativescript
+_ns() {
+    local -a cmds
+    cmds=($joined)
+    _describe 'command' cmds
+}
+compdef _ns ns tns nativescript
+"""
+        .Fish => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("# NativeScript CLI fish completions\n")
+            for c in reg.commands {
+                if c.hidden { continue }
+                let parts = c.display.split(" ")
+                if parts.len() == 1 {
+                    b.push_str("complete -c ns -n '__fish_use_subcommand' -a '${parts[0]}' -d '${c.summary}'\n")
+                }
+            }
+            b.to_str() ?? ""
+        }
+        .PowerShell => {
+            let quoted: Vec<str> = []
+            for w in top_words {
+                quoted.push("'$w'")
+            }
+            let ps_list = std.text.join(quoted, ", ")
+            """
+Register-ArgumentCompleter -Native -CommandName @('ns', 'tns', 'nativescript') -ScriptBlock {
+    param($$wordToComplete, $$commandAst, $$cursorPosition)
+    @($ps_list) | Where-Object { $$_ -like "$$wordToComplete*" } | ForEach-Object {
+        [System.Management.Automation.CompletionResult]::new($$_, $$_, 'ParameterValue', $$_)
+    }
+}
+"""
+        }
+    }
+}
+
+/// Normalizes camelCase option names (`--forDevice`, `--appPath`) to kebab-case (`for-device`, `app-path`).
+pub fn to_kebab_flag(name: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            if i > 0 { b.push_byte('-') }
+            b.push_byte(std.text.ascii_lower(c))
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? name.clone()
+}
+
+priv fn expand_short_flag(short_name: str) -> str {
+    match short_name {
+        "r" => "release"
+        "f" => "force"
+        "d" => "debug"
+        "p" => "path"
+        "c" => "config"
+        "v" => "version"
+        "h" => "help"
+        "k" => "insecure"
+        _ => short_name.clone()
+    }
+}
+
+priv fn is_known_bool_flag(kebab: str) -> bool {
+    match kebab {
+        "release" | "clean" | "watch" | "hmr" | "skip-native" | "production" | "force"
+        | "aab" | "android-typings" | "for-device" | "for-appstore" | "emulator" | "simulator"
+        | "available-devices" | "justlaunch" | "debug" | "debug-brk" | "start" | "stop"
+        | "chrome" | "inspector" | "js" | "javascript" | "ts" | "tsc" | "typescript"
+        | "ng" | "angular" | "vue" | "vuejs" | "react" | "reactjs" | "svelte" | "solid"
+        | "vision" | "vision-ng" | "vision-react" | "vision-solid" | "vision-svelte" | "vision-vue"
+        | "git" | "yarn" | "yarn2" | "pnpm" | "bun" | "ignore-scripts" | "disable-npm-install"
+        | "link" | "all" | "json" | "dry-run" | "insecure" | "default" | "hooks"
+        | "disable-analytics" | "verbose" | "no-local-cli" | "no-tui" | "define-config" => true
+        _ => false
+    }
+}
+
+/// Flags that always take a following value token (allowing values that start with `-`,
+/// e.g. `--v8-flags --expose_gc`, `--gradle-args -Pfoo=bar`, `--key-store-password -secret`).
+priv fn is_known_value_flag(kebab: str) -> bool {
+    match kebab {
+        "v8-flags" | "gradle-args" | "gradle-path" | "gradle-flavor" | "compile-sdk"
+        | "key-store-path" | "key-store-password" | "key-store-alias" | "key-store-alias-password"
+        | "copy-to" | "device" | "platform" | "path" | "config" | "profile-dir" | "log"
+        | "template" | "appid" | "app-id" | "framework" | "framework-path" | "format"
+        | "jar" | "aar" | "filter" | "background" | "provision" | "team-id" | "ipa"
+        | "file" | "port" | "debug-port" | "timeout" | "bundler" | "bundler-config-path"
+        | "webpack-config-path" | "analytics-client" | "host-project-path" | "host-project-module-name" => true
+        _ => false
+    }
+}
+
+priv fn record_flag_value(mut out: ns.core.model.ParsedArgs, kebab: str, val: str) {
+    out.flags.insert(kebab.clone(), val.clone())
+    let prev_list = match out.repeated_flags.get_view(kebab) {
+        .Some(existing) => existing.to_owned()
+        .None => []
+    }
+    prev_list.push(val.clone())
+    out.repeated_flags.insert(kebab.clone(), move prev_list)
+}
+
+priv fn consume_dotted_kv(
+    tokens: Vec<str>,
+    cur_idx: u64,
+    raw_key: str,
+    prefix_len: u64,
+    inline_val: Option<str>,
+    mut target: Map<str, str>,
+) -> u64 {
+    let key_view: view str = raw_key[prefix_len..]
+    let key_owned = key_view.to_owned()
+    let next_idx = cur_idx
+    let val = match inline_val {
+        .Some(v) => v.clone()
+        .None => {
+            if cur_idx + 1 < tokens.len() && !tokens[cur_idx + 1].starts_with("-") {
+                next_idx = cur_idx + 1
+                tokens[next_idx].clone()
+            } else {
+                "true"
+            }
+        }
+    }
+    target.insert(move key_owned, move val)
+    next_idx
+}
+
+/// Parses command arguments into immutable `ParsedArgs`, supporting `--flag`, `--no-flag`,
+/// `--flag=value`, camelCase -> kebab-case normalization, `--env.<k>=<v>`, `--var.<k>=<v>`,
+/// short aliases (`-r`, `-f`, `-d`, `-p`, `-c`, `-k`), values starting with `-` for known
+/// value-taking flags, and `--` raw passthrough.
+pub fn parse_command_args(tokens: Vec<str>) -> ns.core.model.ParsedArgs {
+    let out = ns.core.model.ParsedArgs { raw_args: tokens.clone() }
+    let i: u64 = 0
+    let passthrough = false
+
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if passthrough {
+            out.positionals.push(tok.clone())
+            i += 1
+            continue
+        }
+        if tok == "--" {
+            passthrough = true
+            i += 1
+            continue
+        }
+        if tok.starts_with("--") && tok.len() > 2 {
+            let body_view: view str = tok[2..]
+            let (raw_key, inline_val) = ns.core.split_eq(body_view.to_owned())
+
+            if raw_key.starts_with("env.") && raw_key.len() > 4 {
+                i = consume_dotted_kv(tokens, i, raw_key, 4, inline_val, mut out.env_vars) + 1
+                continue
+            }
+            if raw_key.starts_with("var.") && raw_key.len() > 4 {
+                i = consume_dotted_kv(tokens, i, raw_key, 4, inline_val, mut out.plugin_vars) + 1
+                continue
+            }
+
+            if raw_key.starts_with("no-") && raw_key != "no-local-cli" && raw_key != "no-tui" && inline_val.is_none() {
+                let neg_view: view str = raw_key[3..]
+                let kebab = to_kebab_flag(neg_view.to_owned())
+                out.bool_flags.insert(move kebab, false)
+                i += 1
+                continue
+            }
+
+            let kebab = to_kebab_flag(raw_key)
+            match inline_val {
+                .Some(v) => {
+                    if is_known_bool_flag(kebab) {
+                        let low = std.text.ascii_lower_str(v)
+                        out.bool_flags.insert(kebab.clone(), low != "false" && low != "0" && low != "no")
+                    }
+                    record_flag_value(mut out, kebab, v)
+                }
+                .None => {
+                    if is_known_bool_flag(kebab) {
+                        out.bool_flags.insert(move kebab, true)
+                    } else if is_known_value_flag(kebab) && i + 1 < tokens.len() && tokens[i + 1] != "--" {
+                        i += 1
+                        record_flag_value(mut out, kebab, tokens[i].clone())
+                    } else if i + 1 < tokens.len() && !tokens[i + 1].starts_with("-") {
+                        i += 1
+                        record_flag_value(mut out, kebab, tokens[i].clone())
+                    } else {
+                        out.bool_flags.insert(move kebab, true)
+                    }
+                }
+            }
+            i += 1
+            continue
+        }
+
+        if tok.starts_with("-") && tok.len() == 2 {
+            let short_view: view str = tok[1..2]
+            let kebab = expand_short_flag(short_view.to_owned())
+            if is_known_bool_flag(kebab) {
+                out.bool_flags.insert(move kebab, true)
+            } else if is_known_value_flag(kebab) && i + 1 < tokens.len() && tokens[i + 1] != "--" {
+                i += 1
+                record_flag_value(mut out, kebab, tokens[i].clone())
+            } else if i + 1 < tokens.len() && !tokens[i + 1].starts_with("-") {
+                i += 1
+                record_flag_value(mut out, kebab, tokens[i].clone())
+            } else {
+                out.bool_flags.insert(move kebab, true)
+            }
+            i += 1
+            continue
+        }
+
+        out.positionals.push(tok.clone())
+        i += 1
+    }
+
+    out
+}

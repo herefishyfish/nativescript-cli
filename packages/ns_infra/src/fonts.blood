@@ -84,20 +84,20 @@ priv fn infer_weight_from_subfamily(subfamily: str) -> u32 {
     400u32
 }
 
-priv fn strip_font_ext(file_name: str) -> (str, str) {
+priv fn strip_font_ext(file_name: str) -> (str, ns.core.ports.FontFormat) {
     let low = std.text.ascii_lower_str(file_name)
     if low.ends_with(".otf") && file_name.len() > 4 {
         let v: view str = file_name[0..file_name.len() - 4]
-        return (v.to_owned(), "otf")
+        return (v.to_owned(), .Otf)
     }
     if low.ends_with(".ttf") && file_name.len() > 4 {
         let v: view str = file_name[0..file_name.len() - 4]
-        return (v.to_owned(), "ttf")
+        return (v.to_owned(), .Ttf)
     }
-    (file_name.clone(), "ttf")
+    (file_name.clone(), .Ttf)
 }
 
-priv fn fallback_family_subfamily(file_name: str) -> (str, str, str) {
+priv fn fallback_family_subfamily(file_name: str) -> (str, str, ns.core.ports.FontFormat) {
     let stem_fmt = strip_font_ext(file_name)
     let stem = stem_fmt.0
     let fmt = stem_fmt.1
@@ -180,10 +180,10 @@ pub fn parse_sfnt_font(bytes: [u8], file_name: str, full_path: str) -> ns.core.p
     }
 
     let sfnt_version = read_u32_be_at(bytes, 0) ?? 0u32
-    let format = if sfnt_version == TAG_OTTO {
-        "otf"
+    let format: ns.core.ports.FontFormat = if sfnt_version == TAG_OTTO {
+        .Otf
     } else if sfnt_version == TAG_TTF1 || sfnt_version == TAG_TRUE {
-        "ttf"
+        .Ttf
     } else {
         return ns.core.ports.FontEntry {
             file_name: file_name.clone(),

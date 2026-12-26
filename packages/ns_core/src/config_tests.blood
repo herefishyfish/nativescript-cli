@@ -125,7 +125,8 @@ export default defineConfig({
         return
     }
     assert scfg.id == "org.ns.static"
-    assert scfg.bundler == "vite"
+    assert scfg.bundler == .Some("vite")
+    assert scfg.effective_bundler() == "vite"
     assert config_get_path(scfg, "cli.packageManager") == .Some("pnpm")
 
     let dyn_src = """
@@ -177,10 +178,170 @@ test "merge_config_json_deep_merges_objects_and_concats_arrays" {
 test "effective_app_id_prefers_platform_override" {
     let cfg = NativeScriptConfig {
         id: "org.app.base",
-        android: AndroidPlatformConfig { id: .Some("org.app.android") },
-        ios: ApplePlatformConfig { id: .Some("org.app.ios") },
+        android: AndroidPlatformConfig { id: .Some("org.app.android"), runtime_package_name: .Some("@custom/android") },
+        ios: ApplePlatformConfig { id: .Some("org.app.ios"), discard_uncaught_js_exceptions: .Some(false) },
+        visionos: ApplePlatformConfig { id: .Some("org.app.vision"), discard_uncaught_js_exceptions: .Some(true) },
+        tvos: ApplePlatformConfig { discard_uncaught_js_exceptions: .Some(true) },
     }
     assert effective_app_id(cfg, .Android) == "org.app.android"
-    assert effective_app_id(cfg, .Ios) == "org.app.ios"
-    assert effective_app_id(cfg, .VisionOs) == "org.app.base"
+    assert cfg.effective_app_id(.Ios) == "org.app.ios"
+    assert cfg.effective_app_id(.VisionOs) == "org.app.vision"
+    assert cfg.effective_app_id(.Tvos) == "org.app.base"
+    assert cfg.runtime_package_override(.Android) == .Some("@custom/android")
+    assert cfg.runtime_package(.Android) == "@custom/android"
+    assert cfg.runtime_package(.Ios) == "@nativescript/ios"
+    assert cfg.apple_config(.VisionOs).discard_uncaught_js_exceptions == .Some(true)
+    assert cfg.apple_config(.Ios).discard_uncaught_js_exceptions == .Some(false)
+    assert cfg.bundler == .None
+    assert cfg.effective_bundler() == "webpack"
+}
+
+test "config_get_path_covers_all_android_apple_and_root_fields" {
+    let src = """
+export default {
+  id: 'org.ns.full',
+  bundler: 'webpack',
+  overridePods: true,
+  logScriptLoading: true,
+  discardUncaughtJsExceptions: false,
+  nativeDependencies: ['@nativescript/core'],
+  ignoredNativeDependencies: ['legacy-plugin'],
+  hooks: [{ type: 'before-prepare', script: './h.js' }],
+  android: {
+    id: 'org.ns.full.and',
+    runtimePackageName: '@nativescript/android',
+    pluginBuildLocation: 'platforms',
+    suppressCallJSMethodExceptions: true,
+    v8Flags: '--expose_gc',
+    markingMode: 'none',
+    codeCache: true,
+    forceLog: false,
+    maxLogcatObjectSize: 4096,
+    gcThrottleTime: 500,
+    memoryCheckInterval: 1000,
+    freeMemoryRatio: 0.42,
+    handleTimeZoneChanges: true,
+    enableLineBreakpoints: true,
+    enableMultithreadedJavascript: false,
+  },
+  visionos: {
+    id: 'org.ns.full.vision',
+    discardUncaughtJsExceptions: true,
+    SPMPackages: [{ name: 'MyKit', libs: ['MyKit'], repositoryURL: 'https://example.com/kit.git', version: '1.0.0' }],
+    NativeSource: [{ name: 'Bridge', path: './native/Bridge.swift' }],
+  },
+  tvos: {
+    discardUncaughtJsExceptions: false,
+  },
+} as NativeScriptConfig;
+"""
+    let .Resolved(cfg) = parse_static_config(src, "nativescript.config.ts")? else {
+        assert false
+        return
+    }
+    assert cfg.bundler == .Some("webpack")
+    assert config_get_path(cfg, "overridePods") == .Some("true")
+    assert config_get_path(cfg, "logScriptLoading") == .Some("true")
+    assert config_get_path(cfg, "discardUncaughtJsExceptions") == .Some("false")
+    assert config_get_path(cfg, "nativeDependencies").is_some()
+    assert config_get_path(cfg, "ignoredNativeDependencies").is_some()
+    assert config_get_path(cfg, "hooks").is_some()
+    assert config_get_path(cfg, "android.maxLogcatObjectSize") == .Some("4096")
+    assert config_get_path(cfg, "android.gcThrottleTime") == .Some("500")
+    assert config_get_path(cfg, "android.memoryCheckInterval") == .Some("1000")
+    assert config_get_path(cfg, "android.freeMemoryRatio").is_some()
+    assert config_get_path(cfg, "android.handleTimeZoneChanges") == .Some("true")
+    assert config_get_path(cfg, "android.enableLineBreakpoints") == .Some("true")
+    assert config_get_path(cfg, "android.enableMultithreadedJavascript") == .Some("false")
+    assert config_get_path(cfg, "visionos.discardUncaughtJsExceptions") == .Some("true")
+    assert config_get_path(cfg, "visionos.SPMPackages").is_some()
+    assert config_get_path(cfg, "visionos.NativeSource").is_some()
+    assert config_get_path(cfg, "tvos.discardUncaughtJsExceptions") == .Some("false")
+}
+
+test "parse_static_config_rejects_dynamic_numbers_expressions_trailing_and_escapes_ctrl" {
+    // Hex literal -> dynamic
+    assert parse_static_config("export default { android: { gcThrottleTime: 0x10 } };", "nativescript.config.ts")? is .NeedsDynamicEval(_)
+    // Numeric separator -> dynamic
+    assert parse_static_config("export default { android: { gcThrottleTime: 1_000 } };", "nativescript.config.ts")? is .NeedsDynamicEval(_)
+    // Binary expression -> dynamic
+    assert parse_static_config("export default { android: { gcThrottleTime: 1 + 2 } };", "nativescript.config.ts")? is .NeedsDynamicEval(_)
+    // Ternary expression -> dynamic
+    assert parse_static_config("export default { id: true ? 'a' : 'b' };", "nativescript.config.ts")? is .NeedsDynamicEval(_)
+    // Member expression -> dynamic
+    assert parse_static_config("export default { id: { a: 'x' }.a };", "nativescript.config.ts")? is .NeedsDynamicEval(_)
+    // Trailing statements after closing brace -> dynamic
+    assert parse_static_config("export default { id: 'org.a' }; const extra = 1;", "nativescript.config.ts")? is .NeedsDynamicEval(_)
+
+    // Control char inside string is escaped cleanly to valid JSON
+    let b = std.bytes.Bytes.new()
+    b.push_str("export default { id: 'org.a")
+    b.push_byte(7u8)
+    b.push_str("' };")
+    let ctrl_src = b.to_str() ?? ""
+    let .Resolved(cfg) = parse_static_config(ctrl_src, "nativescript.config.ts")? else {
+        assert false
+        return
+    }
+    assert cfg.id.len() == 6
+}
+
+test "set_static_config_value_handles_export_comment_strict_numbers_and_js_escapes" {
+    // Regression: comment containing "export" before `import { ... }` must NOT corrupt import block
+    let src = """
+// Note: export default config below
+import { NativeScriptConfig } from '@nativescript/core';
+
+export default {
+  id: 'org.ns.demo',
+} as NativeScriptConfig;
+"""
+    let .Patched(p1) = set_static_config_value(src, "android.v8Flags", "--expose_gc", false)? else {
+        assert false
+        return
+    }
+    assert p1.contains("import { NativeScriptConfig } from '@nativescript/core';")
+    let .Resolved(c1) = parse_static_config(p1, "nativescript.config.ts")? else {
+        assert false
+        return
+    }
+    assert c1.android.v8_flags == .Some("--expose_gc")
+
+    // Regression: NaN / Infinity / 0123 must be quoted as strings, never bare JS identifiers/octals
+    let .Patched(p_nan) = set_static_config_value(src, "customKey", "NaN", false)? else {
+        assert false
+        return
+    }
+    assert p_nan.contains("customKey: 'NaN'")
+    let .Patched(p_inf) = set_static_config_value(src, "customKey", "Infinity", false)? else {
+        assert false
+        return
+    }
+    assert p_inf.contains("customKey: 'Infinity'")
+    let .Patched(p_oct) = set_static_config_value(src, "customKey", "0123", false)? else {
+        assert false
+        return
+    }
+    assert p_oct.contains("customKey: '0123'")
+
+    // Valid strict JSON number stays unquoted
+    let .Patched(p_num) = set_static_config_value(src, "android.gcThrottleTime", "500", false)? else {
+        assert false
+        return
+    }
+    assert p_num.contains("gcThrottleTime: 500")
+
+    // Multiline + U+2028 escapes cleanly in JS string literal
+    let ls = std.bytes.Bytes.new()
+    ls.push_str("line1\nline2")
+    ls.push_byte(226u8)
+    ls.push_byte(128u8)
+    ls.push_byte(168u8)
+    ls.push_str("end")
+    let .Patched(p_esc) = set_static_config_value(src, "customText", ls.to_str() ?? "", false)? else {
+        assert false
+        return
+    }
+    assert p_esc.contains("line1\\nline2\\u2028end")
+    let _ = parse_static_config(p_esc, "nativescript.config.ts")?
 }

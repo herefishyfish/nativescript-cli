@@ -43,11 +43,11 @@ test "ExtensionHostLive discovers and dispatches Blood native and Node map/legac
         let list = ns.core.ports.ExtensionHost.list_extensions()?
         assert list.len() == 3
         assert list[0].name == "@acme/ns-ext-legacy"
-        assert list[0].kind == "node_legacy"
+        assert list[0].kind == .NodeLegacy
         assert list[1].name == "ns-ext-blood"
-        assert list[1].kind == "blood_native"
+        assert list[1].kind == .BloodNative
         assert list[2].name == "ns-ext-map"
-        assert list[2].kind == "node_map"
+        assert list[2].kind == .NodeMap
 
         // Dispatch Blood native extension
         let r1 = ns.core.ports.ExtensionHost.dispatch_extension("blood-cmd", ["--fast"], .Some("/proj"))?

@@ -26,7 +26,7 @@ test "ConfigLoaderLive loads static TS config natively with zero Node invocation
         )?
         assert cfg.id == "org.nativescript.demo"
         assert cfg.app_path == "src"
-        assert cfg.bundler == "vite"
+        assert cfg.bundler == .Some("vite")
         assert cfg.project_name == "demo-app"
         assert cfg.android.v8_flags == .Some("--expose_gc")
         assert cfg.source_kind is .NativeStaticTs
@@ -82,7 +82,7 @@ test "ConfigLoaderLive honors discovery precedence and legacy nsconfig + package
             .Some("custom.config.js"),
         )?
         assert over.id == "org.override"
-        assert over.bundler == "rspack"
+        assert over.bundler == .Some("rspack")
 
         // NATIVESCRIPT_CONFIG_NAME=false falls through to nativescript.config.ts
         std.sys.Env.Test.set("NATIVESCRIPT_CONFIG_NAME", "false")

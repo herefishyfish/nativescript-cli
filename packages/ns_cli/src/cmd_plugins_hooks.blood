@@ -166,13 +166,8 @@ priv fn handle_hooks(
             } else {
                 b.push_str("Project hooks (${hooks.len()}):")
                 for h in hooks {
-                    let short_hash = if h.sha256.len() >= 12 {
-                        let v: view str = h.sha256[0..12]
-                        v.to_owned()
-                    } else {
-                        h.sha256.clone()
-                    }
-                    b.push_str("\n  - [${h.hook_type}] ${h.name} (${h.source}, sha256:$short_hash)")
+                    let short_hash = ns.core.short_hash(h.sha256)
+                    b.push_str("\n  - [${h.hook_type}] ${h.name} (${h.source.label()}, sha256:$short_hash)")
                 }
             }
             ns.core.ports.CommandOutcome {
@@ -231,7 +226,7 @@ priv fn handle_extensions(
                 b.push_str("Installed extensions (${exts.len()}):")
                 for e in exts {
                     let cmds = std.text.join(e.commands, ", ")
-                    b.push_str("\n  - ${e.name}@${e.version} (${e.kind}) [$cmds]")
+                    b.push_str("\n  - ${e.name}@${e.version} (${e.kind.label()}) [$cmds]")
                 }
             }
             ns.core.ports.CommandOutcome {

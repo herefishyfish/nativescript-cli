@@ -1,11 +1,19 @@
 namespace ns.core.config
 
 // =========================================================================
-// Pure TS/JS/JSON Static Lexer -> RFC 8259 JSON Transcoder
+// Pure TS/JS/JSON Static Lexer -> RFC 8259 JSON Transcoder & Patcher
 // =========================================================================
 
 priv enum TranscodeResult {
     Json(str)
+    Dynamic(str)
+}
+
+priv enum RootObjectLocate {
+    Found {
+        open_pos: u64
+        wrapped_in_define_config: bool
+    }
     Dynamic(str)
 }
 
@@ -25,6 +33,32 @@ priv fn is_digit(b: u8) -> bool {
     b >= '0' && b <= '9'
 }
 
+priv fn is_hex_digit(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn hex_digit_lower(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+priv fn push_ctrl_escape(mut out: std.bytes.Bytes, c: u8) {
+    if c == '\n' {
+        out.push_str("\\n")
+    } else if c == '\r' {
+        out.push_str("\\r")
+    } else if c == '\t' {
+        out.push_str("\\t")
+    } else if c == 8u8 {
+        out.push_str("\\b")
+    } else if c == 12u8 {
+        out.push_str("\\f")
+    } else {
+        out.push_str("\\u00")
+        out.push_byte(hex_digit_lower(c / 16u8))
+        out.push_byte(hex_digit_lower(c % 16u8))
+    }
+}
+
 priv fn skip_ws_and_comments(src: str, start: u64) -> u64 {
     let n = src.len()
     let i = start
@@ -39,12 +73,17 @@ priv fn skip_ws_and_comments(src: str, start: u64) -> u64 {
             }
         } else if c == '/' && i + 1 < n && src.byte(i + 1) == '*' {
             i += 2
+            let closed = false
             while i + 1 < n {
                 if src.byte(i) == '*' && src.byte(i + 1) == '/' {
                     i += 2
+                    closed = true
                     break
                 }
                 i += 1
+            }
+            if !closed {
+                i = n
             }
         } else {
             break
@@ -88,7 +127,6 @@ priv fn skip_imports(src: str, start: u64) -> u64 {
     let n = src.len()
     let i = skip_ws_and_comments(src, start)
     while i < n && match_word(src, i, "import") {
-        // Advance to ';' or newline after a quoted specifier.
         i += 6
         let saw_quote = false
         while i < n {
@@ -131,14 +169,48 @@ priv fn emit_js_string_as_json(src: str, start: u64, mut out: std.bytes.Bytes) -
             } else if nxt == '`' {
                 out.push_byte('`')
                 i += 2
-            } else if nxt == '"' || nxt == '\\' || nxt == '/' || nxt == 'b' || nxt == 'f' || nxt == 'n' || nxt == 'r' || nxt == 't' || nxt == 'u' {
+            } else if nxt == '"' || nxt == '\\' || nxt == '/' || nxt == 'b' || nxt == 'f' || nxt == 'n' || nxt == 'r' || nxt == 't' {
                 out.push_byte('\\')
                 out.push_byte(nxt)
+                i += 2
+            } else if nxt == 'u' {
+                if i + 2 < n && src.byte(i + 2) == '{' {
+                    return .Err("template string interpolation")
+                }
+                if i + 5 < n
+                    && is_hex_digit(src.byte(i + 2))
+                    && is_hex_digit(src.byte(i + 3))
+                    && is_hex_digit(src.byte(i + 4))
+                    && is_hex_digit(src.byte(i + 5))
+                {
+                    let esc_v: view str = src[i..(i + 6)]
+                    out.push_str(esc_v)
+                    i += 6
+                } else {
+                    return .Err("invalid unicode escape in string literal")
+                }
+            } else if nxt == 'x' {
+                if i + 3 < n && is_hex_digit(src.byte(i + 2)) && is_hex_digit(src.byte(i + 3)) {
+                    out.push_str("\\u00")
+                    out.push_byte(src.byte(i + 2))
+                    out.push_byte(src.byte(i + 3))
+                    i += 4
+                } else {
+                    return .Err("invalid hex escape in string literal")
+                }
+            } else if nxt == 'v' {
+                out.push_str("\\u000b")
+                i += 2
+            } else if nxt == '0' && (i + 2 >= n || !is_digit(src.byte(i + 2))) {
+                out.push_str("\\u0000")
                 i += 2
             } else if nxt == '\n' {
                 i += 2
             } else if nxt == '\r' && i + 2 < n && src.byte(i + 2) == '\n' {
                 i += 3
+            } else if nxt < 32u8 {
+                push_ctrl_escape(mut out, nxt)
+                i += 2
             } else {
                 out.push_byte(nxt)
                 i += 2
@@ -149,14 +221,8 @@ priv fn emit_js_string_as_json(src: str, start: u64, mut out: std.bytes.Bytes) -
         } else if c == '"' {
             out.push_str("\\\"")
             i += 1
-        } else if c == '\n' {
-            out.push_str("\\n")
-            i += 1
-        } else if c == '\r' {
-            out.push_str("\\r")
-            i += 1
-        } else if c == '\t' {
-            out.push_str("\\t")
+        } else if c < 32u8 {
+            push_ctrl_escape(mut out, c)
             i += 1
         } else {
             out.push_byte(c)
@@ -164,6 +230,28 @@ priv fn emit_js_string_as_json(src: str, start: u64, mut out: std.bytes.Bytes) -
         }
     }
     .Err("unterminated string literal")
+}
+
+priv fn is_postfix_expr_operator(b: u8) -> bool {
+    b == '+' || b == '-' || b == '*' || b == '/' || b == '%'
+        || b == '?' || b == '|' || b == '&' || b == '^'
+        || b == '=' || b == '!' || b == '<' || b == '>'
+        || b == '.' || b == '(' || b == '['
+}
+
+priv fn check_no_trailing_expr(src: str, pos: u64) -> Option<str> {
+    let after = skip_ws_and_comments(src, pos)
+    if after >= src.len() {
+        return .None
+    }
+    let ch = src.byte(after)
+    if is_postfix_expr_operator(ch) {
+        return .Some("binary, ternary, or member expression after literal")
+    }
+    if match_word(src, after, "in") || match_word(src, after, "instanceof") {
+        return .Some("operator expression after literal")
+    }
+    .None
 }
 
 priv enum ParseStep {
@@ -183,17 +271,32 @@ priv fn parse_value_to_json(src: str, start: u64, depth: u64, mut out: std.bytes
     }
     let c = src.byte(i)
     if c == '{' {
-        return parse_object_to_json(src, i, depth + 1, mut out)
+        match parse_object_to_json(src, i, depth + 1, mut out) {
+            .Next(np) => {
+                if check_no_trailing_expr(src, np) is .Some(reason) {
+                    return .Dynamic(reason)
+                }
+                return .Next(np)
+            }
+            other => return other
+        }
     }
     if c == '[' {
-        return parse_array_to_json(src, i, depth + 1, mut out)
+        match parse_array_to_json(src, i, depth + 1, mut out) {
+            .Next(np) => {
+                if check_no_trailing_expr(src, np) is .Some(reason) {
+                    return .Dynamic(reason)
+                }
+                return .Next(np)
+            }
+            other => return other
+        }
     }
     if c == '"' || c == '\'' || c == '`' {
         match emit_js_string_as_json(src, i, mut out) {
             .Ok(next_pos) => {
-                let after = skip_ws_and_comments(src, next_pos)
-                if after < n && src.byte(after) == '+' {
-                    return .Dynamic("string concatenation expression")
+                if check_no_trailing_expr(src, next_pos) is .Some(reason) {
+                    return .Dynamic(reason)
                 }
                 return .Next(next_pos)
             }
@@ -209,35 +312,79 @@ priv fn parse_value_to_json(src: str, start: u64, depth: u64, mut out: std.bytes
         let j = i
         if c == '-' { j += 1 }
         if j >= n || !is_digit(src.byte(j)) {
-            return .SyntaxErr("invalid number literal")
+            return .Dynamic("unary minus on non-literal expression")
+        }
+        // Reject JS hex/binary/octal prefixes (0x, 0b, 0o) and numeric separators (_)
+        if src.byte(j) == '0' && j + 1 < n {
+            let p2 = src.byte(j + 1)
+            if p2 == 'x' || p2 == 'X' || p2 == 'b' || p2 == 'B' || p2 == 'o' || p2 == 'O' || is_digit(p2) || p2 == '_' {
+                return .Dynamic("non-JSON JS numeric literal")
+            }
         }
         while j < n && is_digit(src.byte(j)) { j += 1 }
+        if j < n && src.byte(j) == '_' {
+            return .Dynamic("JS numeric separator literal")
+        }
         if j < n && src.byte(j) == '.' {
             j += 1
+            if j >= n || !is_digit(src.byte(j)) {
+                return .Dynamic("non-JSON JS numeric literal")
+            }
             while j < n && is_digit(src.byte(j)) { j += 1 }
+            if j < n && src.byte(j) == '_' {
+                return .Dynamic("JS numeric separator literal")
+            }
         }
         if j < n && (src.byte(j) == 'e' || src.byte(j) == 'E') {
             j += 1
             if j < n && (src.byte(j) == '+' || src.byte(j) == '-') { j += 1 }
+            if j >= n || !is_digit(src.byte(j)) {
+                return .SyntaxErr("invalid exponent in number literal")
+            }
             while j < n && is_digit(src.byte(j)) { j += 1 }
+            if j < n && src.byte(j) == '_' {
+                return .Dynamic("JS numeric separator literal")
+            }
+        }
+        if j < n && is_ident_cont(src.byte(j)) {
+            return .Dynamic("JS numeric suffix (e.g. BigInt)")
         }
         let num_view: view str = src[i..j]
-        out.push_str(num_view)
+        let num_str = num_view.to_owned()
+        if !ns.core.is_strict_json_number(num_str) {
+            return .Dynamic("non-JSON numeric literal")
+        }
+        if check_no_trailing_expr(src, j) is .Some(reason) {
+            return .Dynamic(reason)
+        }
+        out.push_str(num_str)
         return .Next(j)
     }
     if match_word(src, i, "true") {
+        if check_no_trailing_expr(src, i + 4) is .Some(reason) {
+            return .Dynamic(reason)
+        }
         out.push_str("true")
         return .Next(i + 4)
     }
     if match_word(src, i, "false") {
+        if check_no_trailing_expr(src, i + 5) is .Some(reason) {
+            return .Dynamic(reason)
+        }
         out.push_str("false")
         return .Next(i + 5)
     }
     if match_word(src, i, "null") {
+        if check_no_trailing_expr(src, i + 4) is .Some(reason) {
+            return .Dynamic(reason)
+        }
         out.push_str("null")
         return .Next(i + 4)
     }
     if match_word(src, i, "undefined") {
+        if check_no_trailing_expr(src, i + 9) is .Some(reason) {
+            return .Dynamic(reason)
+        }
         out.push_str("null")
         return .Next(i + 9)
     }
@@ -302,7 +449,12 @@ priv fn parse_object_to_json(src: str, start: u64, depth: u64, mut out: std.byte
         if c == '"' || c == '\'' || c == '`' {
             match emit_js_string_as_json(src, i, mut out) {
                 .Ok(np) => i = skip_ws_and_comments(src, np)
-                .Err(r) => return .SyntaxErr(r)
+                .Err(r) => {
+                    if r == "template string interpolation" {
+                        return .Dynamic(r)
+                    }
+                    return .SyntaxErr(r)
+                }
             }
         } else if is_ident_start(c) {
             let j = i + 1
@@ -346,7 +498,9 @@ priv fn parse_object_to_json(src: str, start: u64, depth: u64, mut out: std.byte
     .SyntaxErr("unterminated object literal")
 }
 
-priv fn transcode_config_to_json(source: str) -> TranscodeResult fails { ns.core.error.CliError } {
+/// Locates the root exported object literal `{` using the full TS/JS lexer (skipping BOM,
+/// comments, `import ...` statements, `export default` / `module.exports =`, and `defineConfig(`).
+priv fn locate_root_object(source: str) -> RootObjectLocate fails { ns.core.error.CliError } {
     let n = source.len()
     let i: u64 = 0
     if n >= 3 && source.byte(0) == 239u8 && source.byte(1) == 187u8 && source.byte(2) == 191u8 {
@@ -381,12 +535,14 @@ priv fn transcode_config_to_json(source: str) -> TranscodeResult fails { ns.core
         }
     }
 
+    let wrapped_in_define_config = false
     if match_word(source, i, "defineConfig") {
         let after_dc = skip_ws_and_comments(source, i + 12)
         if after_dc < n && source.byte(after_dc) == '(' {
             let inner = skip_ws_and_comments(source, after_dc + 1)
             if inner < n && source.byte(inner) == '{' {
                 i = inner
+                wrapped_in_define_config = true
             } else {
                 return .Dynamic("defineConfig with callback or non-literal argument")
             }
@@ -399,9 +555,104 @@ priv fn transcode_config_to_json(source: str) -> TranscodeResult fails { ns.core
         return .Dynamic("config export is not a static object literal")
     }
 
+    .Found { open_pos: i, wrapped_in_define_config }
+}
+
+/// Skips a simple TS type expression after `as` or `satisfies` (e.g. `NativeScriptConfig`, `Partial<Config>`).
+priv fn skip_ts_type_annotation(src: str, start: u64) -> Option<u64> {
+    let n = src.len()
+    let i = skip_ws_and_comments(src, start)
+    if i >= n || !is_ident_start(src.byte(i)) {
+        return .None
+    }
+    let angle_depth: u64 = 0
+    while i < n {
+        let c = src.byte(i)
+        if is_ident_cont(c) || c == '.' || c == '|' || c == '&' || c == '[' || c == ']' {
+            i += 1
+        } else if c == '<' {
+            angle_depth += 1
+            i += 1
+        } else if c == '>' {
+            if angle_depth == 0 { break }
+            angle_depth -= 1
+            i += 1
+        } else if c == ',' && angle_depth > 0 {
+            i += 1
+        } else if is_ws(c) || (c == '/' && i + 1 < n && (src.byte(i + 1) == '/' || src.byte(i + 1) == '*')) {
+            let next_i = skip_ws_and_comments(src, i)
+            if angle_depth > 0 {
+                i = next_i
+            } else if next_i < n && (src.byte(next_i) == '|' || src.byte(next_i) == '&' || src.byte(next_i) == '<' || src.byte(next_i) == '.') {
+                i = next_i
+            } else {
+                i = next_i
+                break
+            }
+        } else {
+            break
+        }
+    }
+    if angle_depth != 0 {
+        return .None
+    }
+    .Some(i)
+}
+
+/// Validates tokens after the root object literal's closing `}`: allows optional `)` (when
+/// `wrapped_in_define_config`), optional TS `as`/`satisfies` type assertions, and optional `;`.
+/// Any remaining tokens trigger `.Dynamic`.
+priv fn validate_trailing_after_root(src: str, end_pos: u64, wrapped_in_define_config: bool) -> Option<str> {
+    let n = src.len()
+    let i = skip_ws_and_comments(src, end_pos)
+
+    // Allow `as Type` / `satisfies Type` inside defineConfig({ ... } as Type)
+    if wrapped_in_define_config {
+        if i < n && (match_word(src, i, "as") || match_word(src, i, "satisfies")) {
+            let kw_len: u64 = if match_word(src, i, "as") { 2 } else { 9 }
+            match skip_ts_type_annotation(src, i + kw_len) {
+                .Some(np) => i = skip_ws_and_comments(src, np)
+                .None => return .Some("complex TypeScript assertion inside defineConfig")
+            }
+        }
+        if i >= n || src.byte(i) != ')' {
+            return .Some("unexpected tokens inside defineConfig(...) call")
+        }
+        i = skip_ws_and_comments(src, i + 1)
+    }
+
+    // Allow trailing `as Type` / `satisfies Type`
+    while i < n && (match_word(src, i, "as") || match_word(src, i, "satisfies")) {
+        let kw_len: u64 = if match_word(src, i, "as") { 2 } else { 9 }
+        match skip_ts_type_annotation(src, i + kw_len) {
+            .Some(np) => i = skip_ws_and_comments(src, np)
+            .None => return .Some("complex TypeScript assertion after config object")
+        }
+    }
+
+    // Allow optional trailing semicolons
+    while i < n && src.byte(i) == ';' {
+        i = skip_ws_and_comments(src, i + 1)
+    }
+
+    if i < n {
+        return .Some("trailing statements or tokens after config object at byte $i")
+    }
+    .None
+}
+
+priv fn transcode_config_to_json(source: str) -> TranscodeResult fails { ns.core.error.CliError } {
+    let (open_pos, wrapped_in_define_config) = match locate_root_object(source)? {
+        .Found { open_pos, wrapped_in_define_config } => (open_pos, wrapped_in_define_config)
+        .Dynamic(reason) => return .Dynamic(reason)
+    }
+
     let out = std.bytes.Bytes.new()
-    match parse_object_to_json(source, i, 0, mut out) {
-        .Next(_end_pos) => {
+    match parse_object_to_json(source, open_pos, 0, mut out) {
+        .Next(end_pos) => {
+            if validate_trailing_after_root(source, end_pos, wrapped_in_define_config) is .Some(reason) {
+                return .Dynamic(reason)
+            }
             let json_str = try {
                 out.to_str()?
             } catch {
@@ -435,5 +686,356 @@ pub fn parse_static_config(source: str, filename: str) -> StaticParseOutcome fai
             let cfg = config_from_json(json_text, kind, .Some(filename.clone()))?
             .Resolved(cfg)
         }
+    }
+}
+
+// =========================================================================
+// Static Config Value Formatting & Patching (`config set`)
+// =========================================================================
+
+priv fn is_always_string_key(leaf_key: str) -> bool {
+    match leaf_key {
+        "id" | "main" | "appPath" | "appResourcesPath" | "buildPath" | "projectName" | "bundler"
+        | "bundlerConfigPath" | "webpackConfigPath" | "webpackPackageName" | "packageManager"
+        | "profiling" | "cssParser" | "runtimePackageName" | "pluginBuildLocation" | "v8Flags"
+        | "markingMode" | "hostProjectPath" | "hostProjectModuleName" => true
+        _ => false
+    }
+}
+
+priv fn format_value_literal(leaf_key: str, raw_val: str, json_mode: bool) -> str {
+    let trimmed = raw_val.trim()
+    if !is_always_string_key(leaf_key) {
+        if trimmed == "true" || trimmed == "false" || trimmed == "null" {
+            return trimmed
+        }
+        if ns.core.is_strict_json_number(trimmed) {
+            return trimmed
+        }
+        if (trimmed.starts_with("[") && trimmed.ends_with("]")) || (trimmed.starts_with("{") && trimmed.ends_with("}")) {
+            if (try std.json.Value.parse(trimmed)).is_ok() {
+                return trimmed
+            }
+        }
+    }
+    if json_mode {
+        std.json.encode(raw_val)
+    } else {
+        let esc = ns.core.escape_single_quoted_js(raw_val)
+        "'$esc'"
+    }
+}
+
+priv fn is_valid_js_ident(s: str) -> bool {
+    if s.is_empty() || !is_ident_start(s.byte(0)) {
+        return false
+    }
+    for i in 1..s.len() {
+        if !is_ident_cont(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn format_ts_prop_key(k: str) -> str {
+    if is_valid_js_ident(k) {
+        k.clone()
+    } else {
+        let esc = ns.core.escape_single_quoted_js(k)
+        "'$esc'"
+    }
+}
+
+priv fn set_json_value_at_path(
+    root: std.json.Value,
+    parts: Vec<str>,
+    idx: u64,
+    leaf_val_json: str,
+) -> str fails { ns.core.error.CliError } {
+    if idx >= parts.len() {
+        return leaf_val_json.clone()
+    }
+    let key = parts[idx]
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let found = false
+    let first = true
+    match root {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = std.buf.get(keys, i)
+                let v = std.buf.get(values, i)
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str(std.json.encode(k))
+                out.push_byte(':')
+                if k == key {
+                    found = true
+                    if idx + 1 == parts.len() {
+                        out.push_str(leaf_val_json)
+                    } else {
+                        let nested = set_json_value_at_path(v, parts, idx + 1, leaf_val_json)?
+                        out.push_str(nested)
+                    }
+                } else {
+                    out.push_str(v.encode())
+                }
+            }
+        }
+        _ => {}
+    }
+    if !found {
+        if !first { out.push_byte(',') }
+        out.push_str(std.json.encode(key))
+        out.push_byte(':')
+        if idx + 1 == parts.len() {
+            out.push_str(leaf_val_json)
+        } else {
+            let empty_obj = try {
+                std.json.Value.parse("{}")?
+            } catch {
+                std.json.Bad { .. } => fail ns.core.error.json_parse("config set", "internal error")
+            }
+            let nested = set_json_value_at_path(empty_obj, parts, idx + 1, leaf_val_json)?
+            out.push_str(nested)
+        }
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+priv fn skip_value_span(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = skip_ws_and_comments(src, start)
+    if i >= n { return i }
+    let c = src.byte(i)
+    if c == '\'' || c == '"' || c == '`' {
+        return skip_quoted_raw(src, i)
+    }
+    if c == '{' || c == '[' {
+        let open_ch = c
+        let close_ch: u8 = if c == '{' { '}' } else { ']' }
+        let depth: u64 = 1
+        i += 1
+        while i < n && depth > 0 {
+            let ch = src.byte(i)
+            if ch == '\'' || ch == '"' || ch == '`' {
+                i = skip_quoted_raw(src, i)
+            } else if ch == '/' && i + 1 < n && (src.byte(i + 1) == '/' || src.byte(i + 1) == '*') {
+                i = skip_ws_and_comments(src, i)
+            } else if ch == open_ch {
+                depth += 1
+                i += 1
+            } else if ch == close_ch {
+                depth -= 1
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+        return i
+    }
+    while i < n {
+        let ch = src.byte(i)
+        if ch == ',' || ch == '}' || ch == ']' || ch == '\n' || ch == '\r' || ch == '/' {
+            break
+        }
+        i += 1
+    }
+    while i > start && is_ws(src.byte(i - 1)) {
+        i -= 1
+    }
+    i
+}
+
+priv fn find_matching_brace(src: str, open_pos: u64) -> Option<u64> {
+    let n = src.len()
+    if open_pos >= n || src.byte(open_pos) != '{' {
+        return .None
+    }
+    let depth: u64 = 1
+    let i = open_pos + 1
+    while i < n {
+        let ch = src.byte(i)
+        if ch == '\'' || ch == '"' || ch == '`' {
+            i = skip_quoted_raw(src, i)
+        } else if ch == '/' && i + 1 < n && (src.byte(i + 1) == '/' || src.byte(i + 1) == '*') {
+            i = skip_ws_and_comments(src, i)
+        } else if ch == '{' {
+            depth += 1
+            i += 1
+        } else if ch == '}' {
+            depth -= 1
+            if depth == 0 {
+                return .Some(i)
+            }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn find_direct_prop_value(src: str, obj_open: u64, obj_close: u64, prop: str) -> Option<(u64, u64)> {
+    let i = skip_ws_and_comments(src, obj_open + 1)
+    while i < obj_close {
+        let c = src.byte(i)
+        if c == '}' { break }
+        let key_name: str = ""
+        if c == '\'' || c == '"' || c == '`' {
+            let end_q = skip_quoted_raw(src, i)
+            if end_q > i + 1 && src.byte(end_q - 1) == c {
+                let kv: view str = src[(i + 1)..(end_q - 1)]
+                key_name = kv.to_owned()
+            } else {
+                break
+            }
+            i = skip_ws_and_comments(src, end_q)
+        } else if is_ident_start(c) || is_digit(c) {
+            let j = i
+            while j < obj_close && is_ident_cont(src.byte(j)) { j += 1 }
+            let kv: view str = src[i..j]
+            key_name = kv.to_owned()
+            i = skip_ws_and_comments(src, j)
+        } else {
+            i += 1
+            continue
+        }
+        if i >= obj_close || src.byte(i) != ':' {
+            break
+        }
+        let val_start = skip_ws_and_comments(src, i + 1)
+        let val_end = skip_value_span(src, val_start)
+        if key_name == prop {
+            return .Some((val_start, val_end))
+        }
+        i = skip_ws_and_comments(src, val_end)
+        if i < obj_close && src.byte(i) == ',' {
+            i = skip_ws_and_comments(src, i + 1)
+        }
+    }
+    .None
+}
+
+priv fn render_nested_ts_entry(parts: Vec<str>, idx: u64, val_literal: str, indent: str) -> str {
+    let k = format_ts_prop_key(parts[idx])
+    if idx + 1 == parts.len() {
+        return "$indent$k: $val_literal,\n"
+    }
+    let inner_indent = "$indent  "
+    let inner = render_nested_ts_entry(parts, idx + 1, val_literal, inner_indent)
+    "$indent$k: {\n$inner$indent},\n"
+}
+
+priv fn insert_into_object_literal(
+    src: str,
+    obj_open: u64,
+    obj_close: u64,
+    entry_text: str,
+) -> str {
+    let scan = obj_close
+    while scan > obj_open + 1 && is_ws(src.byte(scan - 1)) {
+        scan -= 1
+    }
+    let needs_comma = scan > obj_open + 1 && src.byte(scan - 1) != ',' && src.byte(scan - 1) != '{'
+    let prefix_v: view str = src[0..scan]
+    let suffix_v: view str = src[obj_close..src.len()]
+    let comma = if needs_comma { "," } else { "" }
+    "${prefix_v.to_owned()}$comma\n$entry_text${suffix_v.to_owned()}"
+}
+
+/// Pure static config patcher for JSON, JS, and TS `nativescript.config.*` files.
+/// Uses the real lexer to locate the root exported object literal, validates staticity,
+/// formats literals with strict RFC 8259 numbers and full JS string escaping, and
+/// re-validates the patched output.
+pub fn set_static_config_value(
+    source: str,
+    dot_path: str,
+    value_raw: str,
+    is_json_file: bool,
+) -> StaticPatchOutcome fails { ns.core.error.CliError } {
+    let trimmed_key = dot_path.trim()
+    if trimmed_key.is_empty() {
+        fail ns.core.error.usage("config set requires a non-empty key")
+    }
+    let parts = trimmed_key.split(".")
+    for seg in parts {
+        if seg.trim().is_empty() {
+            fail ns.core.error.usage("Invalid config key path: '$dot_path'")
+        }
+    }
+    let leaf_key = parts[parts.len() - 1]
+
+    if is_json_file {
+        let clean = ns.core.strip_utf8_bom(source)
+        let json_src = if clean.trim().is_empty() { "{}" } else { clean }
+        let val = try {
+            std.json.Value.parse(json_src)?
+        } catch {
+            std.json.Bad { .. } => fail ns.core.error.json_parse("nativescript.config.json", "invalid JSON")
+        }
+        let leaf_json = format_value_literal(leaf_key, value_raw, true)
+        let updated_raw = set_json_value_at_path(val, parts, 0, leaf_json)?
+        let pretty = std.json.format_pretty(updated_raw) ?? updated_raw
+        return .Patched(pretty)
+    }
+
+    // Validate staticity first using the real transcoder.
+    match transcode_config_to_json(source)? {
+        .Dynamic(reason) => return .NeedsDynamicEval(reason)
+        .Json(_) => {}
+    }
+
+    let root_open = match locate_root_object(source)? {
+        .Found { open_pos, .. } => open_pos
+        .Dynamic(reason) => return .NeedsDynamicEval(reason)
+    }
+    let .Some(cur_close_init) = find_matching_brace(source, root_open) else {
+        fail ns.core.error.config_invalid("nativescript.config", "unbalanced braces in config file")
+    }
+
+    let val_lit = format_value_literal(leaf_key, value_raw, false)
+    let cur_open = root_open
+    let cur_close = cur_close_init
+    let indent: str = "  "
+    let updated = source.clone()
+
+    for p_idx in 0..parts.len() {
+        let prop = parts[p_idx]
+        if find_direct_prop_value(source, cur_open, cur_close, prop) is .Some(span) {
+            let v_start = span.0
+            let v_end = span.1
+            if p_idx + 1 == parts.len() {
+                let before_v: view str = source[0..v_start]
+                let after_v: view str = source[v_end..source.len()]
+                updated = "${before_v.to_owned()}$val_lit${after_v.to_owned()}"
+                break
+            }
+            if v_start < source.len() && source.byte(v_start) == '{' {
+                if find_matching_brace(source, v_start) is .Some(next_close) {
+                    cur_open = v_start
+                    cur_close = next_close
+                    indent = "$indent  "
+                    continue
+                }
+            }
+            let nested_inner = render_nested_ts_entry(parts, p_idx + 1, val_lit, "$indent  ")
+            let before_v: view str = source[0..v_start]
+            let after_v: view str = source[v_end..source.len()]
+            updated = "${before_v.to_owned()}{\n$nested_inner$indent}${after_v.to_owned()}"
+            break
+        } else {
+            let entry_text = render_nested_ts_entry(parts, p_idx, val_lit, indent)
+            updated = insert_into_object_literal(source, cur_open, cur_close, entry_text)
+            break
+        }
+    }
+
+    // Sanity check that the patched source still parses statically.
+    match transcode_config_to_json(updated)? {
+        .Json(_) => .Patched(updated)
+        .Dynamic(reason) => fail ns.core.error.config_invalid("nativescript.config", "patched config is no longer static: $reason")
     }
 }

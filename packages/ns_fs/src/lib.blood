@@ -1,0 +1,517 @@
+namespace ns.fs
+
+// =========================================================================
+// 1. Canonical Host-Flavor Path & Containment Helpers
+// =========================================================================
+
+pub fn join_path(base: str, child: str) -> str {
+    if base.is_empty() {
+        return child.clone()
+    }
+    if child.is_empty() {
+        return base.clone()
+    }
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+pub fn join_path3(a: str, b: str, c: str) -> str {
+    join_path(join_path(a, b), c)
+}
+
+pub fn normalize_slashes(p: str) -> str {
+    p.replace("\\", "/")
+}
+
+pub fn file_basename(p: str) -> str {
+    let norm = normalize_slashes(p)
+    let trimmed = norm.trim()
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        return ""
+    }
+    let i = end
+    while i > 0 {
+        i -= 1
+        if trimmed.byte(i) == '/' {
+            let v: view str = trimmed[(i + 1)..end]
+            return v.to_owned()
+        }
+    }
+    let v: view str = trimmed[0..end]
+    v.to_owned()
+}
+
+pub fn parent_dir(p: str) -> Option<str> {
+    match (try std.path.parent_in(std.path.host_flavor(), p)).ok() {
+        .Some(par) if !par.is_empty() && par != p => .Some(par)
+        _ => .None
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn has_windows_drive_or_root_prefix(p: str) -> bool {
+    if p.is_empty() {
+        return false
+    }
+    let first = p.byte(0)
+    if first == '/' || first == '\\' {
+        return true
+    }
+    if p.len() >= 2 && is_ascii_alpha(first) && p.byte(1) == ':' {
+        return true
+    }
+    false
+}
+
+/// Validates a single path segment: rejects empty, `.`, `..`, `/`, `\`, `:`, control chars,
+/// and (when `reject_node_modules` is true) `node_modules`.
+pub fn validate_single_segment(name: str, reject_node_modules: bool) -> str fails { ns.core.error.CliError } {
+    let seg = ns.core.validate_safe_segment(name)?
+    if reject_node_modules && std.text.ascii_lower_str(seg) == "node_modules" {
+        fail ns.core.error.usage("Reserved directory name not allowed: '$name'")
+    }
+    seg
+}
+
+/// Resolves `candidate` as a strict relative descendant strictly inside `root`.
+/// Rejects:
+/// - empty `root` or `candidate`
+/// - NUL bytes or control characters
+/// - POSIX absolute paths (`/abs/path`) and Windows drive/UNC/root escapes (`C:\foo`, `C:/foo`, `C:foo`, `\foo`, `\\server\share`)
+/// - `..` traversal escaping `root` (`../escape`, `a/../../escape`)
+/// - `.` / `./` / `a/..` resolving to `root` itself
+pub fn resolve_contained_descendant(root: str, candidate: str) -> str fails { ns.core.error.CliError } {
+    let root_trimmed = root.trim()
+    if root_trimmed.is_empty() {
+        fail ns.core.error.usage("Containment root directory must not be empty")
+    }
+    let cand_trimmed = candidate.trim()
+    if cand_trimmed.is_empty() {
+        fail ns.core.error.usage("Path must not be empty")
+    }
+    for i in 0..cand_trimmed.len() {
+        if cand_trimmed.byte(i) < 32u8 {
+            fail ns.core.error.usage("Path contains invalid control character: '$candidate'")
+        }
+    }
+    if has_windows_drive_or_root_prefix(cand_trimmed)
+        || std.path.is_abs_in(.Posix, cand_trimmed)
+        || std.path.is_abs_in(.Windows, cand_trimmed)
+    {
+        fail ns.core.error.CliError.new(
+            .Usage,
+            "NS_PATH_ESCAPE",
+            "Absolute or drive-qualified path is not allowed outside '$root_trimmed': '$candidate'",
+        )
+    }
+
+    let norm = normalize_slashes(cand_trimmed)
+    let raw_parts = norm.split("/")
+    let stack: Vec<str> = []
+    for seg in raw_parts {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if stack.is_empty() {
+                fail ns.core.error.CliError.new(
+                    .Usage,
+                    "NS_PATH_ESCAPE",
+                    "Path traversal escapes root '$root_trimmed': '$candidate'",
+                )
+            }
+            let _ = (try stack.pop()).ok()
+            continue
+        }
+        if seg.contains(":") {
+            fail ns.core.error.CliError.new(
+                .Usage,
+                "NS_PATH_ESCAPE",
+                "Invalid ':' in relative path segment under '$root_trimmed': '$candidate'",
+            )
+        }
+        stack.push(seg.clone())
+    }
+
+    if stack.is_empty() {
+        fail ns.core.error.CliError.new(
+            .Usage,
+            "NS_PATH_ESCAPE",
+            "Path must refer to a strict descendant of '$root_trimmed', not root itself: '$candidate'",
+        )
+    }
+
+    let res = std.path.normalize_in(std.path.host_flavor(), root_trimmed)
+    for seg in stack {
+        res = join_path(res, seg)
+    }
+    res
+}
+
+// =========================================================================
+// 2. Canonical Atomic Filesystem & IO Helpers
+// =========================================================================
+
+pub fn io_kind_label(k: std.sys.IoKind) -> str {
+    match k {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid input"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected EOF"
+        .WouldBlock => "would block"
+        .Other { code } => "os error $code"
+    }
+}
+
+pub fn io_to_cli(path: str, e: std.sys.IoError) -> ns.core.error.CliError {
+    let target = if e.path.is_empty() { path.clone() } else { e.path.clone() }
+    ns.core.error.io_err(target, io_kind_label(e.kind))
+}
+
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn ensure_dir(dir: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if dir.is_empty() {
+        return
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail io_to_cli(dir, e)
+    }
+}
+
+pub fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if parent_dir(path) is .Some(parent) {
+        ensure_dir(parent)?
+    }
+}
+
+/// Atomically writes bytes to `path` after ensuring its parent directory exists.
+pub fn write_bytes_atomic(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    ensure_parent_dir(path)?
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        e => fail io_to_cli(path, e)
+    }
+}
+
+/// Atomically writes UTF-8 text to `path` after ensuring its parent directory exists.
+pub fn write_text_atomic(path: str, text: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    write_bytes_atomic(path, std.bytes.of_str(text))?
+}
+
+/// Reads a UTF-8 text file, stripping a leading UTF-8 BOM if present.
+pub fn read_text_cli(path: str) -> str needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    try {
+        ns.core.strip_utf8_bom(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { path: ep, kind } => fail io_to_cli(path, std.sys.IoError { path: ep, kind })
+        std.Malformed { .. } => fail ns.core.error.io_err(path, "invalid UTF-8")
+    }
+}
+
+/// Best-effort UTF-8 text read returning `.None` on missing/unreadable/invalid UTF-8 files.
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(ns.core.strip_utf8_bom(std.sys.Fs.read_text(path)?))
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+pub fn read_bytes_cli(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail io_to_cli(path, e)
+    }
+}
+
+pub fn read_json_value(path: str) -> std.json.Value needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let text = read_text_cli(path)?
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail ns.core.error.json_parse(path, "invalid JSON")
+    }
+}
+
+pub fn list_dir_cli(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail io_to_cli(dir, e)
+    }
+}
+
+/// Copies a file atomically, ensuring the destination parent directory exists exactly once.
+pub fn copy_file_ensured(from: str, to: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let data = read_bytes_cli(from)?
+    write_bytes_atomic(to, data)?
+}
+
+/// Recursively copies `src_dir` into `dst_dir` using an explicit work stack and atomic file writes.
+pub fn copy_dir_recursive(src_dir: str, dst_dir: str) -> u64 needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if !is_dir(src_dir) {
+        return 0
+    }
+    ensure_dir(dst_dir)?
+    let copied: u64 = 0
+    let stack: Vec<(str, str)> = [(src_dir.clone(), dst_dir.clone())]
+    while (try stack.pop()).ok() is .Some(pair) {
+        let cur_src = pair.0
+        let cur_dst = pair.1
+        ensure_dir(cur_dst)?
+        let entries = list_dir_cli(cur_src)?
+        for entry in entries {
+            let s_child = join_path(cur_src, entry.name)
+            let d_child = join_path(cur_dst, entry.name)
+            if entry.kind is .Dir {
+                stack.push((s_child, d_child))
+            } else if entry.kind is .File {
+                copy_file_ensured(s_child, d_child)?
+                copied += 1
+            }
+        }
+    }
+    copied
+}
+
+pub fn remove_tree_if_exists(path: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if !path_exists(path) {
+        return
+    }
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        e => fail io_to_cli(path, e)
+    }
+}
+
+pub fn remove_file_if_exists(path: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if !path_exists(path) {
+        return
+    }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        e => fail io_to_cli(path, e)
+    }
+}
+
+/// Computes SHA-256 hex hashes for every file under `root_dir`, keyed by relative forward-slash path prefixed by `key_prefix`.
+pub fn collect_tree_hashes(
+    root_dir: str,
+    key_prefix: str,
+    mut out: Map<str, str>,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if !is_dir(root_dir) {
+        return
+    }
+    let stack: Vec<(str, str)> = [(root_dir.clone(), "")]
+    while (try stack.pop()).ok() is .Some(frame) {
+        let cur_dir = frame.0
+        let rel_dir = frame.1
+        let entries = list_dir_cli(cur_dir)?
+        for entry in entries {
+            let full = join_path(cur_dir, entry.name)
+            let rel = if rel_dir.is_empty() {
+                entry.name.clone()
+            } else {
+                "$rel_dir/${entry.name}"
+            }
+            if entry.kind is .Dir {
+                stack.push((full, rel))
+            } else if entry.kind is .File {
+                let bytes = read_bytes_cli(full)?
+                let digest = ns.core.hashes.sha256_hex(bytes)
+                let map_key = if key_prefix.is_empty() {
+                    rel
+                } else {
+                    "$key_prefix/$rel"
+                }
+                out.insert(map_key, digest)
+            }
+        }
+    }
+}
+
+/// Reads the `version` field from a `package.json` file if present.
+pub fn read_package_version(pkg_json_path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(text) = read_text_opt(pkg_json_path) else { return .None }
+    let parsed = (try std.json.Value.parse(text)).ok()
+    let .Some(val) = parsed else { return .None }
+    match val.get_view("version") {
+        .Some(v) => v.to_owned().as_str()
+        .None => .None
+    }
+}
+
+/// Reads the `name` field from a `package.json` file if present.
+pub fn read_package_name(pkg_json_path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(text) = read_text_opt(pkg_json_path) else { return .None }
+    let parsed = (try std.json.Value.parse(text)).ok()
+    let .Some(val) = parsed else { return .None }
+    match val.get_view("name") {
+        .Some(v) => v.to_owned().as_str()
+        .None => .None
+    }
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+pub fn wall_seconds() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0 {
+        0
+    } else {
+        (ts.ns / 1_000_000_000).to_u64()
+    }
+}
+
+// =========================================================================
+// 3. Canonical Runtime Asset Locator
+// =========================================================================
+
+/// Well-known preserved runtime asset relative paths inside the NativeScript CLI install/repo root.
+pub const ASSET_GRADLE_PLUGIN_DIR: str = "vendor/gradle-plugin"
+pub const ASSET_IMAGE_DEFINITIONS: str = "resources/assets/image-definitions.json"
+pub const ASSET_TEST_RESOURCES_DIR: str = "resources/test"
+pub const ASSET_TEST_DEPENDENCIES: str = "config/test-dependencies.json"
+pub const ASSET_MAC_SETUP_SCRIPT: str = "setup/mac-startup-shell-script.sh"
+pub const ASSET_MAN_PAGES_DIR: str = "docs/man_pages"
+
+priv fn has_asset_marker(dir: str, rel_path: str) -> bool needs { std.sys.Fs } {
+    path_exists(join_path(dir, rel_path))
+}
+
+priv fn walk_up_for_asset(start_dir: str, rel_path: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = start_dir.clone()
+    let depth: u64 = 0
+    while depth < 12 {
+        if has_asset_marker(cur, rel_path) {
+            return .Some(cur)
+        }
+        match parent_dir(cur) {
+            .Some(next) if next != cur => {
+                cur = next
+                depth += 1
+            }
+            _ => break
+        }
+    }
+    .None
+}
+
+/// Locates the root directory containing preserved CLI runtime assets.
+/// Resolution order:
+/// 1. `NS_CLI_ASSETS_DIR` environment variable override
+/// 2. Walking upward from `std.sys.Process.self_path()`
+/// 3. Walking upward from current working directory (`.` / `PWD`)
+pub fn find_assets_root() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("NS_CLI_ASSETS_DIR") is .Some(override_dir) {
+        let trimmed = override_dir.trim()
+        if !trimmed.is_empty() && path_exists(trimmed) {
+            return .Some(trimmed)
+        }
+    }
+
+    let self_opt: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+
+    if self_opt is .Some(exe_path) {
+        let start = parent_dir(exe_path) ?? exe_path
+        if walk_up_for_asset(start, ASSET_IMAGE_DEFINITIONS) is .Some(found) {
+            return .Some(found)
+        }
+        if walk_up_for_asset(start, ASSET_GRADLE_PLUGIN_DIR) is .Some(found) {
+            return .Some(found)
+        }
+    }
+
+    if has_asset_marker(".", ASSET_IMAGE_DEFINITIONS) || has_asset_marker(".", ASSET_GRADLE_PLUGIN_DIR) {
+        return .Some(".")
+    }
+
+    if std.sys.Env.var("PWD") is .Some(pwd) {
+        if walk_up_for_asset(pwd, ASSET_IMAGE_DEFINITIONS) is .Some(found) {
+            return .Some(found)
+        }
+    }
+
+    .None
+}
+
+/// Resolves a specific preserved runtime asset path (e.g. `ASSET_GRADLE_PLUGIN_DIR`).
+pub fn resolve_asset_path(rel_path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ns.core.error.CliError } {
+    if std.sys.Env.var("NS_CLI_ASSETS_DIR") is .Some(override_dir) {
+        let trimmed = override_dir.trim()
+        if !trimmed.is_empty() {
+            let candidate = join_path(trimmed, rel_path)
+            if path_exists(candidate) {
+                return candidate
+            }
+        }
+    }
+
+    if find_assets_root() is .Some(root) {
+        let candidate = join_path(root, rel_path)
+        if path_exists(candidate) {
+            return candidate
+        }
+    }
+
+    if path_exists(rel_path) {
+        return rel_path.clone()
+    }
+
+    fail ns.core.error.CliError.new(
+        .Io,
+        "NS_ASSET_MISSING",
+        "Required NativeScript CLI runtime asset not found: $rel_path",
+    ).with_hint("Set NS_CLI_ASSETS_DIR to the NativeScript CLI assets directory.")
+}
