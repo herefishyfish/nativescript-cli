@@ -963,6 +963,33 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string></dict></dict></plist>\n",
         )?
 
+        // If `platforms/ios/*.xcodeproj/project.pbxproj` already exists, wire the WidgetKit extension target directly.
+        let ios_plat_dir = ns.fs.join_path3(project_dir, cfg.build_path, "ios")
+        if ns.fs.is_dir(ios_plat_dir) {
+            if (try ns.fs.list_dir_cli(ios_plat_dir)).ok() is .Some(entries) {
+                let app_id = cfg.effective_app_id(.Ios)
+                let widget_bundle_id = "$app_id.$widget_name"
+                for entry in entries {
+                    if entry.kind is .Dir && entry.name.ends_with(".xcodeproj") {
+                        let pbx_path = ns.fs.join_path3(ios_plat_dir, entry.name, "project.pbxproj")
+                        if ns.fs.is_file(pbx_path) {
+                            let pbx_src = ns.fs.read_text_cli(pbx_path)?
+                            let updated_pbx = ns.core.pbxproj.add_widget_extension_target(
+                                pbx_src,
+                                ns.core.pbxproj.WidgetExtensionSpec {
+                                    widget_name: widget_name.clone(),
+                                    bundle_id: widget_bundle_id.clone(),
+                                    swift_rel_path: "extensions/$widget_name/$widget_name.swift",
+                                    info_plist_rel_path: "extensions/$widget_name/Info.plist",
+                                },
+                            )
+                            ns.fs.write_text_atomic(pbx_path, updated_pbx)?
+                        }
+                    }
+                }
+            }
+        }
+
         ns.core.progress.ProgressSink.emit(.LogLine {
             source: "scaffold",
             level: .Success,
@@ -983,8 +1010,12 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
             detail: "Generating ${kind.canonical_name()} resources from $source_image",
         })
 
-        let defs_path = ns.fs.resolve_asset_path(ns.fs.ASSET_IMAGE_DEFINITIONS)?
-        let root = ns.fs.read_json_value(defs_path)?
+        let defs_text = ns.fs.read_asset_text(ns.fs.ASSET_IMAGE_DEFINITIONS)?
+        let root = try {
+            std.json.Value.parse(defs_text)?
+        } catch {
+            std.json.Bad { .. } => fail ns.core.error.json_parse(ns.fs.ASSET_IMAGE_DEFINITIONS, "invalid JSON")
+        }
 
         let cfg = ns.core.ports.ConfigLoader.load_project_config(
             project_dir,
