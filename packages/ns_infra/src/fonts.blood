@@ -339,10 +339,10 @@ priv fn collect_fonts_in_dir(
     let entries = try {
         std.sys.Fs.list(dir)?
     } catch {
-        e => fail ns.infra.io_to_cli(dir, e)
+        e => fail ns.fs.io_to_cli(dir, e)
     }
     for entry in entries {
-        let full = ns.infra.join_path(dir, entry.name)
+        let full = ns.fs.join_path(dir, entry.name)
         match entry.kind {
             .File => {
                 if is_font_file(entry.name) {
@@ -376,8 +376,8 @@ pub fn scan_fonts_dir(project_dir: str, app_path: str) -> Vec<ns.core.ports.Font
     std.sys.Fs,
 } fails { ns.core.error.CliError } {
     let app_dir = if app_path.trim().is_empty() { "app" } else { app_path.trim() }
-    let fonts_dir = ns.infra.join_path(ns.infra.join_path(project_dir, app_dir), "fonts")
-    if !ns.infra.is_dir(fonts_dir) {
+    let fonts_dir = ns.fs.join_path(ns.fs.join_path(project_dir, app_dir), "fonts")
+    if !ns.fs.is_dir(fonts_dir) {
         return []
     }
     let out: Vec<ns.core.ports.FontEntry> = []

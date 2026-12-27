@@ -19,7 +19,7 @@ priv fn process_io_error(program: str, err: std.sys.IoError) -> ns.core.error.Cl
             "Ensure '$program' is installed and available on your PATH.",
         )
         .TimedOut => ns.core.error.process_failed(program, 124, "command timed out")
-        _ => ns.infra.io_to_cli(program, err)
+        _ => ns.fs.io_to_cli(program, err)
     }
 }
 

@@ -38,7 +38,7 @@ test "ProjectScannerLive finds project root upward and detects framework priorit
         let found = ns.core.ports.ProjectScanner.find_project_root("/ws/myapp/src/app/pages")?
         assert found.is_some()
         if found is .Some(root) {
-            assert ns.infra.normalize_slashes(root).ends_with("/ws/myapp")
+            assert ns.fs.normalize_slashes(root).ends_with("/ws/myapp")
         }
 
         assert ns.core.ports.ProjectScanner.find_project_root("/unrelated/dir")? == .None

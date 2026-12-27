@@ -8,15 +8,15 @@ priv fn resolve_candidate(project_dir: str, raw: str) -> str {
     if std.path.is_abs_in(std.path.host_flavor(), trimmed) {
         return trimmed
     }
-    ns.infra.join_path(project_dir, trimmed)
+    ns.fs.join_path(project_dir, trimmed)
 }
 
 priv fn read_pkg_name(project_dir: str) -> str needs { std.sys.Fs } {
-    let pkg_path = ns.infra.join_path(project_dir, "package.json")
-    if !ns.infra.is_file(pkg_path) {
+    let pkg_path = ns.fs.join_path(project_dir, "package.json")
+    if !ns.fs.is_file(pkg_path) {
         return ""
     }
-    let parsed = (try ns.infra.read_json_value(pkg_path)).ok()
+    let parsed = (try ns.fs.read_json_value(pkg_path)).ok()
     let .Some(val) = parsed else { return "" }
     match val.get_view("name") {
         .Some(nv) => nv.to_owned().as_str() ?? ""
@@ -25,10 +25,10 @@ priv fn read_pkg_name(project_dir: str) -> str needs { std.sys.Fs } {
 }
 
 priv fn extract_pkg_nativescript_json(pkg_path: str) -> Option<str> needs { std.sys.Fs } fails { ns.core.error.CliError } {
-    if !ns.infra.is_file(pkg_path) {
+    if !ns.fs.is_file(pkg_path) {
         return .None
     }
-    let val = ns.infra.read_json_value(pkg_path)?
+    let val = ns.fs.read_json_value(pkg_path)?
     let out = std.bytes.Bytes.new()
     out.push_byte('{')
     let wrote = false
@@ -74,16 +74,16 @@ priv fn load_legacy_config(project_dir: str) -> ns.core.config.NativeScriptConfi
     let has_pkg_ns = false
     let source_file: Option<str> = .None
 
-    let root_pkg = ns.infra.join_path(project_dir, "package.json")
+    let root_pkg = ns.fs.join_path(project_dir, "package.json")
     if extract_pkg_nativescript_json(root_pkg)? is .Some(root_ns_json) {
         merged_json = ns.core.config.merge_config_json(merged_json, root_ns_json)?
         has_pkg_ns = true
         source_file = .Some(root_pkg)
     }
 
-    let nsconfig_path = ns.infra.join_path(project_dir, "nsconfig.json")
-    if ns.infra.is_file(nsconfig_path) {
-        let text = ns.infra.read_text_cli(nsconfig_path)?
+    let nsconfig_path = ns.fs.join_path(project_dir, "nsconfig.json")
+    if ns.fs.is_file(nsconfig_path) {
+        let text = ns.fs.read_text_cli(nsconfig_path)?
         merged_json = ns.core.config.merge_config_json(merged_json, text)?
         has_nsconfig = true
         source_file = .Some(nsconfig_path)
@@ -91,7 +91,7 @@ priv fn load_legacy_config(project_dir: str) -> ns.core.config.NativeScriptConfi
 
     // Peek appPath to inspect `<appPath>/package.json` as well
     let provisional = ns.core.config.config_from_json(merged_json, .DefaultInferred, .None)?
-    let app_pkg = ns.infra.join_path(ns.infra.join_path(project_dir, provisional.app_path), "package.json")
+    let app_pkg = ns.fs.join_path(ns.fs.join_path(project_dir, provisional.app_path), "package.json")
     if extract_pkg_nativescript_json(app_pkg)? is .Some(app_ns_json) {
         merged_json = ns.core.config.merge_config_json(merged_json, app_ns_json)?
         has_pkg_ns = true
@@ -121,9 +121,10 @@ priv fn eval_dynamic_with_node(
     env: ns.core.config.ConfigEnv,
 ) -> ns.core.config.NativeScriptConfig needs {
     std.sys.Fs,
+    std.sys.Env,
     ns.core.ports.ProcessRunner,
 } fails { ns.core.error.CliError } {
-    let eval_script = ns.infra.load_embedded_script(CONFIG_EVAL_SHIM_ASSET)?
+    let eval_script = ns.fs.resolve_embedded_asset_text(CONFIG_EVAL_SHIM_ASSET)?
     let env_map: Map<str, str> = Map.new()
     env_map.insert("NATIVESCRIPT_CONFIG_ENV", std.json.encode(env))
 
@@ -134,12 +135,15 @@ priv fn eval_dynamic_with_node(
         env: env_map,
     }
     let out = ns.core.ports.ProcessRunner.run(spec)?
-    let json_text = match (try out.stdout.find(CFG_JSON_MARKER)).ok() {
-        .Some(idx) => {
-            let start = idx + CFG_JSON_MARKER.len()
-            let v: view str = out.stdout[start..out.stdout.len()]
-            v.to_owned().trim()
+    let last_marker: Option<str> = .None
+    for raw_line in out.stdout.lines() {
+        if raw_line.starts_with(CFG_JSON_MARKER) {
+            let v: view str = raw_line[CFG_JSON_MARKER.len()..raw_line.len()]
+            last_marker = .Some(v.to_owned().trim())
         }
+    }
+    let json_text = match last_marker {
+        .Some(found) => found
         .None => out.stdout.trim()
     }
     if json_text.is_empty() {
@@ -168,15 +172,15 @@ priv fn discover_explicit_override(
         return .None
     }
     let direct = resolve_candidate(project_dir, raw)
-    if ns.infra.is_file(direct) {
+    if ns.fs.is_file(direct) {
         return .Some(direct)
     }
     let with_ts = "$direct.ts"
-    if ns.infra.is_file(with_ts) {
+    if ns.fs.is_file(with_ts) {
         return .Some(with_ts)
     }
     let with_js = "$direct.js"
-    if ns.infra.is_file(with_js) {
+    if ns.fs.is_file(with_js) {
         return .Some(with_js)
     }
     fail ns.core.error.config_invalid(direct, "specified configuration file does not exist")
@@ -189,12 +193,12 @@ priv fn discover_modern_config_file(
     if discover_explicit_override(project_dir, config_override)? is .Some(p) {
         return .Some(p)
     }
-    let ts_path = ns.infra.join_path(project_dir, "nativescript.config.ts")
-    if ns.infra.is_file(ts_path) {
+    let ts_path = ns.fs.join_path(project_dir, "nativescript.config.ts")
+    if ns.fs.is_file(ts_path) {
         return .Some(ts_path)
     }
-    let js_path = ns.infra.join_path(project_dir, "nativescript.config.js")
-    if ns.infra.is_file(js_path) {
+    let js_path = ns.fs.join_path(project_dir, "nativescript.config.js")
+    if ns.fs.is_file(js_path) {
         return .Some(js_path)
     }
     .None
@@ -226,7 +230,7 @@ pub layer ConfigLoaderLive: ns.core.ports.ConfigLoader needs {
         config_override: Option<str>,
     ) -> ns.core.config.NativeScriptConfig fails { ns.core.error.CliError } {
         if discover_modern_config_file(project_dir, config_override)? is .Some(cfg_path) {
-            let text = ns.infra.read_text_cli(cfg_path)?
+            let text = ns.fs.read_text_cli(cfg_path)?
             let proc_env = snapshot_process_env(text)
             match ns.core.config.parse_static_config_with_env(text, cfg_path, env, proc_env)? {
                 .Resolved(cfg) => {
@@ -257,20 +261,20 @@ pub layer ConfigLoaderLive: ns.core.ports.ConfigLoader needs {
         let cfg_path = match discover_modern_config_file(project_dir, config_override)? {
             .Some(p) => p
             .None => {
-                let nsconfig = ns.infra.join_path(project_dir, "nsconfig.json")
-                if ns.infra.is_file(nsconfig) {
+                let nsconfig = ns.fs.join_path(project_dir, "nsconfig.json")
+                if ns.fs.is_file(nsconfig) {
                     nsconfig
                 } else {
-                    ns.infra.join_path(project_dir, "nativescript.config.ts")
+                    ns.fs.join_path(project_dir, "nativescript.config.ts")
                 }
             }
         }
 
-        let exists = ns.infra.is_file(cfg_path)
+        let exists = ns.fs.is_file(cfg_path)
         let is_json = std.text.ascii_lower_str(cfg_path).ends_with(".json")
 
         let source = if exists {
-            ns.infra.read_text_cli(cfg_path)?
+            ns.fs.read_text_cli(cfg_path)?
         } else if is_json {
             "{}"
         } else {

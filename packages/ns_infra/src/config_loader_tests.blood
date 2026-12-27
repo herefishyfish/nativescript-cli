@@ -352,3 +352,38 @@ export default defineConfig((env: ConfigEnv) => ({
         assert lex_cfg.source_kind is .NativeStaticTs
     }
 }
+
+test "M8 ConfigLoaderLive matches the LAST line starting with __NS_CFG_JSON__:" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    fake_state.on_program(
+        "node",
+        ns.core.ports.ProcessOutput {
+            exit_code: 0,
+            stdout: "debug: __NS_CFG_JSON__:{\"id\":\"org.inline.noise\"}\n__NS_CFG_JSON__:{\"id\":\"org.earlier.spoof\"}\n__NS_CFG_JSON__:{\"id\":\"org.final.real\",\"appPath\":\"real-src\"}\n",
+            stderr: "",
+        },
+    )
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+    } {
+        std.sys.Fs.make_dir_all("/m8proj")?
+        std.sys.write_text(
+            "/m8proj/nativescript.config.ts",
+            "import { defineConfig } from 'nativescript';\nexport default defineConfig(() => ({ id: String(Date.now()) }));\n",
+        )?
+        let cfg = ns.core.ports.ConfigLoader.load_project_config(
+            "/m8proj",
+            ns.core.config.ConfigEnv { project_dir: "/m8proj" },
+            .None,
+        )?
+        assert cfg.id == "org.final.real"
+        assert cfg.app_path == "real-src"
+    }
+}

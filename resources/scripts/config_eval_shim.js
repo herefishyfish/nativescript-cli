@@ -658,7 +658,7 @@ globalThis.mergeConfig = shim.mergeConfig;
   if (typeof val === 'function') {
     val = await val(env);
   }
-  process.stdout.write('__NS_CFG_JSON__:' + JSON.stringify(val || {}));
+  process.stdout.write('\n__NS_CFG_JSON__:' + JSON.stringify(val || {}) + '\n');
 })().catch((e) => {
   process.stderr.write(String((e && e.stack) || e));
   process.exit(1);

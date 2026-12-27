@@ -217,20 +217,72 @@ pub fn materialize_embedded_assets(cache_root: str) -> str needs { std.sys.Fs } 
     if is_file(marker) {
         return target_dir
     }
-    for entry_path in embedded_asset_paths() {
-        let .Some(entry) = lookup_embedded_entry(entry_path) else {
-            fail ns.core.error.CliError.new(
-                .Io,
-                "NS_ASSET_CORRUPT",
-                "Embedded asset index missing payload for '$entry_path'",
-            )
+    ensure_dir(cache_root)?
+    let seed = std.sys.Fs.temp_seed(EMBEDDED_ASSETS_HASH)
+    let staging_opt: Option<str> = for attempt in 0u64..64u64 {
+        let stamp = "\${seed.0}-\${seed.1 + attempt}"
+        let cand = "$target_dir.tmp-$stamp"
+        match try std.sys.Fs.create_dir_mode(cand, 448u32) {
+            .Ok(_) => break .Some(cand)
+            .Err(e) => {
+                if e.kind is .Exists {
+                    continue
+                }
+                fail io_to_cli(cand, e)
+            }
         }
-        let dst = resolve_contained_descendant(target_dir, entry_path)?
-        let data = decode_entry_payload(entry_path, entry.0, entry.1)?
-        write_bytes_atomic(dst, data)?
+    } else {
+        .None
     }
-    write_text_atomic(marker, EMBEDDED_ASSETS_HASH)?
-    target_dir
+    let .Some(staging_dir) = staging_opt else {
+        fail ns.core.error.io_err(target_dir, "failed to allocate unique staging directory for embedded assets")
+    }
+    let mat_res = try {
+        for entry_path in embedded_asset_paths() {
+            let .Some(entry) = lookup_embedded_entry(entry_path) else {
+                fail ns.core.error.CliError.new(
+                    .Io,
+                    "NS_ASSET_CORRUPT",
+                    "Embedded asset index missing payload for '$entry_path'",
+                )
+            }
+            let dst = resolve_contained_descendant(staging_dir, entry_path)?
+            let data = decode_entry_payload(entry_path, entry.0, entry.1)?
+            write_bytes_atomic(dst, data)?
+        }
+        let staged_marker = join_path(staging_dir, ".complete")
+        write_text_atomic(staged_marker, EMBEDDED_ASSETS_HASH)?
+    }
+    if mat_res.is_err() {
+        let _ = (try std.sys.Fs.remove_tree(staging_dir)).ok()
+        if mat_res.err() is .Some(err) {
+            fail err
+        }
+    }
+    match try std.sys.Fs.rename(staging_dir, target_dir) {
+        .Ok(_) => target_dir
+        .Err(rename_err) => {
+            if is_file(marker) {
+                let _ = (try std.sys.Fs.remove_tree(staging_dir)).ok()
+                return target_dir
+            }
+            if is_dir(target_dir) && !is_file(marker) {
+                let _ = (try std.sys.Fs.remove_tree(target_dir)).ok()
+                match try std.sys.Fs.rename(staging_dir, target_dir) {
+                    .Ok(_) => return target_dir
+                    .Err(_) => {
+                        let _ = (try std.sys.Fs.remove_tree(staging_dir)).ok()
+                        if is_file(marker) {
+                            return target_dir
+                        }
+                    }
+                }
+            } else {
+                let _ = (try std.sys.Fs.remove_tree(staging_dir)).ok()
+            }
+            fail io_to_cli(target_dir, rename_err)
+        }
+    }
 }
 `;
 

@@ -705,14 +705,18 @@ async function runHookMain() {
 
   const nsCfg =
     pkg && typeof pkg.nativescript === 'object' && pkg.nativescript ? pkg.nativescript : {};
-  const projId = nsCfg.id || pkg.id || hookArgs.projectId || '';
+  const projId = process.env.NS_APP_ID || nsCfg.id || pkg.id || hookArgs.projectId || '';
+  const rawAppPath = String(process.env.NS_APP_PATH || nsCfg.appPath || 'src').trim() || 'src';
+  const appDirectoryPath = path.isAbsolute(rawAppPath)
+    ? rawAppPath
+    : path.join(projectDir, rawAppPath);
   const projectData = {
     projectDir,
     projectFilePath: pkgPath,
     projectName: pkg.name || path.basename(projectDir),
     projectId: projId,
     projectIdentifiers: { ios: projId, android: projId },
-    appDirectoryPath: path.join(projectDir, 'src'),
+    appDirectoryPath,
     appResourcesDirectoryPath: path.join(projectDir, 'App_Resources'),
     platformsDir: path.join(projectDir, 'platforms'),
     dependencies: pkg.dependencies || {},
@@ -839,6 +843,26 @@ const DIRECTIVE_KEYS = [
   'notes',
 ];
 
+function isStringArray(v) {
+  return Array.isArray(v) && v.every((item) => typeof item === 'string');
+}
+
+function isPlainStringMap(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(v);
+  if (proto !== Object.prototype && proto !== null) {
+    return false;
+  }
+  for (const k of Object.keys(v)) {
+    if (typeof v[k] !== 'string') {
+      return false;
+    }
+  }
+  return true;
+}
+
 function emitDirectiveIfPresent(val) {
   if (!val || typeof val !== 'object' || Array.isArray(val)) {
     return;
@@ -846,13 +870,32 @@ function emitDirectiveIfPresent(val) {
   const out = {};
   let hasDirective = false;
   for (const key of DIRECTIVE_KEYS) {
-    if (hasOwn(val, key) && val[key] !== undefined) {
-      out[key] = val[key];
-      hasDirective = true;
+    if (!hasOwn(val, key) || val[key] === undefined) {
+      continue;
     }
+    const fieldVal = val[key];
+    if (key === 'skip') {
+      if (typeof fieldVal !== 'boolean') {
+        continue;
+      }
+    } else if (key === 'extraEnv' || key === 'extra_env') {
+      if (!isPlainStringMap(fieldVal)) {
+        continue;
+      }
+    } else if (!isStringArray(fieldVal)) {
+      continue;
+    }
+    out[key] = fieldVal;
+    hasDirective = true;
   }
   if (hasDirective) {
-    process.stdout.write(`__NS_HOOK_RESULT__:${JSON.stringify(out)}\n`);
+    const payload = JSON.stringify(out);
+    const resultFile = process.env.NS_HOOK_RESULT_FILE;
+    if (resultFile) {
+      fs.writeFileSync(resultFile, payload, 'utf8');
+    } else {
+      process.stdout.write(`\n__NS_HOOK_RESULT__:${payload}\n`);
+    }
   }
 }
 

@@ -5,8 +5,10 @@ Installs the native Blood NativeScript CLI (`ns.exe`) and `tns` / `nativescript`
 .DESCRIPTION
 Downloads the matching Windows release archive from GitHub Releases (or installs a local build
 from `target\ns.exe` when `-Local` is passed), enforces TLS 1.2+ and HTTPS-only redirects,
-verifies SHA-256 checksums fail-closed against `SHA256SUMS.txt`, installs `ns.exe`, `tns.cmd`,
-and `nativescript.cmd` into `%LOCALAPPDATA%\NativeScript\bin`, and prints PATH instructions.
+resolves `latest` to a concrete release tag before downloading, verifies SHA-256 checksums
+fail-closed against `SHA256SUMS.txt`, validates zip entries against Zip-Slip before extraction,
+installs `ns.exe`, `tns.cmd`, and `nativescript.cmd` into `%LOCALAPPDATA%\NativeScript\bin`,
+and prints PATH instructions.
 #>
 [CmdletBinding()]
 param(
@@ -32,6 +34,7 @@ if ($PSVersionTable.PSEdition -ne 'Core') {
 
 $RepoPattern = '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
 $VersionPattern = '^(latest|v?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?)$'
+$ExactTagPattern = '^v?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'
 
 function Resolve-TargetArchive {
     $arch = if ($env:PROCESSOR_ARCHITECTURE -match 'ARM64') { "arm64" } else { "x86_64" }
@@ -54,6 +57,68 @@ function Assert-ValidReleaseInputs {
     if ($VersionValue -cnotmatch $VersionPattern) {
         throw "Invalid version '$VersionValue'. Expected 'latest' or a semantic version matching $VersionPattern."
     }
+}
+
+function Resolve-LatestReleaseTag {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoValue,
+        [int]$MaxRedirects = 5
+    )
+
+    $currentUri = [System.Uri]"https://github.com/$RepoValue/releases/latest"
+    for ($hop = 0; $hop -le $MaxRedirects; $hop++) {
+        $req = [System.Net.HttpWebRequest]::Create($currentUri)
+        $req.Method = "HEAD"
+        $req.AllowAutoRedirect = $false
+        $req.UserAgent = "nativescript-cli-installer"
+        $req.Timeout = 60000
+        $req.ReadWriteTimeout = 60000
+
+        $resp = $null
+        try {
+            try {
+                $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+            } catch [System.Net.WebException] {
+                if ($_.Exception.Response -is [System.Net.HttpWebResponse]) {
+                    $resp = [System.Net.HttpWebResponse]$_.Exception.Response
+                } else {
+                    throw
+                }
+            }
+
+            $status = [int]$resp.StatusCode
+            if ($status -eq 301 -or $status -eq 302 -or $status -eq 303 -or $status -eq 307 -or $status -eq 308) {
+                $location = $resp.Headers["Location"]
+                $resp.Close()
+                $resp = $null
+                if (-not $location) {
+                    throw "Redirect ($status) without Location header while resolving latest release for '$RepoValue'."
+                }
+                if ($hop -ge $MaxRedirects) {
+                    throw "Too many redirects (>$MaxRedirects) while resolving latest release for '$RepoValue'."
+                }
+                $nextUri = New-Object System.Uri($currentUri, $location)
+                if ($nextUri.Scheme -ine 'https') {
+                    throw "Refusing insecure redirect from '$currentUri' to '$nextUri' (HTTPS required)."
+                }
+                if ($nextUri.AbsolutePath -match '/releases/tag/([^/]+)/?$') {
+                    $rawTag = [System.Uri]::UnescapeDataString($Matches[1])
+                    if ($rawTag -cnotmatch $ExactTagPattern) {
+                        throw "Resolved release tag '$rawTag' does not match expected semantic version format."
+                    }
+                    return $rawTag
+                }
+                $currentUri = $nextUri
+                continue
+            }
+
+            throw "Expected redirect when resolving latest release for '$RepoValue', received HTTP $status at '$currentUri'."
+        } finally {
+            if ($resp) { $resp.Close() }
+        }
+    }
+
+    throw "Too many redirects while resolving latest release for '$RepoValue'."
 }
 
 function Invoke-HttpsDownload {
@@ -140,6 +205,42 @@ function Invoke-HttpsDownload {
     throw "Too many redirects while downloading '$Uri'."
 }
 
+function Expand-ZipArchiveSafe {
+    param(
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][string]$DestinationDir
+    )
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    New-Item -ItemType Directory -Force -Path $DestinationDir | Out-Null
+
+    $destFull = [System.IO.Path]::GetFullPath($DestinationDir)
+    $sep = [System.IO.Path]::DirectorySeparatorChar
+    $destPrefix = if ($destFull.EndsWith([string]$sep)) { $destFull } else { $destFull + $sep }
+
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        foreach ($entry in $zip.Entries) {
+            $entryName = $entry.FullName
+            if (-not $entryName) { continue }
+            if ([System.IO.Path]::IsPathRooted($entryName) -or ($entryName -match '^[A-Za-z]:') -or ($entryName -match '(^|[\\/])\.\.([\\/]|$)')) {
+                throw "Refusing to extract archive '$ZipPath': unsafe zip entry '$entryName' (Zip-Slip protection)."
+            }
+            $normalizedEntry = $entryName.Replace('/', [string]$sep)
+            $targetPath = [System.IO.Path]::GetFullPath((Join-Path $destFull $normalizedEntry))
+            $isDirEntry = $entryName.EndsWith('/') -or $entryName.EndsWith('\')
+            $inside = $targetPath.StartsWith($destPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or ($isDirEntry -and $targetPath.Equals($destFull, [System.StringComparison]::OrdinalIgnoreCase))
+            if (-not $inside) {
+                throw "Refusing to extract archive '$ZipPath': entry '$entryName' escapes destination directory '$destFull' (Zip-Slip protection)."
+            }
+        }
+    } finally {
+        $zip.Dispose()
+    }
+
+    Expand-Archive -LiteralPath $ZipPath -DestinationPath $DestinationDir -Force
+}
+
 function Verify-Sha256 {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
@@ -196,6 +297,7 @@ if (-not $Repo) {
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("ns-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
+$stagedExe = $null
 
 try {
     $sourceBinary = $null
@@ -224,7 +326,7 @@ try {
 
         if ($resolvedLocal.EndsWith(".zip", [System.StringComparison]::OrdinalIgnoreCase)) {
             $extractDir = Join-Path $tmpRoot "extract"
-            Expand-Archive -Path $resolvedLocal -DestinationPath $extractDir -Force
+            Expand-ZipArchiveSafe -ZipPath $resolvedLocal -DestinationDir $extractDir
             $foundExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ns.exe" | Select-Object -First 1
             if (-not $foundExe) {
                 throw "Archive '$resolvedLocal' does not contain ns.exe."
@@ -237,12 +339,14 @@ try {
         Assert-ValidReleaseInputs -RepoValue $Repo -VersionValue $Version
 
         $archive = Resolve-TargetArchive
-        $baseUrl = if ($Version -eq "latest") {
-            "https://github.com/$Repo/releases/latest/download"
+        $tag = if ($Version -eq "latest") {
+            $resolved = Resolve-LatestReleaseTag -RepoValue $Repo -MaxRedirects 5
+            Write-Host "Resolved latest release tag: $resolved"
+            $resolved
         } else {
-            $tag = if ($Version.StartsWith("v")) { $Version } else { "v$Version" }
-            "https://github.com/$Repo/releases/download/$tag"
+            if ($Version.StartsWith("v")) { $Version } else { "v$Version" }
         }
+        $baseUrl = "https://github.com/$Repo/releases/download/$tag"
 
         $archiveUrl = "$baseUrl/$archive"
         $checksumUrl = "$baseUrl/SHA256SUMS.txt"
@@ -258,7 +362,7 @@ try {
         Verify-Sha256 -FilePath $archivePath -ExpectedName $archive -ChecksumsPath $checksumPath
 
         $extractDir = Join-Path $tmpRoot "extract"
-        Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force
+        Expand-ZipArchiveSafe -ZipPath $archivePath -DestinationDir $extractDir
         $foundExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ns.exe" | Select-Object -First 1
         if (-not $foundExe) {
             throw "Downloaded archive '$archive' does not contain ns.exe."
@@ -272,6 +376,7 @@ try {
     $stagedExe = Join-Path $InstallDir ("ns.exe.tmp." + [System.Guid]::NewGuid().ToString("N"))
     Copy-Item -LiteralPath $sourceBinary -Destination $stagedExe -Force
     Move-Item -LiteralPath $stagedExe -Destination $destExe -Force
+    $stagedExe = $null
 
     $shimContent = "@echo off`r`n`"%~dp0ns.exe`" %*`r`n"
     foreach ($shimName in @("tns.cmd", "nativescript.cmd")) {
@@ -308,6 +413,9 @@ try {
         Write-Host "'$InstallDir' is already on your User PATH."
     }
 } finally {
+    if ($stagedExe -and (Test-Path -LiteralPath $stagedExe)) {
+        Remove-Item -LiteralPath $stagedExe -Force -ErrorAction SilentlyContinue
+    }
     if (Test-Path -LiteralPath $tmpRoot) {
         Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
     }

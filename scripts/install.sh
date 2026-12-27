@@ -18,7 +18,7 @@ Options:
   --version <tag>       Release tag to download (default: latest)
   --repo <owner/repo>   GitHub repository for releases (default: NativeScript/nativescript-cli)
   --dir <path>          Install directory (default: $NS_INSTALL_DIR or $HOME/.local/bin)
-  --checksums <file>    SHA256SUMS.txt file to verify against (required for remote downloads)
+  --checksums <file>    SHA256SUMS.txt file to verify --local installs against (remote downloads always verify release SHA256SUMS.txt)
   -h, --help            Show this help message
 EOF
 }
@@ -124,6 +124,7 @@ verify_checksum() {
 	fi
 
 	expected_hash="$(awk -v name="$expected_name" '
+		{ sub(/\r$/, "") }
 		$0 !~ /^#/ && NF >= 2 {
 			f = $2
 			sub(/^\*/, "", f)
@@ -158,6 +159,14 @@ verify_checksum() {
 	printf 'Verified SHA-256 for %s (%s)\n' "$expected_name" "$actual_hash"
 }
 
+check_wget_https_support() {
+	if wget --help 2>&1 | grep -q -- '--https-only' && wget --help 2>&1 | grep -q -- '--secure-protocol'; then
+		return 0
+	fi
+	printf 'error: installed wget lacks --https-only/--secure-protocol support (e.g. BusyBox wget); install curl or GNU wget\n' >&2
+	return 1
+}
+
 download_file() {
 	url="$1"
 	dest="$2"
@@ -169,17 +178,63 @@ download_file() {
 			;;
 	esac
 	if command -v curl >/dev/null 2>&1; then
-		curl -fsSL --proto '=https' --tlsv1.2 --max-redirs 5 "$url" -o "$dest"
+		curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs 5 "$url" -o "$dest"
 	elif command -v wget >/dev/null 2>&1; then
+		check_wget_https_support || exit 1
 		wget --https-only --secure-protocol=TLSv1_2 --max-redirect=5 -qO "$dest" "$url"
 	else
-		printf 'error: curl or wget is required to download release artifacts\n' >&2
+		printf 'error: curl or GNU wget is required to download release artifacts\n' >&2
 		exit 1
 	fi
 }
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ns-install.XXXXXX")"
-trap 'rm -rf "$TMP_DIR"' EXIT
+resolve_latest_tag() {
+	latest_url="https://github.com/${REPO}/releases/latest"
+	effective_url=""
+	if command -v curl >/dev/null 2>&1; then
+		effective_url="$(curl -fsSLI --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs 5 -o /dev/null -w '%{url_effective}' "$latest_url")"
+	elif command -v wget >/dev/null 2>&1; then
+		check_wget_https_support || exit 1
+		effective_url="$(wget --https-only --secure-protocol=TLSv1_2 --max-redirect=5 --spider --server-response "$latest_url" 2>&1 | awk '
+			{ sub(/\r$/, "") }
+			/^[[:space:]]*[Ll]ocation:[[:space:]]*/ { loc = $2 }
+			END { print loc }
+		')"
+	else
+		printf 'error: curl or GNU wget is required to resolve the latest release tag\n' >&2
+		exit 1
+	fi
+
+	case "$effective_url" in
+		https://*) ;;
+		*)
+			printf 'error: refusing non-HTTPS resolved release URL: %s\n' "${effective_url:-<empty>}" >&2
+			exit 1
+			;;
+	esac
+
+	tag="$(printf '%s\n' "$effective_url" | awk '
+		{
+			sub(/[?#].*$/, "")
+			sub(/\/+$/, "")
+			if (match($0, /\/releases\/tag\/[^\/]+$/)) {
+				t = substr($0, RSTART + 14, RLENGTH - 14)
+				print t
+			}
+		}
+	')"
+
+	if [ -z "$tag" ] || ! printf '%s\n' "$tag" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
+		printf 'error: failed to resolve a valid release tag from %s (got "%s")\n' "$effective_url" "${tag:-<empty>}" >&2
+		exit 1
+	fi
+	printf '%s\n' "$tag"
+}
+
+TMP_BASE="${TMPDIR:-/tmp}"
+TMP_DIR="$(mktemp -d "${TMP_BASE%/}/ns-install.XXXXXX")"
+STAGED=""
+trap 'rm -rf "$TMP_DIR"; [ -n "${STAGED:-}" ] && rm -f "$STAGED"' EXIT
 
 SOURCE_BIN=""
 
@@ -210,16 +265,21 @@ else
 	validate_release_inputs
 	OS="$(detect_os)"
 	ARCH="$(detect_arch)"
+	if [ "$OS" = "macos" ] && [ "$ARCH" = "x86_64" ]; then
+		printf 'error: prebuilt macOS x86_64 (Intel) binaries are not published; supported targets are macos-arm64, linux-x86_64, linux-arm64, and windows-x86_64\n' >&2
+		exit 1
+	fi
 	ARCHIVE="ns-${OS}-${ARCH}.tar.gz"
 	if [ "$VERSION" = "latest" ]; then
-		BASE_URL="https://github.com/${REPO}/releases/latest/download"
+		TAG="$(resolve_latest_tag)"
+		printf 'Resolved latest release tag: %s\n' "$TAG"
 	else
 		case "$VERSION" in
 			v*) TAG="$VERSION" ;;
 			*)  TAG="v${VERSION}" ;;
 		esac
-		BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 	fi
+	BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 
 	ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE}"
 	SUMS_PATH="${TMP_DIR}/SHA256SUMS.txt"
@@ -244,8 +304,9 @@ STAGED="${INSTALL_DIR}/.ns.tmp.$$"
 cp "$SOURCE_BIN" "$STAGED"
 chmod 755 "$STAGED"
 mv -f "$STAGED" "${INSTALL_DIR}/ns"
-ln -sf "${INSTALL_DIR}/ns" "${INSTALL_DIR}/tns"
-ln -sf "${INSTALL_DIR}/ns" "${INSTALL_DIR}/nativescript"
+STAGED=""
+ln -sf "ns" "${INSTALL_DIR}/tns"
+ln -sf "ns" "${INSTALL_DIR}/nativescript"
 
 printf '\nInstalled NativeScript CLI to %s:\n' "$INSTALL_DIR"
 printf '  - %s/ns\n' "$INSTALL_DIR"

@@ -24,15 +24,15 @@ priv fn has_dep(deps: Map<str, str>, dev_deps: Map<str, str>, pkg: str) -> bool 
 }
 
 priv fn is_ns_project_dir(dir: str) -> bool needs { std.sys.Fs } {
-    let pkg_path = ns.infra.join_path(dir, "package.json")
-    if !ns.infra.is_file(pkg_path) {
+    let pkg_path = ns.fs.join_path(dir, "package.json")
+    if !ns.fs.is_file(pkg_path) {
         return false
     }
-    if ns.infra.is_file(ns.infra.join_path(dir, "nativescript.config.ts")) { return true }
-    if ns.infra.is_file(ns.infra.join_path(dir, "nativescript.config.js")) { return true }
-    if ns.infra.is_file(ns.infra.join_path(dir, "nsconfig.json")) { return true }
+    if ns.fs.is_file(ns.fs.join_path(dir, "nativescript.config.ts")) { return true }
+    if ns.fs.is_file(ns.fs.join_path(dir, "nativescript.config.js")) { return true }
+    if ns.fs.is_file(ns.fs.join_path(dir, "nsconfig.json")) { return true }
 
-    let parsed = (try ns.infra.read_json_value(pkg_path)).ok()
+    let parsed = (try ns.fs.read_json_value(pkg_path)).ok()
     let .Some(val) = parsed else { return false }
     if val.get_view("nativescript").is_some() { return true }
     let deps = extract_string_map(val, "dependencies")
@@ -71,7 +71,7 @@ pub fn detect_framework(
         return .Solid
     }
     if has_dep(deps, dev_deps, "typescript")
-        || ns.infra.is_file(ns.infra.join_path(project_dir, "tsconfig.json"))
+        || ns.fs.is_file(ns.fs.join_path(project_dir, "tsconfig.json"))
     {
         return .TypeScript
     }
@@ -79,14 +79,14 @@ pub fn detect_framework(
 }
 
 priv fn installed_pkg_version(project_dir: str, pkg_name: str) -> Option<str> needs { std.sys.Fs } {
-    let pkg_path = ns.infra.join_path(
-        ns.infra.join_path(ns.infra.join_path(project_dir, "node_modules"), pkg_name),
+    let pkg_path = ns.fs.join_path(
+        ns.fs.join_path(ns.fs.join_path(project_dir, "node_modules"), pkg_name),
         "package.json",
     )
-    if !ns.infra.is_file(pkg_path) {
+    if !ns.fs.is_file(pkg_path) {
         return .None
     }
-    let parsed = (try ns.infra.read_json_value(pkg_path)).ok()
+    let parsed = (try ns.fs.read_json_value(pkg_path)).ok()
     let .Some(val) = parsed else { return .None }
     match val.get_view("version") {
         .Some(v) => v.to_owned().as_str()
@@ -156,8 +156,8 @@ priv fn collect_platform_summaries(
         let low = std.text.ascii_lower_str(k)
         if !seen_names.contains(low) {
             let pkg_candidate = "@nativescript/$low"
-            let pdir = ns.infra.join_path(ns.infra.join_path(project_dir, cfg.build_path), low)
-            if has_dep(deps, dev_deps, pkg_candidate) || ns.infra.is_dir(pdir) {
+            let pdir = ns.fs.join_path(ns.fs.join_path(project_dir, cfg.build_path), low)
+            if has_dep(deps, dev_deps, pkg_candidate) || ns.fs.is_dir(pdir) {
                 let _ = seen_names.insert(low.clone())
                 candidates.push(.Custom(low))
             }
@@ -165,8 +165,8 @@ priv fn collect_platform_summaries(
     }
 
     // Also inspect subdirectories under `<buildPath>/` (ignoring staging dirs like `tempPlugin`, `compiled`)
-    let platforms_root = ns.infra.join_path(project_dir, cfg.build_path)
-    if ns.infra.is_dir(platforms_root) {
+    let platforms_root = ns.fs.join_path(project_dir, cfg.build_path)
+    if ns.fs.is_dir(platforms_root) {
         if (try std.sys.Fs.list(platforms_root)).ok() is .Some(entries) {
             for e in entries {
                 if !(e.kind is .Dir) || ns.core.model.is_known_non_platform_dir(e.name) { continue }
@@ -178,7 +178,7 @@ priv fn collect_platform_summaries(
                             let pkg = "@nativescript/$cname"
                             cfg.custom_blocks_raw_json.contains(cname)
                                 || has_dep(deps, dev_deps, pkg)
-                                || ns.infra.is_file(ns.infra.join_path(ns.infra.join_path(project_dir, "node_modules/$pkg"), "package.json"))
+                                || ns.fs.is_file(ns.fs.join_path(ns.fs.join_path(project_dir, "node_modules/$pkg"), "package.json"))
                         }
                         _ => true
                     }
@@ -216,13 +216,13 @@ priv fn find_node_module_dir(project_dir: str, parent_pkg_dir: Option<str>, pkg_
     std.sys.Fs,
 } {
     if parent_pkg_dir is .Some(pdir) {
-        let nested = ns.infra.join_path(ns.infra.join_path(pdir, "node_modules"), pkg_name)
-        if ns.infra.is_file(ns.infra.join_path(nested, "package.json")) {
+        let nested = ns.fs.join_path(ns.fs.join_path(pdir, "node_modules"), pkg_name)
+        if ns.fs.is_file(ns.fs.join_path(nested, "package.json")) {
             return .Some(nested)
         }
     }
-    let root_cand = ns.infra.join_path(ns.infra.join_path(project_dir, "node_modules"), pkg_name)
-    if ns.infra.is_file(ns.infra.join_path(root_cand, "package.json")) {
+    let root_cand = ns.fs.join_path(ns.fs.join_path(project_dir, "node_modules"), pkg_name)
+    if ns.fs.is_file(ns.fs.join_path(root_cand, "package.json")) {
         return .Some(root_cand)
     }
     .None
@@ -231,11 +231,11 @@ priv fn find_node_module_dir(project_dir: str, parent_pkg_dir: Option<str>, pkg_
 priv fn inspect_plugin_package(pkg_name: str, pkg_dir: str) -> Option<ns.core.plugins.PluginPackageInfo> needs {
     std.sys.Fs,
 } {
-    let pkg_json = ns.infra.join_path(pkg_dir, "package.json")
-    if !ns.infra.is_file(pkg_json) {
+    let pkg_json = ns.fs.join_path(pkg_dir, "package.json")
+    if !ns.fs.is_file(pkg_json) {
         return .None
     }
-    let parsed = (try ns.infra.read_json_value(pkg_json)).ok()
+    let parsed = (try ns.fs.read_json_value(pkg_json)).ok()
     let .Some(val) = parsed else { return .None }
 
     let version = match val.get_view("version") {
@@ -276,17 +276,17 @@ priv fn inspect_plugin_package(pkg_name: str, pkg_dir: str) -> Option<ns.core.pl
         }
     }
 
-    let plat_dir = ns.infra.join_path(pkg_dir, "platforms")
-    let has_android = ns.infra.is_dir(ns.infra.join_path(plat_dir, "android"))
-    let has_ios = ns.infra.is_dir(ns.infra.join_path(plat_dir, "ios"))
-    let has_visionos = ns.infra.is_dir(ns.infra.join_path(plat_dir, "visionos"))
-    let has_tvos = ns.infra.is_dir(ns.infra.join_path(plat_dir, "tvos"))
-    let has_bundler_config = ns.infra.is_file(ns.infra.join_path(pkg_dir, "nativescript.webpack.js"))
-        || ns.infra.is_file(ns.infra.join_path(pkg_dir, "nativescript.rspack.js"))
-        || ns.infra.is_file(ns.infra.join_path(pkg_dir, "nativescript.vite.js"))
-        || ns.infra.is_file(ns.infra.join_path(pkg_dir, "nativescript.vite.mjs"))
+    let plat_dir = ns.fs.join_path(pkg_dir, "platforms")
+    let has_android = ns.fs.is_dir(ns.fs.join_path(plat_dir, "android"))
+    let has_ios = ns.fs.is_dir(ns.fs.join_path(plat_dir, "ios"))
+    let has_visionos = ns.fs.is_dir(ns.fs.join_path(plat_dir, "visionos"))
+    let has_tvos = ns.fs.is_dir(ns.fs.join_path(plat_dir, "tvos"))
+    let has_bundler_config = ns.fs.is_file(ns.fs.join_path(pkg_dir, "nativescript.webpack.js"))
+        || ns.fs.is_file(ns.fs.join_path(pkg_dir, "nativescript.rspack.js"))
+        || ns.fs.is_file(ns.fs.join_path(pkg_dir, "nativescript.vite.js"))
+        || ns.fs.is_file(ns.fs.join_path(pkg_dir, "nativescript.vite.mjs"))
     if !has_ios {
-        let plugin_ns_cfg = ns.infra.join_path(pkg_dir, "nativescript.config.ts")
+        let plugin_ns_cfg = ns.fs.join_path(pkg_dir, "nativescript.config.ts")
         if ns.fs.read_text_opt(plugin_ns_cfg) is .Some(cfg_text) {
             if cfg_text.contains("SPMPackages") {
                 has_ios = true
@@ -296,7 +296,7 @@ priv fn inspect_plugin_package(pkg_name: str, pkg_dir: str) -> Option<ns.core.pl
     if has_bundler_config {
         is_ns_plugin = true
     }
-    let has_hooks = has_ns_hooks_decl || ns.infra.is_dir(ns.infra.join_path(pkg_dir, "hooks"))
+    let has_hooks = has_ns_hooks_decl || ns.fs.is_dir(ns.fs.join_path(pkg_dir, "hooks"))
 
     let deps_map = extract_string_map(val, "dependencies")
     let dep_names: Vec<str> = []
@@ -351,11 +351,11 @@ pub layer ProjectScannerLive: ns.core.ports.ProjectScanner needs {
         project_dir: str,
         config_override: Option<str>,
     ) -> ns.core.ports.ProjectSnapshot fails { ns.core.error.CliError } {
-        let pkg_path = ns.infra.join_path(project_dir, "package.json")
-        if !ns.infra.is_file(pkg_path) {
+        let pkg_path = ns.fs.join_path(project_dir, "package.json")
+        if !ns.fs.is_file(pkg_path) {
             fail ns.core.error.not_in_project(project_dir)
         }
-        let pkg_val = ns.infra.read_json_value(pkg_path)?
+        let pkg_val = ns.fs.read_json_value(pkg_path)?
         let name = match pkg_val.get_view("name") {
             .Some(v) => v.to_owned().as_str() ?? ""
             .None => ""
@@ -412,11 +412,11 @@ pub layer ProjectScannerLive: ns.core.ports.ProjectScanner needs {
         project_dir: str,
         cfg: ns.core.config.NativeScriptConfig,
     ) -> ns.core.plugins.PluginScanReport fails { ns.core.error.CliError } {
-        let pkg_path = ns.infra.join_path(project_dir, "package.json")
-        if !ns.infra.is_file(pkg_path) {
+        let pkg_path = ns.fs.join_path(project_dir, "package.json")
+        if !ns.fs.is_file(pkg_path) {
             fail ns.core.error.not_in_project(project_dir)
         }
-        let pkg_val = ns.infra.read_json_value(pkg_path)?
+        let pkg_val = ns.fs.read_json_value(pkg_path)?
         let root_deps = extract_string_map(pkg_val, "dependencies")
 
         // BFS over transitive production dependencies in node_modules

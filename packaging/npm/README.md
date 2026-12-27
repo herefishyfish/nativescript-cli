@@ -15,7 +15,7 @@ npm install -g @nativescript/cli-blood
 On each run, `bin/ns.js` resolves the native executable in two steps:
 
 1. If `NS_CLI_BIN` is set, the launcher runs that file directly.
-2. Otherwise, the launcher checks its local cache directory for the archive matching `process.platform` and `process.arch`. If no binary is cached, it downloads the release archive from GitHub Releases, checks `SHA256SUMS.txt` when published, extracts the executable, and runs it.
+2. Otherwise, the launcher resolves the release tag, checks its local cache directory for the archive matching `process.platform` and `process.arch`, and if no binary is cached, downloads the release archive and `SHA256SUMS.txt` from GitHub Releases over TLS 1.2+ HTTPS, verifies the SHA-256 checksum fail-closed, extracts the executable, and runs it.
 
 ## Environment variables
 
@@ -30,6 +30,5 @@ On each run, `bin/ns.js` resolves the native executable in two steps:
 
 - Windows `x86_64` (`ns-windows-x86_64.zip`)
 - macOS `arm64` (`ns-macos-arm64.tar.gz`)
-- macOS `x86_64` (`ns-macos-x86_64.tar.gz`)
 - Linux `x86_64` (`ns-linux-x86_64.tar.gz`)
 - Linux `arm64` (`ns-linux-arm64.tar.gz`)

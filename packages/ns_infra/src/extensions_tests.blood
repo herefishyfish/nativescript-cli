@@ -68,7 +68,7 @@ test "ExtensionHostLive discovers and dispatches Blood native and Node map/legac
         // Install & uninstall extension
         ns.core.ports.ExtensionHost.install_extension("ns-ext-new")?
         ns.core.ports.ExtensionHost.uninstall_extension("ns-ext-blood")?
-        assert !ns.infra.is_dir("/prof-ext/extensions/ns-ext-blood")
+        assert !ns.fs.is_dir("/prof-ext/extensions/ns-ext-blood")
     }
 
     let ok = std.sync.Shared.with_mutex(shared_proc, |mut st| {

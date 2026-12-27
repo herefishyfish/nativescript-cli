@@ -1,0 +1,404 @@
+namespace ns.infra.hooks_hardening_tests
+
+priv struct RecordedProgress {
+    pub events: Vec<ns.core.progress.ProgressEvent> = []
+}
+
+priv layer RecordingProgressSink(
+    state: view std.sync.Shared<std.sync.Mutex<RecordedProgress>>,
+): ns.core.progress.ProgressSink {
+    fn emit(ev: ns.core.progress.ProgressEvent) {
+        std.sync.Shared.with_mutex(state, |mut st| {
+            st.events.push(ev.clone())
+        })
+    }
+}
+
+test "H2 HookRunnerLive prevents recursion fork bomb via NS_HOOK_DEPTH and NS_HOOK_MAX_DEPTH" {
+    // 1. Top-level invocation sets NS_HOOK_DEPTH=1 in child env
+    let top_proc = std.sync.Shared.new_mutex(ns.infra.process.FakeProcessState.new())
+    defer std.sync.Shared.release_mutex(move top_proc)
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(top_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(false),
+    } {
+        std.sys.Fs.make_dir_all("/rproj/hooks/before-prepare")?
+        std.sys.write_text("/rproj/hooks/before-prepare/01.js", "module.exports = () => {};\n")?
+        ns.core.ports.HookRunner.run_hook("/rproj", "before-prepare", "{}")?
+    }
+    let top_depth = std.sync.Shared.with_mutex(top_proc, |mut st| {
+        assert st.calls.len() == 1
+        match st.calls[0].env.get_view("NS_HOOK_DEPTH") {
+            .Some(v) => v.to_owned()
+            .None => ""
+        }
+    })
+    assert top_depth == "1"
+
+    // 2. Nested invocation (NS_HOOK_DEPTH=1, no NS_HOOK_MAX_DEPTH) skips hooks cleanly
+    let nested_proc = std.sync.Shared.new_mutex(ns.infra.process.FakeProcessState.new())
+    defer std.sync.Shared.release_mutex(move nested_proc)
+    let nested_env = std.sys.EnvMap.empty()
+        .set("NS_HOOK_DEPTH", "1")?
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Fixed(move nested_env),
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(nested_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(false),
+    } {
+        std.sys.Fs.make_dir_all("/rproj/hooks/before-prepare")?
+        std.sys.write_text("/rproj/hooks/before-prepare/01.js", "module.exports = () => {};\n")?
+        let dir = ns.core.ports.HookRunner.run_hook_with_result("/rproj", "before-prepare", "{}")?
+        assert !dir.skip
+        assert dir.notes.is_empty()
+    }
+    assert std.sync.Shared.with_mutex(nested_proc, |mut st| st.calls.len()) == 0
+
+    // 3. On Windows, lowercase ns_hook_depth=1 is also recognized case-insensitively
+    if std.os.target() is .Windows {
+        let win_proc = std.sync.Shared.new_mutex(ns.infra.process.FakeProcessState.new())
+        defer std.sync.Shared.release_mutex(move win_proc)
+        let win_env = std.sys.EnvMap.empty()
+            .set("ns_hook_depth", "1")?
+        provide {
+            std.sys.MemFs(),
+            std.sys.Env.Fixed(move win_env),
+            ns.core.progress.ProgressSink.Null,
+            ns.infra.process.ProcessRunnerFake(win_proc),
+            ns.infra.config_loader.ConfigLoaderLive,
+            ns.infra.hooks.HookRunnerLive(false),
+        } {
+            std.sys.Fs.make_dir_all("/rproj/hooks/before-prepare")?
+            std.sys.write_text("/rproj/hooks/before-prepare/01.js", "module.exports = () => {};\n")?
+            let _ = ns.core.ports.HookRunner.run_hook_with_result("/rproj", "before-prepare", "{}")?
+        }
+        assert std.sync.Shared.with_mutex(win_proc, |mut st| st.calls.len()) == 0
+    }
+
+    // 4. NS_HOOK_MAX_DEPTH=2 permits depth=1 (passing NS_HOOK_DEPTH=2) and fails at depth=2 with NS_HOOK_RECURSION
+    let d1_proc = std.sync.Shared.new_mutex(ns.infra.process.FakeProcessState.new())
+    defer std.sync.Shared.release_mutex(move d1_proc)
+    let d1_env = std.sys.EnvMap.empty()
+        .set("NS_HOOK_DEPTH", "1")?
+        .set("NS_HOOK_MAX_DEPTH", "2")?
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Fixed(move d1_env),
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(d1_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(false),
+    } {
+        std.sys.Fs.make_dir_all("/rproj/hooks/before-prepare")?
+        std.sys.write_text("/rproj/hooks/before-prepare/01.js", "module.exports = () => {};\n")?
+        ns.core.ports.HookRunner.run_hook("/rproj", "before-prepare", "{}")?
+    }
+    let next_d = std.sync.Shared.with_mutex(d1_proc, |mut st| {
+        assert st.calls.len() == 1
+        match st.calls[0].env.get_view("NS_HOOK_DEPTH") {
+            .Some(v) => v.to_owned()
+            .None => ""
+        }
+    })
+    assert next_d == "2"
+
+    let d2_env = std.sys.EnvMap.empty()
+        .set("NS_HOOK_DEPTH", "2")?
+        .set("NS_HOOK_MAX_DEPTH", "2")?
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Fixed(move d2_env),
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(d1_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(false),
+    } {
+        let res = try ns.core.ports.HookRunner.run_hook("/rproj", "before-prepare", "{}")
+        assert res.is_err()
+        if res.err() is .Some(err) {
+            assert err.code == "NS_HOOK_RECURSION"
+        }
+    }
+
+    // 5. Hard cap at 4 even when NS_HOOK_MAX_DEPTH=99
+    let cap_env = std.sys.EnvMap.empty()
+        .set("NS_HOOK_DEPTH", "4")?
+        .set("NS_HOOK_MAX_DEPTH", "99")?
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Fixed(move cap_env),
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(d1_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(false),
+    } {
+        let res = try ns.core.ports.HookRunner.run_hook("/rproj", "before-prepare", "{}")
+        assert res.is_err()
+        if res.err() is .Some(err) {
+            assert err.code == "NS_HOOK_RECURSION"
+        }
+    }
+}
+
+test "Q1.1 + M6.3-6.7 HookRunnerLive.WithConfig scopes discovery, honors no_hooks install, emits notes, and always emits StageDone" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    fake_state.on_cmd(
+        "sh",
+        "good.sh",
+        ns.core.ports.ProcessOutput {
+            exit_code: 0,
+            stdout: "  __NS_HOOK_RESULT__:{\"skip\":true}\n__NS_HOOK_RESULT__:{\"notes\":[\"note-alpha\",\"note-beta\"]}\n",
+            stderr: "",
+        },
+    )
+    fake_state.on_cmd(
+        "sh",
+        "bad-dir.sh",
+        ns.core.ports.ProcessOutput {
+            exit_code: 0,
+            stdout: "__NS_HOOK_RESULT__:{not-json\n",
+            stderr: "",
+        },
+    )
+    let shared_proc = std.sync.Shared.new_mutex(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+    let rec_prog = std.sync.Shared.new_mutex(RecordedProgress {})
+    defer std.sync.Shared.release_mutex(move rec_prog)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        RecordingProgressSink(rec_prog),
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive.WithConfig(false, .Some("custom.config.ts")),
+    } {
+        std.sys.Fs.make_dir_all("/cproj/scripts")?
+        std.sys.Fs.make_dir_all("/cproj/hooks/after-bad")?
+        std.sys.write_text("/cproj/scripts/good.sh", "#!/bin/sh\necho ok\n")?
+        std.sys.write_text("/cproj/hooks/after-bad/bad-dir.sh", "#!/bin/sh\necho bad\n")?
+        // Include an unrelated missing inline hook for `after-other`: running `before-prepare` MUST NOT hash it!
+        std.sys.write_text(
+            "/cproj/custom.config.ts",
+            "export default { id: 'org.custom.cfg', appPath: 'custom-src', hooks: [{ type: 'before-prepare', script: 'scripts/good.sh' }, { type: 'after-other', script: 'scripts/missing-other.sh' }] };\n",
+        )?
+
+        let dir = ns.core.ports.HookRunner.run_hook_with_result("/cproj", "before-prepare", "{}")?
+        // Indented __NS_HOOK_RESULT__ must NOT have set skip=true!
+        assert !dir.skip
+        assert dir.notes == ["note-alpha", "note-beta"]
+
+        // Parse failure on column-0 malformed directive MUST still emit StageDone(ok: false)
+        let bad_res = try ns.core.ports.HookRunner.run_hook_with_result("/cproj", "after-bad", "{}")
+        assert bad_res.is_err()
+        if bad_res.err() is .Some(err) {
+            assert err.code == "NS_HOOK_INVALID_DIRECTIVE"
+        }
+    }
+
+    // Check NS_APP_ID / NS_APP_PATH passed from custom.config.ts
+    let env_ok = std.sync.Shared.with_mutex(shared_proc, |mut st| {
+        if st.calls.len() < 1 { return false }
+        let id_ok = st.calls[0].env.get_view("NS_APP_ID").map { move v => v.to_owned() } == .Some("org.custom.cfg")
+        let path_ok = st.calls[0].env.get_view("NS_APP_PATH").map { move v => v.to_owned() } == .Some("custom-src")
+        id_ok && path_ok
+    })
+    assert env_ok
+
+    // Check ProgressSink received both notes AND StageDone(ok: false) for after-bad
+    let events_ok = std.sync.Shared.with_mutex(rec_prog, |mut st| {
+        let saw_alpha = false
+        let saw_beta = false
+        let saw_indented_log = false
+        let saw_good_done = false
+        let saw_bad_done = false
+        for ev in st.events {
+            match ev {
+                .LogLine { source, level, text } => {
+                    if source == "hook:before-prepare" && (level is .Info) && text == "note-alpha" {
+                        saw_alpha = true
+                    }
+                    if source == "hook:before-prepare" && (level is .Info) && text == "note-beta" {
+                        saw_beta = true
+                    }
+                    if source == "hook:before-prepare" && text.contains("{\"skip\":true}") {
+                        saw_indented_log = true
+                    }
+                }
+                .StageDone { stage, ok, .. } => {
+                    if stage == "hook:before-prepare" && ok {
+                        saw_good_done = true
+                    }
+                    if stage == "hook:after-bad" && !ok {
+                        saw_bad_done = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        saw_alpha && saw_beta && saw_indented_log && saw_good_done && saw_bad_done
+    })
+    assert events_ok
+
+    // Verify no_hooks=true skips install_plugin_hooks cleanly (M6.6)
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(true),
+    } {
+        std.sys.Fs.make_dir_all("/noinst/node_modules/my-plug/hooks/after-prepare")?
+        std.sys.write_text("/noinst/node_modules/my-plug/package.json", "{\"name\":\"my-plug\",\"nativescript\":{}}")?
+        std.sys.write_text("/noinst/node_modules/my-plug/hooks/after-prepare/run.js", "// no\n")?
+        ns.core.ports.HookRunner.install_plugin_hooks("/noinst")?
+        assert !ns.fs.path_exists("/noinst/hooks/after-prepare/my-plug-run.js")
+    }
+}
+
+test "L1 + M6.5 + cross-platform lockfile strict decoding, trailing dot batch rejection, and non-Windows pwsh/unsupported OS" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(false),
+    } {
+        // 1. Lockfile missing "hooks" key must fail
+        std.sys.Fs.make_dir_all("/badlock1/hooks/before-prepare")?
+        std.sys.write_text("/badlock1/hooks/before-prepare/01.js", "// a\n")?
+        std.sys.write_text("/badlock1/.ns-hooks.lock.json", "{\"version\":1}")?
+        assert (try ns.core.ports.HookRunner.verify_hooks("/badlock1")).is_err()
+
+        // 2. Lockfile with non-string value in "hooks" must fail
+        std.sys.Fs.make_dir_all("/badlock2/hooks/before-prepare")?
+        std.sys.write_text("/badlock2/hooks/before-prepare/01.js", "// a\n")?
+        std.sys.write_text("/badlock2/.ns-hooks.lock.json", "{\"version\":1,\"hooks\":{\"hooks/before-prepare/01.js\":12345}}")?
+        assert (try ns.core.ports.HookRunner.verify_hooks("/badlock2")).is_err()
+
+        // 3. Trailing spaces/dots before .bat/.cmd check on Windows
+        let unsafe_bat = ns.core.ports.DiscoveredHook {
+            hook_type: "before-prepare",
+            name: "a&calc.bat . ",
+            full_path: "/p/hooks/before-prepare/a&calc.bat . ",
+            source: .ProjectDir,
+            sha256: "00",
+        }
+        let bat_res = try ns.infra.hooks.build_hook_spec_for_os("/p", unsafe_bat, "{}", 1u64, .None, .None, true)
+        assert bat_res.is_err()
+        if bat_res.err() is .Some(err) {
+            assert err.code == "NS_HOOK_UNSAFE_PATH"
+        }
+
+        // 4. Non-Windows uses pwsh for .ps1 and rejects .bat/.cmd/.exe with NS_HOOK_UNSUPPORTED_OS
+        let ps1_hook = ns.core.ports.DiscoveredHook {
+            hook_type: "before-prepare",
+            name: "setup.ps1",
+            full_path: "/p/hooks/before-prepare/setup.ps1",
+            source: .ProjectDir,
+            sha256: "00",
+        }
+        let unix_ps1 = ns.infra.hooks.build_hook_spec_for_os("/p", ps1_hook, "{}", 1u64, .None, .None, false)?
+        assert unix_ps1.program == "pwsh"
+        let win_ps1 = ns.infra.hooks.build_hook_spec_for_os("/p", ps1_hook, "{}", 1u64, .None, .None, true)?
+        assert win_ps1.program == "powershell"
+
+        for ext_name in ["run.bat", "run.cmd", "tool.exe"] {
+            let h = ns.core.ports.DiscoveredHook {
+                hook_type: "before-prepare",
+                name: ext_name.clone(),
+                full_path: "/p/hooks/before-prepare/$ext_name",
+                source: .ProjectDir,
+                sha256: "00",
+            }
+            let r = try ns.infra.hooks.build_hook_spec_for_os("/p", h, "{}", 1u64, .None, .None, false)
+            assert r.is_err()
+            if r.err() is .Some(err) {
+                assert err.code == "NS_HOOK_UNSUPPORTED_OS"
+            }
+        }
+    }
+}
+
+test "H3 + L11 real Node hook_shim uses NS_HOOK_RESULT_FILE, cleans it up, ignores malformed legacy objects, and prefers NS_APP_ID/NS_APP_PATH" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.SystemStdio,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerLive,
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(false),
+    } {
+        if ns.core.ports.ProcessRunner.which("node").is_none() {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ns-hooks-h3-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/hooks/before-prepare")?
+        std.sys.write_text("$dir/package.json", "{\"name\":\"h3-app\",\"version\":\"1.0.0\"}")?
+        std.sys.write_text(
+            "$dir/nativescript.config.ts",
+            "export default { id: 'org.from.config', appPath: 'custom-app' };\n",
+        )?
+
+        // 01: Hook writes non-newline stdout, spoofed stdout sentinel, verifies NS_APP_ID/NS_APP_PATH & NS_HOOK_RESULT_FILE, and returns real directive
+        std.sys.write_text(
+            "$dir/hooks/before-prepare/01-file-channel.js",
+            """
+const fs = require('fs');
+const path = require('path');
+module.exports = function($$projectData) {
+  process.stdout.write('partial-without-newline');
+  process.stdout.write('\\n__NS_HOOK_RESULT__:{"skip":true}\\n');
+  fs.writeFileSync(path.join($$projectData.projectDir, 'meta.json'), JSON.stringify({
+    projectId: $$projectData.projectId,
+    appDirectoryPath: $$projectData.appDirectoryPath,
+    resultFile: process.env.NS_HOOK_RESULT_FILE || '',
+    hookDepth: process.env.NS_HOOK_DEPTH || ''
+  }));
+  return { notes: ['from-result-file'], extraArgs: ['--safe'] };
+};
+""",
+        )?
+
+        // 02: Legacy JS hook returning wrong types for directive keys MUST NOT fail with NS_HOOK_INVALID_DIRECTIVE
+        std.sys.write_text(
+            "$dir/hooks/before-prepare/02-legacy-types.js",
+            "module.exports = () => ({ skip: 'yes', notes: 'ok', extraEnv: { BAD: 123 }, extraArgs: 'nope' });\n",
+        )?
+
+        let directive = ns.core.ports.HookRunner.run_hook_with_result(dir, "before-prepare", "{}")?
+        // Result file won over spoofed column-0 stdout sentinel `skip:true`!
+        assert !directive.skip
+        assert directive.notes == ["from-result-file"]
+        assert directive.extra_args == ["--safe"]
+
+        let meta = ns.fs.read_json_value("$dir/meta.json")?
+        assert match meta.get_view("projectId") { .Some(v) => v.to_owned().as_str() == .Some("org.from.config"), .None => false }
+        let app_dir_path = match meta.get_view("appDirectoryPath") { .Some(v) => v.to_owned().as_str() ?? "", .None => "" }
+        assert ns.fs.normalize_slashes(app_dir_path).ends_with("/custom-app")
+        assert match meta.get_view("hookDepth") { .Some(v) => v.to_owned().as_str() == .Some("1"), .None => false }
+
+        // Per-invocation result file MUST have been cleaned up after hook completion!
+        let rf_path = match meta.get_view("resultFile") { .Some(v) => v.to_owned().as_str() ?? "", .None => "" }
+        assert !rf_path.is_empty()
+        assert !ns.fs.path_exists(rf_path)
+    }
+}

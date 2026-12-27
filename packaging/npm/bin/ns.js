@@ -14,6 +14,15 @@ const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const VERSION_RE = /^(latest|v?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?)$/;
 const EXACT_VERSION_RE = /^v?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$/;
 const MAX_REDIRECTS = 5;
+const REQUEST_TIMEOUT_MS = 60_000;
+
+function isExistingFile(filePath) {
+	try {
+		return fs.statSync(filePath).isFile();
+	} catch (_) {
+		return false;
+	}
+}
 
 function validateRepo(repo) {
 	if (typeof repo !== 'string' || !REPO_RE.test(repo)) {
@@ -57,7 +66,9 @@ function assertHttpsUrl(urlStr) {
 	return parsed;
 }
 
-function resolvePlatformTarget() {
+function resolvePlatformTarget(platform, arch) {
+	const resolvedPlatform = platform === undefined ? process.platform : platform;
+	const resolvedArch = arch === undefined ? process.arch : arch;
 	const platformMap = {
 		win32: 'windows',
 		darwin: 'macos',
@@ -67,15 +78,20 @@ function resolvePlatformTarget() {
 		x64: 'x86_64',
 		arm64: 'arm64',
 	};
-	const plat = platformMap[process.platform];
-	const arch = archMap[process.arch];
-	if (!plat || !arch) {
-		throw new Error(`Unsupported platform/architecture: ${process.platform}/${process.arch}`);
+	const plat = platformMap[resolvedPlatform];
+	const mappedArch = archMap[resolvedArch];
+	if (!plat || !mappedArch) {
+		throw new Error(`Unsupported platform/architecture: ${resolvedPlatform}/${resolvedArch}`);
 	}
-	const isWin = process.platform === 'win32';
+	if (plat === 'macos' && mappedArch === 'x86_64') {
+		throw new Error(
+			'Unsupported platform/architecture: macos-x86_64 (prebuilt macOS Intel binaries are not published; supported targets: windows-x86_64, macos-arm64, linux-x86_64, linux-arm64)'
+		);
+	}
+	const isWin = resolvedPlatform === 'win32';
 	return {
-		target: `${plat}-${arch}`,
-		archive: isWin ? `ns-${plat}-${arch}.zip` : `ns-${plat}-${arch}.tar.gz`,
+		target: `${plat}-${mappedArch}`,
+		archive: isWin ? `ns-${plat}-${mappedArch}.zip` : `ns-${plat}-${mappedArch}.tar.gz`,
 		binaryName: isWin ? 'ns.exe' : 'ns',
 		isWin,
 	};
@@ -96,18 +112,35 @@ function resolveCacheDir(repoScope, versionTag, target) {
 function httpsRequest(urlStr, options) {
 	assertHttpsUrl(urlStr);
 	return new Promise((resolve, reject) => {
+		let settled = false;
+		const finishErr = (err) => {
+			if (settled) return;
+			settled = true;
+			reject(err);
+		};
 		const req = https.get(
 			urlStr,
 			Object.assign(
 				{
 					minVersion: 'TLSv1.2',
+					timeout: REQUEST_TIMEOUT_MS,
 					headers: { 'User-Agent': `nativescript-cli-npm/${pkg.version}` },
 				},
 				options || {}
 			),
-			resolve
+			(res) => {
+				if (settled) {
+					res.resume();
+					return;
+				}
+				settled = true;
+				resolve(res);
+			}
 		);
-		req.on('error', reject);
+		req.setTimeout(REQUEST_TIMEOUT_MS, () => {
+			req.destroy(new Error(`HTTPS request timed out after ${REQUEST_TIMEOUT_MS}ms: ${urlStr}`));
+		});
+		req.on('error', finishErr);
 	});
 }
 
@@ -115,13 +148,19 @@ async function resolveLatestTagFromRedirect(repo) {
 	let currentUrl = `https://github.com/${repo}/releases/latest`;
 	for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
 		const res = await httpsRequest(currentUrl);
+		res.on('error', () => {});
 		res.resume();
 		if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
 			const nextUrl = new URL(res.headers.location, currentUrl).toString();
-			assertHttpsUrl(nextUrl);
-			const match = nextUrl.match(/\/releases\/tag\/([^/?#]+)$/);
+			const parsedNext = assertHttpsUrl(nextUrl);
+			const match = parsedNext.pathname.match(/\/releases\/tag\/([^/]+)\/?$/);
 			if (match) {
-				const tag = decodeURIComponent(match[1]);
+				let tag;
+				try {
+					tag = decodeURIComponent(match[1]);
+				} catch (_) {
+					throw new Error(`Malformed percent-encoding in release tag URL: ${nextUrl}`);
+				}
 				if (!EXACT_VERSION_RE.test(tag)) {
 					throw new Error(`Resolved release tag "${tag}" does not match expected semver format`);
 				}
@@ -146,6 +185,7 @@ async function resolveLatestTagFromApi(repo, redirectsLeft) {
 			},
 		});
 		if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+			res.on('error', () => {});
 			res.resume();
 			const nextUrl = new URL(res.headers.location, currentUrl).toString();
 			assertHttpsUrl(nextUrl);
@@ -153,6 +193,7 @@ async function resolveLatestTagFromApi(repo, redirectsLeft) {
 			continue;
 		}
 		if (res.statusCode !== 200) {
+			res.on('error', () => {});
 			res.resume();
 			throw new Error(`HTTP ${res.statusCode} querying latest release for ${repo}`);
 		}
@@ -181,17 +222,41 @@ function downloadToFile(urlStr, destPath, redirectsLeft) {
 	const remaining = redirectsLeft === undefined ? MAX_REDIRECTS : redirectsLeft;
 	assertHttpsUrl(urlStr);
 	return new Promise((resolve, reject) => {
+		let settled = false;
+		let out = null;
+		const finishErr = (err) => {
+			if (settled) return;
+			settled = true;
+			if (out) {
+				try { out.destroy(); } catch (_) {}
+			}
+			try { fs.unlinkSync(destPath); } catch (_) {}
+			reject(err);
+		};
+		const finishOk = () => {
+			if (settled) return;
+			settled = true;
+			resolve();
+		};
+
 		const req = https.get(
 			urlStr,
 			{
 				minVersion: 'TLSv1.2',
+				timeout: REQUEST_TIMEOUT_MS,
 				headers: { 'User-Agent': `nativescript-cli-npm/${pkg.version}` },
 			},
 			(res) => {
+				if (settled) {
+					res.on('error', () => {});
+					res.resume();
+					return;
+				}
 				if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+					res.on('error', () => {});
 					res.resume();
 					if (remaining <= 0) {
-						reject(new Error(`Too many redirects downloading ${urlStr}`));
+						finishErr(new Error(`Too many redirects downloading ${urlStr}`));
 						return;
 					}
 					let nextUrl;
@@ -199,27 +264,37 @@ function downloadToFile(urlStr, destPath, redirectsLeft) {
 						nextUrl = new URL(res.headers.location, urlStr).toString();
 						assertHttpsUrl(nextUrl);
 					} catch (err) {
-						reject(err);
+						finishErr(err);
 						return;
 					}
-					downloadToFile(nextUrl, destPath, remaining - 1).then(resolve, reject);
+					downloadToFile(nextUrl, destPath, remaining - 1).then(finishOk, finishErr);
 					return;
 				}
 				if (res.statusCode !== 200) {
+					res.on('error', () => {});
 					res.resume();
-					reject(new Error(`HTTP ${res.statusCode} downloading ${urlStr}`));
+					finishErr(new Error(`HTTP ${res.statusCode} downloading ${urlStr}`));
 					return;
 				}
-				const out = fs.createWriteStream(destPath);
-				res.pipe(out);
-				out.on('finish', () => out.close(resolve));
-				out.on('error', (err) => {
-					try { fs.unlinkSync(destPath); } catch (_) {}
-					reject(err);
+				out = fs.createWriteStream(destPath);
+				res.on('error', finishErr);
+				out.on('error', finishErr);
+				out.on('finish', () => {
+					out.close((err) => {
+						if (err) {
+							finishErr(err);
+						} else {
+							finishOk();
+						}
+					});
 				});
+				res.pipe(out);
 			}
 		);
-		req.on('error', reject);
+		req.setTimeout(REQUEST_TIMEOUT_MS, () => {
+			req.destroy(new Error(`Download timed out after ${REQUEST_TIMEOUT_MS}ms: ${urlStr}`));
+		});
+		req.on('error', finishErr);
 	});
 }
 
@@ -230,7 +305,7 @@ function sha256File(filePath) {
 }
 
 function verifyChecksum(archivePath, archiveName, sumsPath) {
-	if (!fs.existsSync(sumsPath)) {
+	if (!isExistingFile(sumsPath)) {
 		throw new Error(`Required checksum file not found: ${sumsPath}`);
 	}
 	const lines = fs.readFileSync(sumsPath, 'utf8').split(/\r?\n/);
@@ -256,8 +331,14 @@ function extractArchive(archivePath, destDir, isWin) {
 	if (isWin) {
 		const tarRes = spawnSync('tar', ['-xf', archivePath, '-C', destDir], { stdio: 'pipe' });
 		if (tarRes.status === 0) return;
-		const psCmd = `Expand-Archive -LiteralPath '${archivePath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`;
-		const psRes = spawnSync('powershell', ['-NoProfile', '-Command', psCmd], { stdio: 'pipe' });
+		const psCmd = 'Expand-Archive -LiteralPath $env:NS_ZIP_ARCHIVE -DestinationPath $env:NS_ZIP_DEST -Force';
+		const psRes = spawnSync('powershell', ['-NoProfile', '-Command', psCmd], {
+			stdio: 'pipe',
+			env: Object.assign({}, process.env, {
+				NS_ZIP_ARCHIVE: archivePath,
+				NS_ZIP_DEST: destDir,
+			}),
+		});
 		if (psRes.status !== 0) {
 			throw new Error(`Failed to extract ${archivePath}: ${(psRes.stderr || '').toString()}`);
 		}
@@ -286,8 +367,8 @@ function findFileRecursive(dir, targetName) {
 async function ensureNativeBinary() {
 	if (process.env.NS_CLI_BIN) {
 		const explicit = path.resolve(process.env.NS_CLI_BIN);
-		if (!fs.existsSync(explicit)) {
-			throw new Error(`NS_CLI_BIN points to a missing file: ${explicit}`);
+		if (!isExistingFile(explicit)) {
+			throw new Error(`NS_CLI_BIN points to a missing or non-file path: ${explicit}`);
 		}
 		return explicit;
 	}
@@ -303,7 +384,7 @@ async function ensureNativeBinary() {
 	const cacheDir = resolveCacheDir(repoScope, resolvedTag, info.target);
 	const cachedBin = path.join(cacheDir, info.binaryName);
 
-	if (fs.existsSync(cachedBin)) {
+	if (isExistingFile(cachedBin)) {
 		return cachedBin;
 	}
 
@@ -326,13 +407,27 @@ async function ensureNativeBinary() {
 		}
 
 		fs.mkdirSync(cacheDir, { recursive: true });
-		const staged = path.join(cacheDir, `${info.binaryName}.tmp.${process.pid}`);
-		fs.copyFileSync(extracted, staged);
-		if (!info.isWin) {
-			fs.chmodSync(staged, 0o755);
+		const randSuffix = crypto.randomBytes(8).toString('hex');
+		const staged = path.join(cacheDir, `${info.binaryName}.tmp.${process.pid}.${randSuffix}`);
+		try {
+			fs.copyFileSync(extracted, staged);
+			if (!info.isWin) {
+				fs.chmodSync(staged, 0o755);
+			}
+			try {
+				fs.renameSync(staged, cachedBin);
+			} catch (renameErr) {
+				if (isExistingFile(cachedBin)) {
+					try { fs.unlinkSync(staged); } catch (_) {}
+					return cachedBin;
+				}
+				throw renameErr;
+			}
+			return cachedBin;
+		} catch (err) {
+			try { fs.unlinkSync(staged); } catch (_) {}
+			throw err;
 		}
-		fs.renameSync(staged, cachedBin);
-		return cachedBin;
 	} finally {
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	}
@@ -363,7 +458,9 @@ if (require.main === module) {
 		normalizeTag,
 		sanitizeRepoId,
 		assertHttpsUrl,
+		resolvePlatformTarget,
 		resolveCacheDir,
 		verifyChecksum,
+		isExistingFile,
 	};
 }

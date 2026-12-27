@@ -14,24 +14,24 @@ priv fn normalize_cmd_key(cmd: str) -> str {
 }
 
 priv fn parse_extension_dir(dir: str) -> Option<LoadedExtension> needs { std.sys.Fs } {
-    let manifest_path = ns.infra.join_path(dir, "package.json")
-    let actual_manifest = if ns.infra.is_file(manifest_path) {
+    let manifest_path = ns.fs.join_path(dir, "package.json")
+    let actual_manifest = if ns.fs.is_file(manifest_path) {
         manifest_path
     } else {
-        let alt = ns.infra.join_path(dir, "extension.json")
-        if ns.infra.is_file(alt) {
+        let alt = ns.fs.join_path(dir, "extension.json")
+        if ns.fs.is_file(alt) {
             alt
         } else {
             return .None
         }
     }
 
-    let parsed = (try ns.infra.read_json_value(actual_manifest)).ok()
+    let parsed = (try ns.fs.read_json_value(actual_manifest)).ok()
     let .Some(val) = parsed else { return .None }
 
     let name = match val.get_view("name") {
-        .Some(v) => v.to_owned().as_str() ?? ns.infra.file_basename(dir)
-        .None => ns.infra.file_basename(dir)
+        .Some(v) => v.to_owned().as_str() ?? ns.fs.file_basename(dir)
+        .None => ns.fs.file_basename(dir)
     }
     let version = match val.get_view("version") {
         .Some(v) => v.to_owned().as_str() ?? "0.0.0"
@@ -113,7 +113,7 @@ priv fn parse_extension_dir(dir: str) -> Option<LoadedExtension> needs { std.sys
 priv fn scan_loaded_extensions(ext_root: str) -> Vec<LoadedExtension> needs { std.sys.Fs } fails { ns.core.error.CliError } {
     let out: Vec<LoadedExtension> = []
     let seen: Set<str> = Set.new()
-    if !ns.infra.is_dir(ext_root) {
+    if !ns.fs.is_dir(ext_root) {
         return out
     }
 
@@ -133,13 +133,13 @@ priv fn scan_loaded_extensions(ext_root: str) -> Vec<LoadedExtension> needs { st
     let direct = try {
         std.sys.Fs.list(ext_root)?
     } catch {
-        e => fail ns.infra.io_to_cli(ext_root, e)
+        e => fail ns.fs.io_to_cli(ext_root, e)
     }
     for e in direct {
         if !(e.kind is .Dir) || e.name.starts_with(".") || e.name == "node_modules" {
             continue
         }
-        let full = ns.infra.join_path(ext_root, e.name)
+        let full = ns.fs.join_path(ext_root, e.name)
         if parse_extension_dir(full) is .Some(ext) {
             if !seen.contains(ext.info.name) {
                 let _ = seen.insert(ext.info.name.clone())
@@ -180,7 +180,7 @@ pub layer ExtensionHostLive: ns.core.ports.ExtensionHost needs {
 } {
     fn list_extensions() -> Vec<ns.core.ports.ExtensionInfo> fails { ns.core.error.CliError } {
         let prof = ns.core.ports.SettingsStore.profile_dir()?
-        let ext_root = ns.infra.join_path(prof, "extensions")
+        let ext_root = ns.fs.join_path(prof, "extensions")
         let loaded = scan_loaded_extensions(ext_root)?
         let out: Vec<ns.core.ports.ExtensionInfo> = []
         for ext in loaded {
@@ -195,10 +195,10 @@ pub layer ExtensionHostLive: ns.core.ports.ExtensionHost needs {
             fail ns.core.error.usage("extension install requires a package name")
         }
         let prof = ns.core.ports.SettingsStore.profile_dir()?
-        let ext_root = ns.infra.join_path(prof, "extensions")
-        let pkg_json = ns.infra.join_path(ext_root, "package.json")
-        if !ns.infra.is_file(pkg_json) {
-            ns.infra.write_text_atomic(pkg_json, "{\n  \"name\": \"nativescript-cli-extensions\",\n  \"private\": true\n}\n")?
+        let ext_root = ns.fs.join_path(prof, "extensions")
+        let pkg_json = ns.fs.join_path(ext_root, "package.json")
+        if !ns.fs.is_file(pkg_json) {
+            ns.fs.write_text_atomic(pkg_json, "{\n  \"name\": \"nativescript-cli-extensions\",\n  \"private\": true\n}\n")?
         }
         let pm = ns.core.ports.PackageManager.resolve_kind(.None, .None)?
         ns.core.ports.PackageManager.add_packages(ext_root, pm, [trimmed], ns.core.ports.InstallOptions {})?
@@ -260,7 +260,7 @@ pub layer ExtensionHostLive: ns.core.ports.ExtensionHost needs {
         project_dir: Option<str>,
     ) -> Option<u8> fails { ns.core.error.CliError } {
         let prof = ns.core.ports.SettingsStore.profile_dir()?
-        let ext_root = ns.infra.join_path(prof, "extensions")
+        let ext_root = ns.fs.join_path(prof, "extensions")
         let loaded = scan_loaded_extensions(ext_root)?
         let norm_cmd = normalize_cmd_key(command_id)
 
