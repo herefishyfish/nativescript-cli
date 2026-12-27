@@ -238,6 +238,134 @@ pub fn HostOs.label(os: HostOs) -> str {
     }
 }
 
+priv fn normalize_host_arch(raw_arch: str) -> str {
+    let low = std.text.ascii_lower_str(raw_arch.trim())
+    match low {
+        "arm64" | "aarch64" => "arm64"
+        "x86_64" | "x64" | "amd64" => "x86_64"
+        _ => low
+    }
+}
+
+priv fn host_runner_candidate_keys(host_os: HostOs, host_arch: str) -> Vec<str> {
+    let arch = normalize_host_arch(host_arch)
+    let keys: Vec<str> = []
+    match host_os {
+        .MacOs => {
+            if arch == "arm64" {
+                keys.push("macos-arm64")
+                keys.push("darwin-arm64")
+                keys.push("macos-aarch64")
+                keys.push("darwin-aarch64")
+                keys.push("osx-arm64")
+            } else if arch == "x86_64" {
+                keys.push("macos-x86_64")
+                keys.push("macos-x64")
+                keys.push("darwin-x86_64")
+                keys.push("darwin-x64")
+                keys.push("osx-x64")
+            }
+            keys.push("macos")
+            keys.push("darwin")
+            keys.push("osx")
+        }
+        .Linux => {
+            if arch == "arm64" {
+                keys.push("linux-arm64")
+                keys.push("linux-aarch64")
+            } else if arch == "x86_64" {
+                keys.push("linux-x86_64")
+                keys.push("linux-x64")
+                keys.push("linux-amd64")
+            }
+            keys.push("linux")
+        }
+        .Windows => {
+            if arch == "arm64" {
+                keys.push("windows-arm64")
+                keys.push("win32-arm64")
+                keys.push("win-arm64")
+                keys.push("windows-aarch64")
+            } else if arch == "x86_64" {
+                keys.push("windows-x86_64")
+                keys.push("windows-x64")
+                keys.push("win32-x64")
+                keys.push("win32-x86_64")
+                keys.push("win-x64")
+            }
+            keys.push("windows")
+            keys.push("win32")
+            keys.push("win")
+        }
+        .Other => {}
+    }
+    keys.push("default")
+    keys.push("*")
+    keys
+}
+
+/// Resolves a `{ <host-platform>: <runner-path> }` map for the active host OS and CPU architecture.
+/// Precedence: `<os>-<arch>` -> `<os>` -> `default` / `*`.
+pub fn resolve_host_runner(
+    runners: Map<str, str>,
+    host_os: HostOs,
+    host_arch: str,
+) -> Option<str> {
+    if runners.is_empty() {
+        return .None
+    }
+    let normalized: Map<str, str> = Map.new()
+    for (k, v) in runners.entries() {
+        let nk = std.text.ascii_lower_str(k.trim())
+        let nv = v.trim()
+        if !nk.is_empty() && !nv.is_empty() {
+            normalized.insert(nk, nv)
+        }
+    }
+    for cand in host_runner_candidate_keys(host_os, host_arch) {
+        if normalized.get_view(cand) is .Some(found) {
+            return .Some(found.to_owned())
+        }
+    }
+    .None
+}
+
+/// Extracts a `{ <host-platform>: <runner-path> }` map from a JSON object value.
+pub fn extract_host_runner_map(val: std.json.Value) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = std.buf.get(keys, i).trim()
+                if std.buf.get(values, i).as_str() is .Some(raw_v) {
+                    let v = raw_v.trim()
+                    if !k.is_empty() && !v.is_empty() {
+                        out.insert(k, v)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Resolves either a single string path or a `{ <host-platform>: <path> }` JSON object for the host.
+pub fn resolve_host_runner_value(
+    val: std.json.Value,
+    host_os: HostOs,
+    host_arch: str,
+) -> Option<str> {
+    match val {
+        .Str { value } => {
+            let trimmed = value.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .Object { .. } => resolve_host_runner(extract_host_runner_map(val), host_os, host_arch)
+        _ => .None
+    }
+}
+
 /// Global options parsed once at startup and passed immutably via CommandRequest.
 @derive(Eq, Show, std.Json)
 pub struct GlobalOptions {

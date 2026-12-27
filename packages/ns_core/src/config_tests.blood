@@ -648,3 +648,24 @@ test "parse_static_config_unicode_escapes_and_bom" {
     }
     assert cfg2.app_path == "src"
 }
+
+test "host_runner_platform_map_resolves_os_arch_and_hook_entries" {
+    let src = "export default {\n  id: 'org.multi.os',\n  hooks: [\n    {\n      type: 'before-prepare',\n      runner: {\n        'macos-arm64': './hooks/prep-mac-arm64',\n        macos: './hooks/prep-mac',\n        linux: './hooks/prep-linux',\n        windows: './hooks/prep-win.exe',\n        default: './hooks/prep.js'\n      }\n    },\n    {\n      type: 'after-prepare',\n      script: './hooks/after.js'\n    }\n  ]\n};"
+    let .Resolved(cfg) = parse_static_config(src, "nativescript.config.ts")? else {
+        assert false
+        return
+    }
+    assert cfg.hooks.len() == 2
+    let h0 = cfg.hooks[0]
+    assert h0.r#type == "before-prepare"
+    assert h0.resolve_for_host(.MacOs, "arm64") == .Some("./hooks/prep-mac-arm64")
+    assert h0.resolve_for_host(.MacOs, "x86_64") == .Some("./hooks/prep-mac")
+    assert h0.resolve_for_host(.Linux, "x86_64") == .Some("./hooks/prep-linux")
+    assert h0.resolve_for_host(.Windows, "x86_64") == .Some("./hooks/prep-win.exe")
+    assert h0.resolve_for_host(.Other, "") == .Some("./hooks/prep.js")
+
+    let h1 = cfg.hooks[1]
+    assert h1.r#type == "after-prepare"
+    assert h1.resolve_for_host(.MacOs, "arm64") == .Some("./hooks/after.js")
+    assert h1.resolve_for_host(.Windows, "x86_64") == .Some("./hooks/after.js")
+}

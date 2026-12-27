@@ -24,7 +24,23 @@ pub enum ConfigSourceKind {
 @derive(Eq, Show, std.Json)
 pub struct HookConfigEntry {
     pub r#type: str
-    pub script: str
+    pub script: str = ""
+    @std.Json(omit_empty)
+    pub runners: Map<str, str> = Map.new()
+}
+
+pub fn HookConfigEntry.resolve_for_host(
+    entry: HookConfigEntry,
+    host_os: ns.core.model.HostOs,
+    host_arch: str,
+) -> Option<str> {
+    if !entry.runners.is_empty() {
+        if ns.core.model.resolve_host_runner(entry.runners, host_os, host_arch) is .Some(path) {
+            return .Some(path)
+        }
+    }
+    let trimmed = entry.script.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
 }
 
 @derive(Eq, Show, std.Json)
@@ -406,17 +422,30 @@ priv fn extract_hooks(val: std.json.Value) -> Vec<HookConfigEntry> {
                     .Object { keys, values } => {
                         let htype: str = ""
                         let script: str = ""
+                        let runners: Map<str, str> = Map.new()
                         for j in 0..keys.len() {
                             let k = std.buf.get(keys, j)
                             let v = std.buf.get(values, j)
                             match k {
                                 "type" => htype = v.as_str() ?? ""
-                                "script" => script = v.as_str() ?? ""
+                                "script" | "runner" | "runners" => match v {
+                                    .Str { value } => {
+                                        if script.is_empty() && !value.trim().is_empty() {
+                                            script = value.trim()
+                                        }
+                                    }
+                                    .Object { .. } => {
+                                        for (rk, rv) in ns.core.model.extract_host_runner_map(v).entries() {
+                                            runners.insert(rk.clone(), rv.clone())
+                                        }
+                                    }
+                                    _ => {}
+                                }
                                 _ => {}
                             }
                         }
-                        if !htype.is_empty() && !script.is_empty() {
-                            out.push(HookConfigEntry { r#type: htype, script })
+                        if !htype.is_empty() && (!script.is_empty() || !runners.is_empty()) {
+                            out.push(HookConfigEntry { r#type: htype, script, runners })
                         }
                     }
                     _ => {}
