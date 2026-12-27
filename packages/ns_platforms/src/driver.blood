@@ -104,11 +104,7 @@ pub layer PlatformDriver.Live: ns.core.ports.PlatformDriver
         match platform {
             .Android => ns.platforms.android.open_ide(project_dir)?
             .Ios | .VisionOs | .Tvos => ns.platforms.apple.open_ide(project_dir, platform)?
-            .Custom(name) => fail ns.core.error.CliError.new(
-                .PlatformUnsupported,
-                "NS_OPEN_UNSUPPORTED",
-                "Opening IDE is not configured for custom platform '$name'.",
-            )
+            .Custom(name) => ns.platforms.custom_platform.open_custom_ide(project_dir, name)?
         }
     }
 

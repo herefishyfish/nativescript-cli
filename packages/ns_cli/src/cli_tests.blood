@@ -121,6 +121,7 @@ test "cli_end_to_end_project_config_info_clean_and_native_add" {
         ns.platforms.doctor.DoctorService.Live,
         ns.platforms.scaffold.ScaffoldService.Live,
         ns.platforms.appstore.AppStoreService.Live,
+        ns.core.ports.LiveSyncEngine.Stub,
         ns.cli.dispatch.CommandExecutor.Live,
     } {
         seed_sample_project("/work/demo")?
@@ -209,6 +210,7 @@ test "cli_end_to_end_plugins_hooks_devices_settings_doctor_and_help" {
         ns.platforms.doctor.DoctorService.Live,
         ns.platforms.scaffold.ScaffoldService.Live,
         ns.platforms.appstore.AppStoreService.Live,
+        ns.core.ports.LiveSyncEngine.Stub,
         ns.cli.dispatch.CommandExecutor.Live,
     } {
         seed_sample_project("/work/demo")?
@@ -362,6 +364,7 @@ test "cli_regressions_bom_json_and_non_platform_dirs" {
         ns.platforms.doctor.DoctorService.Live,
         ns.platforms.scaffold.ScaffoldService.Live,
         ns.platforms.appstore.AppStoreService.Live,
+        ns.core.ports.LiveSyncEngine.Stub,
         ns.cli.dispatch.CommandExecutor.Live,
     } {
         seed_sample_project("/work/bom-demo")?
@@ -458,6 +461,7 @@ test "cli_regressions_proxy_redaction_create_nesting_complete_hooks_verify_and_e
         ns.platforms.doctor.DoctorService.Live,
         ns.platforms.scaffold.ScaffoldService.Live,
         ns.platforms.appstore.AppStoreService.Live,
+        ns.core.ports.LiveSyncEngine.Stub,
         ns.cli.dispatch.CommandExecutor.Live,
     } {
         seed_sample_project("/work/sec-demo")?
@@ -680,6 +684,7 @@ test "cli_noir_curated_help_all_help_info_and_doctor_plain_vs_colored" {
         ns.platforms.doctor.DoctorService.Live,
         ns.platforms.scaffold.ScaffoldService.Live,
         ns.platforms.appstore.AppStoreService.Live,
+        ns.core.ports.LiveSyncEngine.Stub,
         ns.cli.dispatch.CommandExecutor.Styled(false),
     } {
         seed_sample_project("/work/noir")?
@@ -763,6 +768,7 @@ test "cli_noir_curated_help_all_help_info_and_doctor_plain_vs_colored" {
         ns.platforms.doctor.DoctorService.Live,
         ns.platforms.scaffold.ScaffoldService.Live,
         ns.platforms.appstore.AppStoreService.Live,
+        ns.core.ports.LiveSyncEngine.Stub,
         ns.cli.dispatch.CommandExecutor.Styled(true),
     } {
         seed_sample_project("/work/noir-c")?
@@ -941,6 +947,7 @@ test "cli_debug_android_launches_app_unless_start_and_dispatches_custom_build_an
         ns.platforms.doctor.DoctorService.Live,
         ns.platforms.scaffold.ScaffoldService.Live,
         ns.platforms.appstore.AppStoreService.Live,
+        ns.core.ports.LiveSyncEngine.Stub,
         ns.cli.dispatch.CommandExecutor.Live,
     } {
         seed_sample_project("/work/flow")?
@@ -1089,6 +1096,7 @@ test "cli_run_watch_hmr_and_debug_inspector_sourcemap" {
         ns.platforms.doctor.DoctorService.Live,
         ns.platforms.scaffold.ScaffoldService.Live,
         ns.platforms.appstore.AppStoreService.Live,
+        ns.core.ports.LiveSyncEngine.Stub,
         ns.cli.dispatch.CommandExecutor.Live,
     } {
         seed_sample_project("/work/flow")?
@@ -1142,5 +1150,110 @@ test "cli_run_watch_hmr_and_debug_inspector_sourcemap" {
         assert dbg_out.summary.contains("sourcemap ready")
         assert (dbg_out.data_json ?? "").contains("\"inspector\":true")
         assert (dbg_out.data_json ?? "").contains("\"sourcemapLoaded\":true")
+        assert (dbg_out.data_json ?? "").contains("\"proxyUrl\":")
     }
+}
+
+priv layer RecordingLiveSyncEngine(
+    state: std.sync.Shared<std.sync.Mutex<RecordingFlowState>>,
+): ns.core.ports.LiveSyncEngine {
+    fn sync_once(req: ns.core.ports.LiveSyncRequest) -> ns.core.ports.LiveSyncSummary fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("livesync_once:${req.platform.canonical_name()}:${req.app_id}") }
+        ns.core.ports.LiveSyncSummary { synced_files: 3u64, deleted_files: 1u64, restarts: 1u64 }
+    }
+
+    fn watch_and_sync(req: ns.core.ports.LiveSyncRequest, max_cycles: Option<u64>) -> ns.core.ports.LiveSyncSummary fails { ns.core.error.CliError } {
+        let cyc = max_cycles ?? 0u64
+        state.with_mutex { mut s => s.events.push("livesync_watch:${req.platform.canonical_name()}:${req.app_id}:$cyc") }
+        ns.core.ports.LiveSyncSummary { synced_files: 4u64, deleted_files: 0u64, restarts: 2u64 }
+    }
+
+    fn start_debug_proxy(_local_port: u16, target_port: u16, app_id: str) -> str fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("debug_proxy:$target_port:$app_id") }
+        "devtools://devtools/bundled/inspector.html?ws=127.0.0.1:$target_port"
+    }
+}
+
+test "cli_wires_livesync_engine_watch_sync_once_and_debug_proxy" {
+    let fake = std.sync.Shared.new(std.sync.Mutex.new(make_test_fake()))
+    defer release_fake(move fake)
+    let flow = std.sync.Shared.new(std.sync.Mutex.new(RecordingFlowState {}))
+    defer std.sync.Shared.release_mutex(move flow)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Empty,
+        std.sys.Clock.Fixed,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Random.Live,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(fake),
+        ns.infra.settings.SettingsStoreLive(.Some("/profile-ls")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+        ns.infra.hooks.HookRunnerLive(false),
+        ns.infra.extensions.ExtensionHostLive,
+        ns.infra.scanner.ProjectScannerLive,
+        FakeBundlerOk,
+        RecordingPlatformDriver(flow),
+        RecordingDeviceBridge(flow),
+        ns.platforms.doctor.DoctorService.Live,
+        ns.platforms.scaffold.ScaffoldService.Live,
+        ns.platforms.appstore.AppStoreService.Live,
+        RecordingLiveSyncEngine(flow),
+        ns.cli.dispatch.CommandExecutor.Live,
+    } {
+        seed_sample_project("/work/ls-flow")?
+        let g = ns.core.model.GlobalOptions {
+            project_path: .Some("/work/ls-flow"),
+            profile_dir: .Some("/profile-ls"),
+            output_mode: .Human,
+        }
+
+        // 1. Plain `run android --watch --watch-cycles 3` invokes LiveSyncEngine.watch_and_sync
+        let w_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "run|android",
+            args: ["--watch", "--watch-cycles", "3"],
+            global: g.clone(),
+        })?
+        assert w_out.exit_code == 0
+        assert (w_out.data_json ?? "").contains("\"filesSynced\":4")
+        assert (w_out.data_json ?? "").contains("\"restarts\":2")
+
+        // 2. `run android --watch --no-watch` invokes LiveSyncEngine.sync_once
+        let s_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "run|android",
+            args: ["--watch", "--no-watch"],
+            global: g.clone(),
+        })?
+        assert s_out.exit_code == 0
+        assert (s_out.data_json ?? "").contains("\"watch\":false")
+        assert (s_out.data_json ?? "").contains("\"filesSynced\":3")
+        assert (s_out.data_json ?? "").contains("\"deletedFiles\":1")
+
+        // 3. `debug android --start --debug-port 41234` invokes LiveSyncEngine.start_debug_proxy
+        let d_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "debug|android",
+            args: ["--start", "--debug-port", "41234"],
+            global: g,
+        })?
+        assert d_out.exit_code == 0
+        assert d_out.summary.contains("devtools://devtools/bundled/inspector.html?ws=127.0.0.1:41234")
+        assert (d_out.data_json ?? "").contains("\"proxyUrl\":\"devtools://devtools/bundled/inspector.html?ws=127.0.0.1:41234\"")
+    }
+
+    let events = flow.with_mutex { mut s => s.events.clone() }
+    let saw_watch = false
+    let saw_once = false
+    let saw_proxy = false
+    for ev in events {
+        if ev == "livesync_watch:android:org.nativescript.demo:3" { saw_watch = true }
+        if ev == "livesync_once:android:org.nativescript.demo" { saw_once = true }
+        if ev == "debug_proxy:41234:org.nativescript.demo" { saw_proxy = true }
+    }
+    assert saw_watch
+    assert saw_once
+    assert saw_proxy
 }

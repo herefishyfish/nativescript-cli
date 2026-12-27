@@ -229,6 +229,7 @@ priv fn run_single_platform(
     ns.core.ports.PlatformDriver,
     ns.core.ports.HookRunner,
     ns.core.ports.DeviceBridge,
+    ns.core.ports.LiveSyncEngine,
 } fails { ns.core.error.CliError } {
     let req = make_build_request(project_dir, platform, parsed)?
     let (cfg, bundle_res, _out_dir) = bundle_and_prepare(project_dir, platform, "run", .None, parsed, global)?
@@ -240,43 +241,80 @@ priv fn run_single_platform(
     ns.core.ports.DeviceBridge.run_app(dev.id, platform, app_id, just_launch)?
 
     let release = parsed.flag_bool("release", false)
-    let no_watch = parsed.flag_bool("no-watch", false)
+    let no_watch = match parsed.bool_flags.get_view("watch") {
+        .Some(v) => !v.to_owned()
+        .None => parsed.flag_bool("no-watch", false)
+    }
     let hmr = parsed.flag_bool("hmr", false) && !release
-    let want_watch = (parsed.flag_bool("watch", false) || hmr)
+    let watch_flag = parsed.flag_bool("watch", false)
+    let want_watch = (watch_flag || hmr)
         && !no_watch
         && !just_launch
         && !release
         && !(global.output_mode is .Json)
 
+    let ls_req = ns.core.ports.LiveSyncRequest {
+        project_dir: project_dir.clone(),
+        platform: platform.clone(),
+        device_id: .Some(dev.id.clone()),
+        app_id: app_id.clone(),
+        hmr,
+        watch: want_watch,
+        release,
+        debug_port: .None,
+        debug_brk: false,
+        env_vars: parsed.env_vars.clone(),
+    }
+
     if want_watch {
         let max_cycles = parsed.flag_u64("watch-cycles")
-        let poll_ms = parsed.flag_u64("poll-ms") ?? 250u64
-        let settle_ms = parsed.flag_u64("settle-ms") ?? 150u64
-        let report = ns.core.ports.Bundler.start_watch_session(ns.core.ports.WatchSessionRequest {
-            project_dir: project_dir.clone(),
-            platform: platform.clone(),
-            bundler: bundle_res.bundler.clone(),
-            device_id: dev.id.clone(),
-            is_emulator: dev.is_emulator,
-            app_id: app_id.clone(),
-            output_dir: bundle_res.output_dir.clone(),
-            config_path: cfg.bundler_config_path.clone(),
-            hmr,
-            hmr_port: bundle_res.hmr_port,
-            hmr_token: bundle_res.hmr_token.clone(),
-            poll_interval_ms: poll_ms,
-            settle_ms,
-            max_cycles,
-            env_vars: parsed.env_vars.clone(),
-        })?
-        let hmr_json = match report.hmr_origin {
-            .Some(o) => std.json.encode(o)
-            .None => "null"
+        let ls_summary = ns.core.ports.LiveSyncEngine.watch_and_sync(ls_req, max_cycles)?
+        if hmr {
+            let poll_ms = parsed.flag_u64("poll-ms") ?? 250u64
+            let settle_ms = parsed.flag_u64("settle-ms") ?? 150u64
+            let report = ns.core.ports.Bundler.start_watch_session(ns.core.ports.WatchSessionRequest {
+                project_dir: project_dir.clone(),
+                platform: platform.clone(),
+                bundler: bundle_res.bundler.clone(),
+                device_id: dev.id.clone(),
+                is_emulator: dev.is_emulator,
+                app_id: app_id.clone(),
+                output_dir: bundle_res.output_dir.clone(),
+                config_path: cfg.bundler_config_path.clone(),
+                hmr,
+                hmr_port: bundle_res.hmr_port,
+                hmr_token: bundle_res.hmr_token.clone(),
+                poll_interval_ms: poll_ms,
+                settle_ms,
+                max_cycles,
+                env_vars: parsed.env_vars.clone(),
+            })?
+            let hmr_json = match report.hmr_origin {
+                .Some(o) => std.json.encode(o)
+                .None => "null"
+            }
+            let total_synced = report.files_synced + ls_summary.synced_files
+            let data = "{\"platform\":${std.json.encode(platform.canonical_name())},\"device\":${std.json.encode(dev.id)},\"appId\":${std.json.encode(app_id)},\"artifact\":${std.json.encode(build_res.artifact_path)},\"watch\":true,\"cycles\":${report.cycles},\"syncs\":${report.syncs},\"filesSynced\":$total_synced,\"deletedFiles\":${ls_summary.deleted_files},\"restarts\":${ls_summary.restarts},\"hmrOrigin\":$hmr_json}"
+            return ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "Running $app_id on ${dev.name} (${dev.id}) with LiveSync (${report.cycles} cycle(s), $total_synced file(s) synced).",
+                data_json: .Some(data),
+            }
         }
-        let data = "{\"platform\":${std.json.encode(platform.canonical_name())},\"device\":${std.json.encode(dev.id)},\"appId\":${std.json.encode(app_id)},\"artifact\":${std.json.encode(build_res.artifact_path)},\"watch\":true,\"cycles\":${report.cycles},\"syncs\":${report.syncs},\"filesSynced\":${report.files_synced},\"hmrOrigin\":$hmr_json}"
+        let data = "{\"platform\":${std.json.encode(platform.canonical_name())},\"device\":${std.json.encode(dev.id)},\"appId\":${std.json.encode(app_id)},\"artifact\":${std.json.encode(build_res.artifact_path)},\"watch\":true,\"filesSynced\":${ls_summary.synced_files},\"deletedFiles\":${ls_summary.deleted_files},\"restarts\":${ls_summary.restarts}}"
         return ns.core.ports.CommandOutcome {
             exit_code: 0,
-            summary: "Running $app_id on ${dev.name} (${dev.id}) with LiveSync (${report.cycles} cycle(s), ${report.files_synced} file(s) synced).",
+            summary: "Running $app_id on ${dev.name} (${dev.id}) with LiveSync (${ls_summary.synced_files} file(s) synced, ${ls_summary.restarts} restart(s)).",
+            data_json: .Some(data),
+        }
+    }
+
+    if no_watch && !just_launch && !release {
+        let ls_summary = ns.core.ports.LiveSyncEngine.sync_once(ls_req)?
+        let data = "{\"platform\":${std.json.encode(platform.canonical_name())},\"device\":${std.json.encode(dev.id)},\"appId\":${std.json.encode(app_id)},\"artifact\":${std.json.encode(build_res.artifact_path)},\"watch\":false,\"filesSynced\":${ls_summary.synced_files},\"deletedFiles\":${ls_summary.deleted_files},\"restarts\":${ls_summary.restarts}}"
+        return ns.core.ports.CommandOutcome {
+            exit_code: 0,
+            summary: "Running $app_id on ${dev.name} (${dev.id}).",
             data_json: .Some(data),
         }
     }
@@ -300,6 +338,7 @@ priv fn handle_run(
     ns.core.ports.PlatformDriver,
     ns.core.ports.HookRunner,
     ns.core.ports.DeviceBridge,
+    ns.core.ports.LiveSyncEngine,
 } fails { ns.core.error.CliError } {
     let project_dir = ns.cli.output.resolve_project_dir(global)?
     if command_id == "run|*all" {
@@ -333,11 +372,7 @@ priv fn handle_run(
             data_json: .Some("{\"runs\":[$joined_json]}"),
         }
     }
-    let platform = if command_id == "test|custom" {
-        parse_custom_platform_arg(parsed, "Usage: ns test <platform> [--watch] [--device <id>]")?
-    } else {
-        platform_from_suffix(command_id)
-    }
+    let platform = platform_from_suffix(command_id)
     run_single_platform(project_dir, platform, parsed, global)?
 }
 
@@ -375,6 +410,7 @@ priv fn handle_debug(
     ns.core.ports.PlatformDriver,
     ns.core.ports.HookRunner,
     ns.core.ports.DeviceBridge,
+    ns.core.ports.LiveSyncEngine,
 } fails { ns.core.error.CliError } {
     if parsed.flag_bool("release", false) {
         fail ns.core.error.usage("Cannot debug a --release build. Omit --release to attach a debugger.")
@@ -410,9 +446,16 @@ priv fn handle_debug(
     let brk = parsed.flag_bool("debug-brk", false)
     let inspector = parsed.flag_bool("inspector", false)
     let raw_url = ns.core.ports.DeviceBridge.start_debug(dev.id, platform, app_id, port, brk, inspector)?
+    let proxy_url_opt: Option<str> = if platform is .Android {
+        .Some(ns.core.ports.LiveSyncEngine.start_debug_proxy(0u16, port, app_id)?)
+    } else {
+        .None
+    }
     let url = if inspector && raw_url.starts_with("ws://") {
         let stripped: view str = raw_url[5..]
         "devtools://devtools/bundled/inspector.html?ws=${stripped.to_owned()}"
+    } else if proxy_url_opt is .Some(pu) && pu.starts_with("devtools://") {
+        pu.clone()
     } else {
         raw_url
     }
@@ -429,7 +472,11 @@ priv fn handle_debug(
     } else {
         "Debugger listening: $url"
     }
-    let data = "{\"platform\":${std.json.encode(platform.canonical_name())},\"device\":${std.json.encode(dev.id)},\"appId\":${std.json.encode(app_id)},\"debugUrl\":${std.json.encode(url)},\"inspector\":$inspector,\"sourcemapLoaded\":$has_sourcemap}"
+    let proxy_json = match proxy_url_opt {
+        .Some(pu) => std.json.encode(pu)
+        .None => "null"
+    }
+    let data = "{\"platform\":${std.json.encode(platform.canonical_name())},\"device\":${std.json.encode(dev.id)},\"appId\":${std.json.encode(app_id)},\"debugUrl\":${std.json.encode(url)},\"proxyUrl\":$proxy_json,\"inspector\":$inspector,\"sourcemapLoaded\":$has_sourcemap}"
     ns.core.ports.CommandOutcome {
         exit_code: 0,
         summary: summary_base,
@@ -640,6 +687,7 @@ pub fn dispatch(
     ns.core.ports.PlatformDriver,
     ns.core.ports.HookRunner,
     ns.core.ports.DeviceBridge,
+    ns.core.ports.LiveSyncEngine,
     ns.core.ports.ScaffoldService,
     ns.core.ports.ProcessRunner,
 } fails { ns.core.error.CliError } {

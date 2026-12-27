@@ -426,7 +426,7 @@ priv fn run_with_live_layers(
         ns.platforms.doctor.DoctorService.Live,
         ns.platforms.scaffold.ScaffoldService.Live,
         ns.platforms.appstore.AppStoreService.Live,
-        ns.core.ports.LiveSyncEngine.Stub,
+        ns.platforms.livesync_engine.LiveSyncEngine.Live,
         ns.cli.dispatch.CommandExecutor.Styled(use_color),
     } {
         dispatch_wired(raw_args, pre, is_tty, use_color)

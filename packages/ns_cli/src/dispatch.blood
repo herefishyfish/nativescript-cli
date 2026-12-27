@@ -19,6 +19,7 @@ priv fn execute_command(
     ns.core.ports.DoctorService,
     ns.core.ports.ScaffoldService,
     ns.core.ports.AppStoreService,
+    ns.core.ports.LiveSyncEngine,
     ns.core.ports.ProcessRunner,
 } fails { ns.core.error.CliError } {
     let parsed = ns.core.command.parse_command_args(req.args)
@@ -74,6 +75,7 @@ pub layer CommandExecutor.Styled(use_color: bool): ns.core.ports.CommandExecutor
         ns.core.ports.DoctorService,
         ns.core.ports.ScaffoldService,
         ns.core.ports.AppStoreService,
+        ns.core.ports.LiveSyncEngine,
         ns.core.ports.ProcessRunner,
     }
 {
@@ -100,6 +102,7 @@ pub layer CommandExecutor.Live: ns.core.ports.CommandExecutor
         ns.core.ports.DoctorService,
         ns.core.ports.ScaffoldService,
         ns.core.ports.AppStoreService,
+        ns.core.ports.LiveSyncEngine,
         ns.core.ports.ProcessRunner,
     }
 {

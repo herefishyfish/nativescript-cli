@@ -355,6 +355,95 @@ try {
     if (Test-Path $secRoot) { Remove-Item -Recurse -Force $secRoot -ErrorAction SilentlyContinue }
 }
 
+Write-Host "`n[8] Wave F3 Compiled Binary E2E Checks (PNG resizer, DI hooks, custom platforms, installer)" -ForegroundColor Yellow
+$e2eRoot = Join-Path $env:TEMP ("ns-e2e-smoke-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+try {
+    $pngProj  = Join-Path $e2eRoot "png-proj"
+    $hookProj = Join-Path $e2eRoot "hook-proj"
+    $e2eProf  = Join-Path $e2eRoot "profile"
+    New-Item -ItemType Directory -Force -Path $pngProj, (Join-Path $hookProj "hooks\before-prepare"), $e2eProf | Out-Null
+
+    # 8a. Pure-Blood PNG resource generation (8x8 source PNG -> Android & iOS resized PNGs with valid signature & IHDR dimensions)
+    Set-Content -Path (Join-Path $pngProj "package.json") -Value '{"name":"pngprobe","version":"1.0.0"}' -Encoding Ascii
+    Set-Content -Path (Join-Path $pngProj "nativescript.config.ts") -Value "export default { id: 'org.nativescript.pngprobe', appPath: 'src', appResourcesPath: 'App_Resources' };" -Encoding Ascii
+    $srcPng = Join-Path $pngProj "source-icon.png"
+    Add-Type -AssemblyName System.Drawing
+    $bmp = New-Object System.Drawing.Bitmap(8, 8)
+    try {
+        for ($x = 0; $x -lt 8; $x++) {
+            for ($y = 0; $y -lt 8; $y++) {
+                $bmp.SetPixel($x, $y, [System.Drawing.Color]::FromArgb(255, 101, 173, 241))
+            }
+        }
+        $bmp.Save($srcPng, [System.Drawing.Imaging.ImageFormat]::Png)
+    } finally {
+        $bmp.Dispose()
+    }
+
+    $rPng = Invoke-Ns @("resources", "generate", "icons", $srcPng, "--path", $pngProj, "--profile-dir", $e2eProf, "--no-local-cli")
+    Assert-Check "pure-Blood resources generate icons exits 0" ($rPng.ExitCode -eq 0) "exit=$($rPng.ExitCode) err=$($rPng.Stderr.Trim())"
+
+    function Read-PngHeader {
+        param([string]$FilePath)
+        if (-not (Test-Path -LiteralPath $FilePath)) { return $null }
+        $bytes = [System.IO.File]::ReadAllBytes($FilePath)
+        if ($bytes.Length -lt 24) { return $null }
+        $sigOk = ($bytes[0] -eq 0x89 -and $bytes[1] -eq 0x50 -and $bytes[2] -eq 0x4E -and $bytes[3] -eq 0x47)
+        $w = ([uint32]$bytes[16] -shl 24) -bor ([uint32]$bytes[17] -shl 16) -bor ([uint32]$bytes[18] -shl 8) -bor [uint32]$bytes[19]
+        $h = ([uint32]$bytes[20] -shl 24) -bor ([uint32]$bytes[21] -shl 16) -bor ([uint32]$bytes[22] -shl 8) -bor [uint32]$bytes[23]
+        return [PSCustomObject]@{ SigOk = $sigOk; Width = $w; Height = $h }
+    }
+
+    $andIcon = Join-Path $pngProj "App_Resources\Android\src\main\res\mipmap-mdpi\ic_launcher.png"
+    $andHdr = Read-PngHeader $andIcon
+    Assert-Check "Android mipmap-mdpi/ic_launcher.png valid PNG 48x48" ($null -ne $andHdr -and $andHdr.SigOk -and $andHdr.Width -eq 48 -and $andHdr.Height -eq 48) "hdr=$andHdr"
+
+    $iosIcon = Join-Path $pngProj "App_Resources\iOS\Assets.xcassets\AppIcon.appiconset\icon-20.png"
+    $iosHdr = Read-PngHeader $iosIcon
+    Assert-Check "iOS AppIcon icon-20.png valid PNG 20x20" ($null -ne $iosHdr -and $iosHdr.SigOk -and $iosHdr.Width -eq 20 -and $iosHdr.Height -eq 20) "hdr=$iosHdr"
+
+    # 8b. Classic DI JS hook discovery, lock, and verify
+    Set-Content -Path (Join-Path $hookProj "package.json") -Value '{"name":"hookprobe","version":"1.0.0"}' -Encoding Ascii
+    Set-Content -Path (Join-Path $hookProj "nativescript.config.ts") -Value "export default { id: 'org.nativescript.hookprobe', appPath: 'src', appResourcesPath: 'App_Resources' };" -Encoding Ascii
+    $diHookCode = @'
+module.exports = function($logger, $projectData, hookArgs) {
+  $logger.info("DI hook executed for " + ($projectData.projectName || "hookprobe"));
+};
+'@
+    Set-Content -Path (Join-Path $hookProj "hooks\before-prepare\di-hook.js") -Value $diHookCode -Encoding Ascii
+
+    $jList = Assert-JsonOk "DI hook project: ns hooks list --json" (Invoke-Ns @("hooks", "list", "--json", "--path", $hookProj, "--profile-dir", $e2eProf, "--no-local-cli"))
+    if ($jList) {
+        Assert-Check "hooks list discovers di-hook.js" (@($jList.data | Where-Object { $_.name -eq "di-hook.js" }).Count -ge 1) "data=$($jList.data | ConvertTo-Json -Compress)"
+    }
+    $rLock = Invoke-Ns @("hooks", "lock", "--path", $hookProj, "--profile-dir", $e2eProf, "--no-local-cli")
+    Assert-Check "DI hook project: ns hooks lock exits 0" ($rLock.ExitCode -eq 0) "exit=$($rLock.ExitCode) err=$($rLock.Stderr.Trim())"
+    $jVerify = Assert-JsonOk "DI hook project: ns hooks verify --json" (Invoke-Ns @("hooks", "verify", "--json", "--path", $hookProj, "--profile-dir", $e2eProf, "--no-local-cli"))
+    if ($jVerify) {
+        Assert-Check "hooks verify reports ok=true and matched=1" ($jVerify.data.ok -eq $true -and $jVerify.data.matched -eq 1) "verify=$($jVerify.data | ConvertTo-Json -Compress)"
+    }
+
+    # 8c. Custom platform routing (`windows`)
+    $rDocWin = Invoke-Ns @("doctor", "windows", "--json", "--profile-dir", $e2eProf, "--no-local-cli")
+    Assert-Check "ns doctor windows --json emits valid doctor envelope" ($rDocWin.Stdout -match '"ok":' -and $rDocWin.Stdout -match '"checks":') "exit=$($rDocWin.ExitCode) out=$($rDocWin.Stdout.Trim())"
+
+    $rBuildWinHelp = Invoke-Ns @("build", "windows", "--help", "--no-local-cli")
+    Assert-Check "ns build windows --help routes to build|custom help" ($rBuildWinHelp.ExitCode -eq 0 -and $rBuildWinHelp.Stdout -match "ns build <platform>") "exit=$($rBuildWinHelp.ExitCode) out=$($rBuildWinHelp.Stdout.Trim())"
+
+    # 8d. Installer syntax & `ns --help --all`
+    $repoRoot = Split-Path -Parent $PSScriptRoot
+    $installerPath = Join-Path $repoRoot "scripts\install.ps1"
+    $parseTokens = $null
+    $parseErrors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseFile($installerPath, [ref]$parseTokens, [ref]$parseErrors)
+    Assert-Check "scripts/install.ps1 parses with 0 PowerShell errors" ((Test-Path $installerPath) -and ($parseErrors.Count -eq 0)) "errors=$($parseErrors.Count)"
+
+    $rHelpAllFlag = Invoke-Ns @("--help", "--all")
+    Assert-Check "ns --help --all lists all 110 registered commands" ($rHelpAllFlag.ExitCode -eq 0 -and $rHelpAllFlag.Stdout -match "110 registered") "exit=$($rHelpAllFlag.ExitCode)"
+} finally {
+    if (Test-Path $e2eRoot) { Remove-Item -Recurse -Force $e2eRoot -ErrorAction SilentlyContinue }
+}
+
 Write-Host "`n==> Smoke Suite Summary: passed=$script:Passed failed=$script:Failed" -ForegroundColor Cyan
 if ($script:Failed -gt 0) { exit 1 }
 exit 0
