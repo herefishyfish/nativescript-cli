@@ -153,7 +153,7 @@ The compiled `ns` binary runs as a standalone executable with no external asset 
 
 `scripts/embed-assets.mjs` sorts all discovered paths lexicographically, compresses each file individually with `zlib.deflateSync(buf, { level: 9 })`, base64-encodes each payload into a `match` arm in `lookup_embedded_entry`, and computes a 12-character SHA-256 manifest digest (`EMBEDDED_ASSETS_HASH`).
 
-At the current tree, `packages/ns_fs/src/embedded_assets.blood` embeds `125` files totaling `411,811` uncompressed bytes (`EMBEDDED_ASSETS_HASH = "5d4f0678e892"`). Regenerate it whenever you edit any file under the 7 asset roots:
+At the current tree, `packages/ns_fs/src/embedded_assets.blood` embeds `125` files totaling `412,459` uncompressed bytes (`EMBEDDED_ASSETS_HASH = "dbba6c193202"`). Regenerate it whenever you edit any file under the 7 asset roots:
 
 ```sh
 node scripts/embed-assets.mjs
