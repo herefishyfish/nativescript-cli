@@ -136,6 +136,32 @@ priv fn rename_placeholder_tree(dir: str, old_name: str, new_name: str) needs { 
     }
 }
 
+priv struct PlaceholderRenameSpec {
+    pub plat_dir: str
+    pub placeholder: str
+    pub safe_name: str
+    pub suffix: str
+}
+
+priv fn rename_placeholder_subdir(
+    spec: PlaceholderRenameSpec,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let ph_dir = ns.fs.join_path(spec.plat_dir, "${spec.placeholder}${spec.suffix}")
+    let dst_dir = ns.fs.join_path(spec.plat_dir, "${spec.safe_name}${spec.suffix}")
+    if ns.fs.is_dir(ph_dir) {
+        rename_placeholder_tree(ph_dir, spec.placeholder, spec.safe_name)?
+        if !ns.fs.path_exists(dst_dir) {
+            try {
+                std.sys.Fs.rename(ph_dir, dst_dir)?
+            } catch {
+                e => fail ns.fs.io_to_cli(ph_dir, e)
+            }
+        }
+    } else if ns.fs.is_dir(dst_dir) {
+        rename_placeholder_tree(dst_dir, spec.placeholder, spec.safe_name)?
+    }
+}
+
 /// Renames `__PROJECT_NAME__.xcodeproj`, `__PROJECT_NAME__` dirs, `.xcscheme` files, and rewrites `project.pbxproj`.
 pub fn rename_apple_template_project(
     plat_dir: str,
@@ -145,35 +171,18 @@ pub fn rename_apple_template_project(
     let safe_name = sanitize_apple_project_name(project_name)
     let ph = "__PROJECT_NAME__"
     if safe_name != ph {
-        let ph_xc = ns.fs.join_path(plat_dir, "$ph.xcodeproj")
-        let dst_xc = ns.fs.join_path(plat_dir, "$safe_name.xcodeproj")
-        if ns.fs.is_dir(ph_xc) {
-            rename_placeholder_tree(ph_xc, ph, safe_name)?
-            if !ns.fs.path_exists(dst_xc) {
-                try {
-                    std.sys.Fs.rename(ph_xc, dst_xc)?
-                } catch {
-                    e => fail ns.fs.io_to_cli(ph_xc, e)
-                }
-            }
-        } else if ns.fs.is_dir(dst_xc) {
-            rename_placeholder_tree(dst_xc, ph, safe_name)?
-        }
-
-        let ph_src = ns.fs.join_path(plat_dir, ph)
-        let dst_src = ns.fs.join_path(plat_dir, safe_name)
-        if ns.fs.is_dir(ph_src) {
-            rename_placeholder_tree(ph_src, ph, safe_name)?
-            if !ns.fs.path_exists(dst_src) {
-                try {
-                    std.sys.Fs.rename(ph_src, dst_src)?
-                } catch {
-                    e => fail ns.fs.io_to_cli(ph_src, e)
-                }
-            }
-        } else if ns.fs.is_dir(dst_src) {
-            rename_placeholder_tree(dst_src, ph, safe_name)?
-        }
+        rename_placeholder_subdir(PlaceholderRenameSpec {
+            plat_dir: plat_dir.clone(),
+            placeholder: ph.clone(),
+            safe_name: safe_name.clone(),
+            suffix: ".xcodeproj",
+        })?
+        rename_placeholder_subdir(PlaceholderRenameSpec {
+            plat_dir: plat_dir.clone(),
+            placeholder: ph.clone(),
+            safe_name: safe_name.clone(),
+            suffix: "",
+        })?
     }
 
     let pbx_path = ns.fs.join_path3(plat_dir, "$safe_name.xcodeproj", "project.pbxproj")
@@ -296,7 +305,7 @@ pub fn configure_apple_native_project(
         if !ns.fs.is_dir(native_dir) {
             continue
         }
-        let safe_plug = ns.platforms.android.sanitize_aar_name(p.name)
+        let safe_plug = ns.core.sanitize_plugin_slug(p.name)
         let entries = (try ns.fs.list_dir_cli(native_dir)).ok() ?? []
         for e in entries {
             let low = std.text.ascii_lower_str(e.name)

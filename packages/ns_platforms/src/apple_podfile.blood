@@ -25,9 +25,14 @@ priv fn parse_platform_version_line(line: str, platform_sym: str) -> Option<str>
     extract_quoted_value(rest_v.to_owned())
 }
 
+priv fn parse_podfile_semver(raw: str) -> Option<semver.Version> {
+    let tok = ns.core.extract_semver_token(raw)?
+    (try semver.Version.parse(tok)).ok()
+}
+
 priv fn pick_higher_version(current: str, candidate: str) -> str {
-    let cur_ver = ns.platforms.doctor.extract_semver_token(current)
-    let cand_ver = ns.platforms.doctor.extract_semver_token(candidate)
+    let cur_ver = parse_podfile_semver(current)
+    let cand_ver = parse_podfile_semver(candidate)
     match (cur_ver, cand_ver) {
         (.Some(cv), .Some(nv)) => {
             if semver.Version.cmp_precedence(nv, cv) is .Greater {
@@ -260,19 +265,144 @@ priv fn extract_pod_name(trimmed: str) -> Option<str> {
     extract_quoted_value(rest_v.to_owned())
 }
 
-priv fn parse_post_install_var(trimmed: str) -> str {
-    if (try trimmed.find("|")).ok() is .Some(p1) {
-        let after_v: view str = trimmed[(p1 + 1)..]
-        let after = after_v.to_owned()
-        if (try after.find("|")).ok() is .Some(p2) {
-            let name_v: view str = after[0..p2]
-            let name = name_v.to_owned().trim()
-            if !name.is_empty() {
-                return name
+/// Splits a `post_install do [|var|] <inline_rest>` line into `(param_name, inline_rest)`.
+priv fn split_post_install_header(raw_line: str) -> (str, str) {
+    let n = raw_line.len()
+    let i: u64 = 0
+    let saw_post_install = false
+    let after_do: Option<u64> = .None
+    while i < n {
+        let c = raw_line.byte(i)
+        if c == '#' {
+            break
+        }
+        if c == '\'' || c == '"' {
+            let q = c
+            i += 1
+            while i < n {
+                if raw_line.byte(i) == '\\' && i + 1 < n {
+                    i += 2
+                } else if raw_line.byte(i) == q {
+                    i += 1
+                    break
+                } else {
+                    i += 1
+                }
             }
+            continue
+        }
+        if is_ruby_word_start(c) {
+            let start = i
+            i += 1
+            while i < n && is_ruby_word_byte(raw_line.byte(i)) {
+                i += 1
+            }
+            let wv: view str = raw_line[start..i]
+            let w = wv.to_owned()
+            if !saw_post_install && w == "post_install" {
+                saw_post_install = true
+            } else if saw_post_install && w == "do" {
+                after_do = .Some(i)
+                break
+            }
+            continue
+        }
+        i += 1
+    }
+    let .Some(mut_pos) = after_do else {
+        return ("installer", "")
+    }
+    let pos = mut_pos
+    while pos < n && (raw_line.byte(pos) == ' ' || raw_line.byte(pos) == '\t') {
+        pos += 1
+    }
+    let param_name = "installer"
+    if pos < n && raw_line.byte(pos) == '|' {
+        let p_start = pos + 1
+        let p_end = p_start
+        while p_end < n && raw_line.byte(p_end) != '|' {
+            p_end += 1
+        }
+        if p_end < n {
+            let pv: view str = raw_line[p_start..p_end]
+            let trimmed_p = pv.to_owned().trim()
+            if !trimmed_p.is_empty() {
+                param_name = trimmed_p
+            }
+            pos = p_end + 1
         }
     }
-    "installer"
+    let rest_v: view str = raw_line[pos..n]
+    (param_name, rest_v.to_owned())
+}
+
+/// Strips the closing Ruby `end` (and optional trailing comment / surrounding semicolons)
+/// from the inline body of a single-line `post_install do |i| ... end`.
+priv fn strip_trailing_ruby_end(src: str) -> str {
+    let n = src.len()
+    let i: u64 = 0
+    let last_end_pos: Option<u64> = .None
+    let prev_is_dot = false
+    while i < n {
+        let c = src.byte(i)
+        if c == '#' {
+            break
+        }
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+            continue
+        }
+        if c == '\'' || c == '"' {
+            let q = c
+            i += 1
+            while i < n {
+                if src.byte(i) == '\\' && i + 1 < n {
+                    i += 2
+                } else if src.byte(i) == q {
+                    i += 1
+                    break
+                } else {
+                    i += 1
+                }
+            }
+            prev_is_dot = false
+            continue
+        }
+        if is_ruby_word_start(c) {
+            let start = i
+            i += 1
+            while i < n && is_ruby_word_byte(src.byte(i)) {
+                i += 1
+            }
+            let has_suffix = i < n && (src.byte(i) == '?' || src.byte(i) == '!' || src.byte(i) == ':')
+            if !prev_is_dot && !has_suffix {
+                let wv: view str = src[start..i]
+                if wv.to_owned() == "end" {
+                    last_end_pos = .Some(start)
+                }
+            }
+            prev_is_dot = false
+            continue
+        }
+        prev_is_dot = c == '.' || c == ':'
+        i += 1
+    }
+    let body = match last_end_pos {
+        .Some(pos) => {
+            let bv: view str = src[0..pos]
+            bv.to_owned().trim()
+        }
+        .None => src.trim()
+    }
+    while body.starts_with(";") {
+        let bv: view str = body[1..]
+        body = bv.to_owned().trim()
+    }
+    while body.ends_with(";") {
+        let bv: view str = body[0..(body.len() - 1)]
+        body = bv.to_owned().trim()
+    }
+    body
 }
 
 priv struct PostInstallHook {
@@ -327,10 +457,30 @@ priv fn process_podfile_snippet(
         }
 
         if line_starts_post_install(raw_line) {
+            let (param_name, inline_rest) = split_post_install_header(raw_line)
             in_hook = true
             hook_depth = 1
-            hook_var = parse_post_install_var(trimmed)
+            hook_var = param_name
             hook_lines = []
+            if !tokenize_ruby_line(inline_rest).is_empty() {
+                let closed = advance_ruby_hook_depth(inline_rest, mut hook_depth)
+                if closed {
+                    let body = strip_trailing_ruby_end(inline_rest)
+                    if !body.is_empty() {
+                        hook_lines.push("  $body")
+                    }
+                    hook_counter += 1
+                    hooks.push(PostInstallHook {
+                        fn_name: "ns_post_install_$hook_counter",
+                        param_name: hook_var.clone(),
+                        body_lines: hook_lines.clone(),
+                    })
+                    hook_lines = []
+                    in_hook = false
+                } else {
+                    hook_lines.push(inline_rest)
+                }
+            }
             continue
         }
 

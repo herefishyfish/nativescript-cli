@@ -34,21 +34,6 @@ priv fn format_hex_rgb(c: ns.platforms.images.Rgba) -> str {
     b.to_str() ?? "#FFFFFF"
 }
 
-/// Loads `image-definitions.json` from embedded CLI assets first so an untrusted
-/// `resources/assets/image-definitions.json` in the current working directory cannot
-/// override trusted definitions or inject arbitrary delete/write paths.
-priv fn read_trusted_image_definitions() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ns.core.error.CliError } {
-    if ns.fs.lookup_embedded_file(ns.fs.ASSET_IMAGE_DEFINITIONS)? is .Some(bytes) {
-        let text = try {
-            std.text.from_utf8(bytes)?
-        } catch {
-            std.Malformed { .. } => fail ns.core.error.io_err(ns.fs.ASSET_IMAGE_DEFINITIONS, "invalid UTF-8")
-        }
-        return ns.core.strip_utf8_bom(text)
-    }
-    ns.fs.read_asset_text(ns.fs.ASSET_IMAGE_DEFINITIONS)?
-}
-
 priv fn resolve_image_def_target(
     platform_res_dir: str,
     dir_rel: str,
@@ -122,7 +107,7 @@ priv fn process_image_def_array(
                 } else {
                     let w_pt = json_f64_field(item, "width", 0.0)
                     let h_pt = json_f64_field(item, "height", 0.0)
-                    if w_pt <= 0.0 || h_pt <= 0.0 {
+                    if !std.f64.is_finite(w_pt) || !std.f64.is_finite(h_pt) || w_pt <= 0.0 || h_pt <= 0.0 {
                         continue
                     }
                     let scale_str = match item.get_view("scale") {

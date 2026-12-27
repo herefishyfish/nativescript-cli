@@ -42,7 +42,7 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
         } else if is_tarball_path(validated_tpl) && ns.fs.is_file(validated_tpl) {
             let raw_tgz = ns.fs.read_bytes_cli(validated_tpl)?
             let _ = ns.platforms.archive.extract_tgz_strip_literal(raw_tgz.view_of(), project_dir, "package")?
-            substitute_project_identity(project_dir, safe_name, escaped_app_id)?
+            substitute_project_identity(project_dir, safe_name, app_id)?
         } else {
             let fetched = if !req.ignore_scripts {
                 try_fetch_and_extract_npm_tarball(TarballFetchSpec {
@@ -56,7 +56,7 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
                 false
             }
             if fetched {
-                substitute_project_identity(project_dir, safe_name, escaped_app_id)?
+                substitute_project_identity(project_dir, safe_name, app_id)?
             } else {
                 write_framework_scaffold(FrameworkScaffoldSpec {
                     project_dir: project_dir.clone(),
@@ -145,34 +145,44 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
             ns.core.config.ConfigEnv { command: .Some("native add"), project_dir: project_dir.clone() },
             .None,
         )?
-        let res_root = ns.fs.join_path(project_dir, cfg.app_resources_path)
+        let res_root = ns.fs.resolve_contained_descendant(project_dir, cfg.app_resources_path)?
         let created: Vec<str> = []
 
         match language {
             .Java => {
-                let app_id = cfg.effective_app_id(.Android)
-                let pkg = if app_id.is_empty() { "org.nativescript.app" } else { app_id }
+                let raw_app_id = cfg.effective_app_id(.Android)
+                let pkg = if raw_app_id.trim().is_empty() {
+                    "org.nativescript.app"
+                } else {
+                    ns.core.validate_app_id(raw_app_id)?
+                }
                 let pkg_path = app_id_to_package_path(pkg)
-                let out_path = ns.fs.join_path3(res_root, "Android/src/main/java", "$pkg_path/$cls.java")
+                let java_root = ns.fs.resolve_contained_descendant(res_root, "Android/src/main/java")?
+                let out_path = ns.fs.resolve_contained_descendant(java_root, "$pkg_path/$cls.java")?
                 ns.fs.write_text_atomic(out_path, render_java_class(pkg, cls))?
                 created.push(out_path)
             }
             .Kotlin => {
-                let app_id = cfg.effective_app_id(.Android)
-                let pkg = if app_id.is_empty() { "org.nativescript.app" } else { app_id }
+                let raw_app_id = cfg.effective_app_id(.Android)
+                let pkg = if raw_app_id.trim().is_empty() {
+                    "org.nativescript.app"
+                } else {
+                    ns.core.validate_app_id(raw_app_id)?
+                }
                 let pkg_path = app_id_to_package_path(pkg)
-                let out_path = ns.fs.join_path3(res_root, "Android/src/main/java", "$pkg_path/$cls.kt")
+                let java_root = ns.fs.resolve_contained_descendant(res_root, "Android/src/main/java")?
+                let out_path = ns.fs.resolve_contained_descendant(java_root, "$pkg_path/$cls.kt")?
                 ns.fs.write_text_atomic(out_path, render_kotlin_class(pkg, cls))?
                 created.push(out_path)
             }
             .Swift => {
-                let out_path = ns.fs.join_path3(res_root, "iOS/src", "$cls.swift")
+                let out_path = ns.fs.resolve_contained_descendant(res_root, "iOS/src/$cls.swift")?
                 ns.fs.write_text_atomic(out_path, render_swift_class(cls))?
                 created.push(out_path)
             }
             .ObjectiveC => {
-                let h_path = ns.fs.join_path3(res_root, "iOS/src", "$cls.h")
-                let m_path = ns.fs.join_path3(res_root, "iOS/src", "$cls.m")
+                let h_path = ns.fs.resolve_contained_descendant(res_root, "iOS/src/$cls.h")?
+                let m_path = ns.fs.resolve_contained_descendant(res_root, "iOS/src/$cls.m")?
                 ns.fs.write_text_atomic(h_path, render_objc_header(cls))?
                 ns.fs.write_text_atomic(m_path, render_objc_impl(cls))?
                 created.push(h_path)
@@ -250,7 +260,7 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
             detail: "Generating ${kind.canonical_name()} resources from $source_image",
         })
 
-        let defs_text = read_trusted_image_definitions()?
+        let defs_text = ns.fs.resolve_embedded_asset_text(ns.fs.ASSET_IMAGE_DEFINITIONS)?
         let root = try {
             std.json.Value.parse(defs_text)?
         } catch {

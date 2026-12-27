@@ -19,6 +19,7 @@ pub struct CustomAppTarget {
     pub project_dir: str
     pub platform_name: str
     pub device_id: str
+    pub config_override: Option<str> = .None
 }
 
 /// Options for starting a debugger on a custom platform runner.
@@ -69,6 +70,7 @@ priv fn load_custom_config(
     command: str,
     release: bool,
     env_vars: Map<str, str>,
+    config_override: Option<str>,
 ) -> ns.core.config.NativeScriptConfig needs { ns.core.ports.ConfigLoader } fails { ns.core.error.CliError } {
     ns.core.ports.ConfigLoader.load_project_config(
         project_dir,
@@ -79,17 +81,27 @@ priv fn load_custom_config(
             env: env_vars.clone(),
             project_dir: project_dir.clone(),
         },
-        .None,
+        config_override,
     )?
 }
 
-priv fn resolve_custom_runtime_package_for_project(
-    project_dir: str,
-    platform_name: str,
-    command: str,
-) -> str needs { ns.core.ports.ConfigLoader } fails { ns.core.error.CliError } {
-    let cfg = load_custom_config(project_dir, platform_name, command, false, Map.new())?
-    resolve_custom_runtime_package(cfg, platform_name)
+priv fn current_host_arch() -> str needs { std.sys.Env } {
+    if ns.fs.env_var_ci("PROCESSOR_ARCHITECTURE") is .Some(v) && !v.trim().is_empty() {
+        return v.trim()
+    }
+    if ns.fs.env_var_ci("HOSTTYPE") is .Some(v) && !v.trim().is_empty() {
+        return v.trim()
+    }
+    ""
+}
+
+priv fn has_file_extension(rel: str) -> bool {
+    let base = ns.fs.file_basename(rel)
+    if (try base.find(".")).ok() is .Some(dot) {
+        dot > 0 && dot + 1 < base.len()
+    } else {
+        false
+    }
 }
 
 priv fn resolve_contained_optional_hook(
@@ -110,11 +122,27 @@ priv fn resolve_contained_optional_hook(
     }
 }
 
-priv fn existing_contained_script(
-    pkg_root: str,
-    rel_script: str,
+priv fn resolve_contained_binary_for_host(
+    root: str,
+    raw_rel: Option<str>,
+    host_os: ns.core.model.HostOs,
 ) -> Option<str> needs { std.sys.Fs } fails { ns.core.error.CliError } {
-    let resolved = ns.fs.resolve_contained_descendant(pkg_root, rel_script)?
+    let .Some(rel) = raw_rel else { return .None }
+    let trimmed = rel.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    // Always enforce containment BEFORE checking OS extension or disk existence so path traversal fails closed.
+    let resolved = ns.fs.resolve_contained_descendant(root, trimmed)?
+    if !(host_os is .Windows) && std.text.ascii_lower_str(trimmed).ends_with(".exe") {
+        return .None
+    }
+    if host_os is .Windows && !has_file_extension(trimmed) {
+        let exe_resolved = ns.fs.resolve_contained_descendant(root, "$trimmed.exe")?
+        if ns.fs.is_file(exe_resolved) {
+            return .Some(exe_resolved)
+        }
+    }
     if ns.fs.is_file(resolved) {
         .Some(resolved)
     } else {
@@ -122,17 +150,54 @@ priv fn existing_contained_script(
     }
 }
 
-/// Discovers optional runner binaries and Node hook scripts inside `node_modules/<runtimePkg>`:
-/// - `package.json` -> `nativescript.runnerBinary`, `nativescript.buildBinary`
+priv fn resolve_config_custom_runner_rel(
+    cfg: ns.core.config.NativeScriptConfig,
+    platform_name: str,
+    host_os: ns.core.model.HostOs,
+    host_arch: str,
+) -> Option<str> {
+    let .Some(raw) = cfg.custom_blocks_raw_json.get_view(platform_name) else { return .None }
+    let .Some(val) = (try std.json.Value.parse(raw.to_owned())).ok() else { return .None }
+    if val.get_view("runners") is .Some(rs) {
+        if ns.core.model.resolve_host_runner_value(rs.to_owned(), host_os, host_arch) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    if val.get_view("runner") is .Some(r) {
+        return ns.core.model.resolve_host_runner_value(r.to_owned(), host_os, host_arch)
+    }
+    .None
+}
+
+priv fn resolve_config_runner_binary(
+    project_dir: str,
+    pkg_root: str,
+    raw_rel: Option<str>,
+    host_os: ns.core.model.HostOs,
+) -> Option<str> needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if resolve_contained_binary_for_host(project_dir, raw_rel, host_os)? is .Some(found) {
+        return .Some(found)
+    }
+    resolve_contained_binary_for_host(pkg_root, raw_rel, host_os)?
+}
+
+/// Discovers optional runner binaries and Node hook scripts for an explicit `host_os`/`host_arch`:
+/// - `nativescript.config.*` -> `<custom_platform>.runners` / `<custom_platform>.runner` (string or host map)
+/// - `package.json` -> `nativescript.runners`, `nativescript.runnerBinary`, `nativescript.buildBinary` (string or host map)
 /// - fallback scripts: `scripts/build.js`, `scripts/run.js`, `scripts/debug.js`, `scripts/open.js`
 /// Every relative path is validated strictly via `ns.fs.resolve_contained_descendant`.
-pub fn discover_custom_runners(
+pub fn discover_custom_runners_for_host(
     project_dir: str,
     runtime_pkg: str,
+    cfg_opt: Option<ns.core.config.NativeScriptConfig>,
+    platform_name: Option<str>,
+    host_os: ns.core.model.HostOs,
+    host_arch: str,
 ) -> CustomPlatformRunners needs { std.sys.Fs } fails { ns.core.error.CliError } {
     let node_modules = ns.fs.join_path(project_dir, "node_modules")
     let pkg_root = ns.fs.resolve_contained_descendant(node_modules, runtime_pkg)?
 
+    let raw_pkg_runners: Option<str> = .None
     let raw_runner_bin: Option<str> = .None
     let raw_build_bin: Option<str> = .None
 
@@ -141,22 +206,39 @@ pub fn discover_custom_runners(
         if (try std.json.Value.parse(text)).ok() is .Some(root) {
             if root.get_view("nativescript") is .Some(ns_val) {
                 let ns_obj = ns_val.to_owned()
+                if ns_obj.get_view("runners") is .Some(rs) {
+                    raw_pkg_runners = ns.core.model.resolve_host_runner_value(rs.to_owned(), host_os, host_arch)
+                }
                 if ns_obj.get_view("runnerBinary") is .Some(rb) {
-                    raw_runner_bin = rb.to_owned().as_str()
+                    raw_runner_bin = ns.core.model.resolve_host_runner_value(rb.to_owned(), host_os, host_arch)
                 }
                 if ns_obj.get_view("buildBinary") is .Some(bb) {
-                    raw_build_bin = bb.to_owned().as_str()
+                    raw_build_bin = ns.core.model.resolve_host_runner_value(bb.to_owned(), host_os, host_arch)
                 }
             }
         }
     }
 
-    let runner_binary = resolve_contained_optional_hook(pkg_root, raw_runner_bin)?
-    let build_binary = resolve_contained_optional_hook(pkg_root, raw_build_bin)?
-    let build_script = existing_contained_script(pkg_root, "scripts/build.js")?
-    let run_script = existing_contained_script(pkg_root, "scripts/run.js")?
-    let debug_script = existing_contained_script(pkg_root, "scripts/debug.js")?
-    let open_script = existing_contained_script(pkg_root, "scripts/open.js")?
+    let cfg_runner_rel: Option<str> = match (cfg_opt, platform_name) {
+        (.Some(cfg), .Some(pname)) => resolve_config_custom_runner_rel(cfg, pname, host_os, host_arch)
+        _ => .None
+    }
+    let cfg_runner_binary = resolve_config_runner_binary(project_dir, pkg_root, cfg_runner_rel, host_os)?
+    let pkg_runners_binary = resolve_contained_binary_for_host(pkg_root, raw_pkg_runners, host_os)?
+    let pkg_runner_binary = resolve_contained_binary_for_host(pkg_root, raw_runner_bin, host_os)?
+    let runner_binary: Option<str> = match cfg_runner_binary {
+        .Some(p) => .Some(p)
+        .None => match pkg_runners_binary {
+            .Some(p) => .Some(p)
+            .None => pkg_runner_binary
+        }
+    }
+
+    let build_binary = resolve_contained_binary_for_host(pkg_root, raw_build_bin, host_os)?
+    let build_script = resolve_contained_optional_hook(pkg_root, .Some("scripts/build.js"))?
+    let run_script = resolve_contained_optional_hook(pkg_root, .Some("scripts/run.js"))?
+    let debug_script = resolve_contained_optional_hook(pkg_root, .Some("scripts/debug.js"))?
+    let open_script = resolve_contained_optional_hook(pkg_root, .Some("scripts/open.js"))?
 
     CustomPlatformRunners {
         runtime_pkg: runtime_pkg.clone(),
@@ -168,6 +250,21 @@ pub fn discover_custom_runners(
         debug_script,
         open_script,
     }
+}
+
+/// Discovers optional runner binaries and Node hook scripts inside `node_modules/<runtimePkg>` for the current host.
+pub fn discover_custom_runners(
+    project_dir: str,
+    runtime_pkg: str,
+) -> CustomPlatformRunners needs { std.sys.Fs, std.sys.Env } fails { ns.core.error.CliError } {
+    discover_custom_runners_for_host(
+        project_dir,
+        runtime_pkg,
+        .None,
+        .None,
+        ns.core.model.HostOs.current(),
+        current_host_arch(),
+    )?
 }
 
 /// Runs a custom-platform hook with consistent binary-over-script precedence:
@@ -236,13 +333,9 @@ pub fn discover_custom_devices(
     ns.core.ports.ConfigLoader,
 } fails { ns.core.error.CliError } {
     let clean = platform_name.trim()
-    let _runtime_pkg = resolve_custom_runtime_package_for_project(project_dir, clean, "devices")?
-    let host_os = match std.os.target() {
-        .Windows => "windows"
-        .MacOs => "macos"
-        .Linux => "linux"
-        _ => "host"
-    }
+    let cfg = load_custom_config(project_dir, clean, "devices", false, Map.new(), .None)?
+    let _runtime_pkg = resolve_custom_runtime_package(cfg, clean)
+    let host_os = ns.core.model.HostOs.current().label()
     [
         ns.core.ports.DeviceInfo {
             id: "$clean-local",
@@ -273,7 +366,7 @@ pub fn add_platform(
         detail: "Adding custom platform '$platform_name'",
     })
 
-    let cfg = load_custom_config(project_dir, platform_name, "platform add", false, Map.new())?
+    let cfg = load_custom_config(project_dir, platform_name, "platform add", false, Map.new(), .None)?
     let runtime_pkg = resolve_custom_runtime_package(cfg, platform_name)
     let _ = ns.platforms.driver.shared_add_platform(
         project_dir,
@@ -314,7 +407,7 @@ pub fn prepare(
         detail: "Preparing custom platform '$platform_name'",
     })
 
-    let cfg = load_custom_config(req.project_dir, platform_name, "prepare", req.release, req.env_vars)?
+    let cfg = load_custom_config(req.project_dir, platform_name, "prepare", req.release, req.env_vars, req.config_override)?
     let platform_dir = ns.platforms.driver.resolve_platform_dir(req.project_dir, cfg.build_path, platform_name)?
     if !ns.fs.is_dir(platform_dir) {
         ns.fs.ensure_dir(platform_dir)?
@@ -352,6 +445,7 @@ pub fn build(
     platform_name: str,
 ) -> ns.core.ports.BuildResult needs {
     std.sys.Fs,
+    std.sys.Env,
     std.sys.Clock,
     ns.core.ports.ConfigLoader,
     ns.core.ports.ProcessRunner,
@@ -363,10 +457,17 @@ pub fn build(
         detail: "Building custom platform '$platform_name'",
     })
 
-    let cfg = load_custom_config(req.project_dir, platform_name, "build", req.release, req.env_vars)?
+    let cfg = load_custom_config(req.project_dir, platform_name, "build", req.release, req.env_vars, req.config_override)?
     let runtime_pkg = resolve_custom_runtime_package(cfg, platform_name)
     let platform_dir = ns.platforms.driver.resolve_platform_dir(req.project_dir, cfg.build_path, platform_name)?
-    let runners = discover_custom_runners(req.project_dir, runtime_pkg)?
+    let runners = discover_custom_runners_for_host(
+        req.project_dir,
+        runtime_pkg,
+        .Some(cfg),
+        .Some(platform_name.clone()),
+        ns.core.model.HostOs.current(),
+        current_host_arch(),
+    )?
 
     let args: Vec<str> = ["--project-dir", req.project_dir.clone(), "--platform-dir", platform_dir.clone()]
     if req.release {
@@ -416,12 +517,21 @@ pub fn install_custom_app(
     artifact_path: str,
 ) needs {
     std.sys.Fs,
+    std.sys.Env,
     ns.core.ports.ConfigLoader,
     ns.core.ports.ProcessRunner,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
-    let runtime_pkg = resolve_custom_runtime_package_for_project(target.project_dir, target.platform_name, "install")?
-    let runners = discover_custom_runners(target.project_dir, runtime_pkg)?
+    let cfg = load_custom_config(target.project_dir, target.platform_name, "install", false, Map.new(), target.config_override)?
+    let runtime_pkg = resolve_custom_runtime_package(cfg, target.platform_name)
+    let runners = discover_custom_runners_for_host(
+        target.project_dir,
+        runtime_pkg,
+        .Some(cfg),
+        .Some(target.platform_name.clone()),
+        ns.core.model.HostOs.current(),
+        current_host_arch(),
+    )?
 
     let ran = run_custom_runner_hook(CustomHookSpec {
         project_dir: target.project_dir.clone(),
@@ -457,13 +567,22 @@ pub fn run_custom_app(
     just_launch: bool,
 ) needs {
     std.sys.Fs,
+    std.sys.Env,
     ns.core.ports.ConfigLoader,
     ns.core.ports.ProcessRunner,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
     let valid_app = ns.core.validate_app_id(app_id)?
-    let runtime_pkg = resolve_custom_runtime_package_for_project(target.project_dir, target.platform_name, "run")?
-    let runners = discover_custom_runners(target.project_dir, runtime_pkg)?
+    let cfg = load_custom_config(target.project_dir, target.platform_name, "run", false, Map.new(), target.config_override)?
+    let runtime_pkg = resolve_custom_runtime_package(cfg, target.platform_name)
+    let runners = discover_custom_runners_for_host(
+        target.project_dir,
+        runtime_pkg,
+        .Some(cfg),
+        .Some(target.platform_name.clone()),
+        ns.core.model.HostOs.current(),
+        current_host_arch(),
+    )?
 
     let args: Vec<str> = [
         "--device",
@@ -502,12 +621,21 @@ pub fn open_custom_ide(
     platform_name: str,
 ) needs {
     std.sys.Fs,
+    std.sys.Env,
     ns.core.ports.ConfigLoader,
     ns.core.ports.ProcessRunner,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
-    let runtime_pkg = resolve_custom_runtime_package_for_project(project_dir, platform_name, "open")?
-    let runners = discover_custom_runners(project_dir, runtime_pkg)?
+    let cfg = load_custom_config(project_dir, platform_name, "open", false, Map.new(), .None)?
+    let runtime_pkg = resolve_custom_runtime_package(cfg, platform_name)
+    let runners = discover_custom_runners_for_host(
+        project_dir,
+        runtime_pkg,
+        .Some(cfg),
+        .Some(platform_name.clone()),
+        ns.core.model.HostOs.current(),
+        current_host_arch(),
+    )?
 
     let _ = run_custom_runner_hook(CustomHookSpec {
         project_dir: project_dir.clone(),
@@ -536,13 +664,22 @@ pub fn debug_custom_app(
     opts: CustomDebugOptions,
 ) -> str needs {
     std.sys.Fs,
+    std.sys.Env,
     ns.core.ports.ConfigLoader,
     ns.core.ports.ProcessRunner,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
     let valid_app = ns.core.validate_app_id(app_id)?
-    let runtime_pkg = resolve_custom_runtime_package_for_project(target.project_dir, target.platform_name, "debug")?
-    let runners = discover_custom_runners(target.project_dir, runtime_pkg)?
+    let cfg = load_custom_config(target.project_dir, target.platform_name, "debug", false, Map.new(), target.config_override)?
+    let runtime_pkg = resolve_custom_runtime_package(cfg, target.platform_name)
+    let runners = discover_custom_runners_for_host(
+        target.project_dir,
+        runtime_pkg,
+        .Some(cfg),
+        .Some(target.platform_name.clone()),
+        ns.core.model.HostOs.current(),
+        current_host_arch(),
+    )?
 
     let args: Vec<str> = [
         "--device",

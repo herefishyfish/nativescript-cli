@@ -251,11 +251,26 @@ test "scaffold_security_validation_ignore_scripts_and_escaping" {
 }
 
 test "scaffold_reserved_templates_and_native_files" {
+    assert resolve_template_package("") == "@nativescript/template-hello-world"
+    assert resolve_template_package("default") == "@nativescript/template-hello-world"
+    assert resolve_template_package("tsc") == "@nativescript/template-hello-world-ts"
+    assert resolve_template_package("ts") == "@nativescript/template-hello-world-ts"
     assert resolve_template_package("blank-ts") == "@nativescript/template-blank-ts"
     assert resolve_template_package("ng") == "@nativescript/template-hello-world-ng"
     assert resolve_template_package("vue") == "@nativescript/template-blank-vue"
-    assert resolve_template_package("vision-ts") == "@nativescript/template-blank-vision-ts"
+    assert resolve_template_package("reactjs") == "@nativescript/template-blank-react"
+    assert resolve_template_package("solidjs") == "@nativescript/template-blank-solid"
+    assert resolve_template_package("solidts") == "@nativescript/template-blank-solid-ts"
+    assert resolve_template_package("vision") == "@nativescript/template-hello-world-ts-vision"
+    assert resolve_template_package("vision-ts") == "@nativescript/template-hello-world-ts-vision"
+    assert resolve_template_package("vision-vue") == "@nativescript/template-blank-vue-vision"
+    assert resolve_template_package("vision-ng") == "@nativescript/template-hello-world-ng-vision"
+    assert resolve_template_package("vision-react") == "@nativescript/template-blank-react-vision"
+    assert resolve_template_package("vision-solid") == "@nativescript/template-blank-solid-vision"
+    assert resolve_template_package("vision-svelte") == "@nativescript/template-blank-svelte-vision"
     assert resolve_template_package("my-custom-tpl") == "my-custom-tpl"
+    assert classify_template_flavor("@nativescript/template-hello-world-ts-vision") == ("ts", true)
+    assert classify_template_flavor("@nativescript/template-blank-solid-ts") == ("solid", false)
 
     let cfg = ns.core.config.NativeScriptConfig {
         id: "com.acme.demo",
@@ -539,5 +554,71 @@ test "scaffold_template_tgz_uses_archive_strip_literal_and_blocks_tarslip" {
         assert evil_res.is_err()
         assert !std.sys.Fs.exists("/out/evil.txt")?
         assert !std.sys.Fs.exists("/out/evil-app/safe.txt")?
+    }
+}
+
+test "scaffold_hardening_cmd_metachars_unique_pack_dir_static_id_and_native_containment" {
+    // 1. cmd.exe metacharacters rejected in template specs.
+    assert (try validate_template_spec("foo&calc")).is_err()
+    assert (try validate_template_spec("foo|dir")).is_err()
+    assert (try validate_template_spec("foo;rm")).is_err()
+    assert (try validate_template_spec("%TEMP%")).is_err()
+    assert (try validate_template_spec("foo^bar")).is_err()
+    assert (try validate_template_spec("foo!bar")).is_err()
+    assert (try validate_template_spec("foo<bar>baz")).is_err()
+    assert (try validate_template_spec("foo\nbar")).is_err()
+
+    let bad_id_cfg = ns.core.config.NativeScriptConfig {
+        id: "../evil.escape",
+        app_path: "src",
+        app_resources_path: "App_Resources",
+    }
+    let proc_state = std.sync.Shared.new_mutex(MockDoctorProc {})
+    defer std.sync.Shared.release_mutex(move proc_state)
+    let pm_state = std.sync.Shared.new_mutex(RecordedPkgs {})
+    defer std.sync.Shared.release_mutex(move pm_state)
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Empty,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        ns.core.progress.ProgressSink.Null,
+        StaticScaffoldConfig(bad_id_cfg),
+        RecordingPm(pm_state),
+        DoctorProcMock(proc_state),
+        ScaffoldService.Live,
+    } {
+        // 2. pack_temp_dir produces distinct unique paths when prior dir exists and embeds pid/counter + timestamp.
+        let p1 = pack_temp_dir("/tmp", "app", 12345u64)
+        std.sys.Fs.make_dir_all(p1)?
+        let p2 = pack_temp_dir("/tmp", "app", 12345u64)
+        assert p1 != p2
+        assert p1.contains("12345")
+
+        // 3. substitute_project_identity uses set_static_config_value on TS and JSON configs.
+        std.sys.Fs.make_dir_all("/sub")?
+        std.sys.write_text("/sub/package.json", "{\"name\":\"old\"}\n")?
+        std.sys.write_text(
+            "/sub/nativescript.config.ts",
+            "import { NativeScriptConfig } from '@nativescript/core';\nexport default {\n  // keep comment\n  id: 'org.old.id',\n  appPath: 'src',\n} as NativeScriptConfig;\n",
+        )?
+        substitute_project_identity("/sub", "myapp", "org.acme.my'app")?
+        let patched_ts = std.sys.Fs.read_text("/sub/nativescript.config.ts")?
+        assert patched_ts.contains("id: 'org.acme.my\\'app'")
+        assert patched_ts.contains("// keep comment")
+
+        // 4. add_native_file rejects invalid app_id traversal.
+        assert (try ns.core.ports.ScaffoldService.add_native_file("/app", .Java, "Greeter")).is_err()
+        assert (try ns.core.ports.ScaffoldService.add_native_file("/app", .Kotlin, "Helper")).is_err()
+
+        // 5. NaN / Inf dimensions in image definitions are skipped cleanly without error.
+        let src_img = ns.platforms.images.solid_rgba(8u32, 8u32, ns.platforms.images.Rgba { r: 255, g: 0, b: 0, a: 255 })?
+        let nan_root = std.json.Value.parse(
+            "{\"android\":{\"icons\":[{\"directory\":\"mipmap-mdpi\",\"filename\":\"bad.png\",\"width\":\"NaN\",\"height\":\"Infinity\"}]}}",
+        )?
+        let created: Vec<str> = []
+        process_platform_image_defs(nan_root, "android", "/proj/res", .Icons, src_img, .None, mut created)?
+        assert created.is_empty()
     }
 }

@@ -322,3 +322,43 @@ test "apple_signing_identity_matching_is_anchored_against_substring_false_positi
     let .Some(v) = dev else { assert false; return }
     assert v.sha1 == "3333333333333333333333333333333333333333"
 }
+
+test "apple_plist_doctype_prolog_only_and_podfile_single_line_post_install" {
+    // L2: DOCTYPE with quoted `]>` in DTD subset is stripped cleanly, while `<!DOCTYPE html>` inside CDATA is preserved.
+    let xml_doc = std.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\" [",
+        "  <!ENTITY trick \"]> <plist>\">",
+        "]>",
+        "<plist version=\"1.0\"><dict>",
+        "  <key>HtmlTemplate</key><string><![CDATA[<!DOCTYPE html><html></html>]]></string>",
+        "</dict></plist>",
+    ], "\n")
+    let parsed_opt = parse_plist_xml(xml_doc)
+    assert parsed_opt.is_some()
+    let merged = merge_plist_xml(
+        xml_doc,
+        "<plist version=\"1.0\"><dict><key>Extra</key><string>Ok</string></dict></plist>",
+        .OverlayWins,
+    )?
+    assert merged.contains("&lt;!DOCTYPE html&gt;")
+    assert merged.contains("<key>Extra</key>")
+
+    // L3: Single-line `post_install do |i| ... end` does not swallow following pods.
+    let spec = target_spec(.Ios)?
+    let single_line_plug = std.text.join([
+        "pod 'BeforeSingle'",
+        "post_install do |i| puts i.pods_project.path end # inline comment",
+        "post_install do |j|; puts 'end'; end",
+        "pod 'AfterSingle', '~> 1.0'",
+        "",
+    ], "\n")
+    let out = render_merged_podfile(spec, "SingleApp", .None, [single_line_plug], false)
+    assert out.contains("def ns_post_install_1(i)")
+    assert out.contains("puts i.pods_project.path")
+    assert out.contains("def ns_post_install_2(j)")
+    assert out.contains("puts 'end'")
+    let target_idx = (try out.find("target 'SingleApp' do")).ok() ?? 999999
+    let after_idx = (try out.find("pod 'AfterSingle', '~> 1.0'")).ok() ?? 0
+    assert after_idx > target_idx
+}

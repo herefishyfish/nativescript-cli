@@ -491,3 +491,122 @@ test "apple_merge_plist_app_wins_preserves_app_keys_and_merge_xcconfig_preserves
     let xc2 = merge_xcconfig(xc1, [plugin_xc])
     assert xc2 == xc1
 }
+
+test "custom_platform_host_runner_maps_extensionless_and_non_windows_exe_skip" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        // 1. package.json `nativescript.runners` + object-map `buildBinary` across macOS-arm64 / macOS / Linux / Windows.
+        std.sys.Fs.make_dir_all("/proj/node_modules/@acme/ns-desktop/bin")?
+        std.sys.Fs.make_dir_all("/proj/node_modules/@acme/ns-desktop/scripts")?
+        std.sys.write_text(
+            "/proj/node_modules/@acme/ns-desktop/package.json",
+            "{\"name\":\"@acme/ns-desktop\",\"nativescript\":{\"runners\":{\"macos-arm64\":\"bin/runner-mac-arm64\",\"macos\":\"bin/runner-mac\",\"linux\":\"bin/runner-linux\",\"windows\":\"bin/runner-win.exe\",\"default\":\"bin/runner-default\"},\"buildBinary\":{\"macos\":\"bin/build-mac\",\"linux\":\"bin/build-linux\",\"windows\":\"bin/build-win.exe\"}}}",
+        )?
+        std.sys.write_text("/proj/node_modules/@acme/ns-desktop/bin/runner-mac-arm64", "BIN")?
+        std.sys.write_text("/proj/node_modules/@acme/ns-desktop/bin/runner-mac", "BIN")?
+        std.sys.write_text("/proj/node_modules/@acme/ns-desktop/bin/runner-linux", "BIN")?
+        std.sys.write_text("/proj/node_modules/@acme/ns-desktop/bin/runner-win.exe", "BIN")?
+        std.sys.write_text("/proj/node_modules/@acme/ns-desktop/bin/runner-default", "BIN")?
+        std.sys.write_text("/proj/node_modules/@acme/ns-desktop/bin/build-mac", "BIN")?
+        std.sys.write_text("/proj/node_modules/@acme/ns-desktop/bin/build-linux", "BIN")?
+        std.sys.write_text("/proj/node_modules/@acme/ns-desktop/bin/build-win.exe", "BIN")?
+
+        let mac_arm = ns.platforms.custom_platform.discover_custom_runners_for_host(
+            "/proj", "@acme/ns-desktop", .None, .None, .MacOs, "arm64",
+        )?
+        assert mac_arm.runner_binary.map { move p => ns.fs.normalize_slashes(p) }
+            == .Some("/proj/node_modules/@acme/ns-desktop/bin/runner-mac-arm64")
+        assert mac_arm.build_binary.map { move p => ns.fs.normalize_slashes(p) }
+            == .Some("/proj/node_modules/@acme/ns-desktop/bin/build-mac")
+
+        let mac_x64 = ns.platforms.custom_platform.discover_custom_runners_for_host(
+            "/proj", "@acme/ns-desktop", .None, .None, .MacOs, "x86_64",
+        )?
+        assert mac_x64.runner_binary.map { move p => ns.fs.normalize_slashes(p) }
+            == .Some("/proj/node_modules/@acme/ns-desktop/bin/runner-mac")
+
+        let lin = ns.platforms.custom_platform.discover_custom_runners_for_host(
+            "/proj", "@acme/ns-desktop", .None, .None, .Linux, "x86_64",
+        )?
+        assert lin.runner_binary.map { move p => ns.fs.normalize_slashes(p) }
+            == .Some("/proj/node_modules/@acme/ns-desktop/bin/runner-linux")
+        assert lin.build_binary.map { move p => ns.fs.normalize_slashes(p) }
+            == .Some("/proj/node_modules/@acme/ns-desktop/bin/build-linux")
+
+        let win = ns.platforms.custom_platform.discover_custom_runners_for_host(
+            "/proj", "@acme/ns-desktop", .None, .None, .Windows, "AMD64",
+        )?
+        assert win.runner_binary.map { move p => ns.fs.normalize_slashes(p) }
+            == .Some("/proj/node_modules/@acme/ns-desktop/bin/runner-win.exe")
+        assert win.build_binary.map { move p => ns.fs.normalize_slashes(p) }
+            == .Some("/proj/node_modules/@acme/ns-desktop/bin/build-win.exe")
+
+        // 2. Single extensionless runnerBinary prefers `.exe` on Windows and extensionless on Linux/macOS.
+        std.sys.Fs.make_dir_all("/extproj/node_modules/@acme/ns-ext/bin")?
+        std.sys.write_text(
+            "/extproj/node_modules/@acme/ns-ext/package.json",
+            "{\"name\":\"@acme/ns-ext\",\"nativescript\":{\"runnerBinary\":\"bin/my-runner\"}}",
+        )?
+        std.sys.write_text("/extproj/node_modules/@acme/ns-ext/bin/my-runner", "ELF")?
+        std.sys.write_text("/extproj/node_modules/@acme/ns-ext/bin/my-runner.exe", "PE")?
+
+        let ext_win = ns.platforms.custom_platform.discover_custom_runners_for_host(
+            "/extproj", "@acme/ns-ext", .None, .None, .Windows, "AMD64",
+        )?
+        assert ext_win.runner_binary.map { move p => ns.fs.normalize_slashes(p) }
+            == .Some("/extproj/node_modules/@acme/ns-ext/bin/my-runner.exe")
+
+        let ext_lin = ns.platforms.custom_platform.discover_custom_runners_for_host(
+            "/extproj", "@acme/ns-ext", .None, .None, .Linux, "x86_64",
+        )?
+        assert ext_lin.runner_binary.map { move p => ns.fs.normalize_slashes(p) }
+            == .Some("/extproj/node_modules/@acme/ns-ext/bin/my-runner")
+
+        // 3. Explicit `.exe` binary is skipped on macOS/Linux so fallback `scripts/run.js` is used cleanly.
+        std.sys.Fs.make_dir_all("/winonly/node_modules/@acme/ns-win/bin")?
+        std.sys.Fs.make_dir_all("/winonly/node_modules/@acme/ns-win/scripts")?
+        std.sys.write_text(
+            "/winonly/node_modules/@acme/ns-win/package.json",
+            "{\"name\":\"@acme/ns-win\",\"nativescript\":{\"runnerBinary\":\"bin/only-win.exe\"}}",
+        )?
+        std.sys.write_text("/winonly/node_modules/@acme/ns-win/bin/only-win.exe", "PE")?
+        std.sys.write_text("/winonly/node_modules/@acme/ns-win/scripts/run.js", "console.log('fb')")?
+
+        let skip_mac = ns.platforms.custom_platform.discover_custom_runners_for_host(
+            "/winonly", "@acme/ns-win", .None, .None, .MacOs, "arm64",
+        )?
+        assert skip_mac.runner_binary.is_none()
+        assert skip_mac.run_script.is_some()
+
+        let skip_lin = ns.platforms.custom_platform.discover_custom_runners_for_host(
+            "/winonly", "@acme/ns-win", .None, .None, .Linux, "x86_64",
+        )?
+        assert skip_lin.runner_binary.is_none()
+        assert skip_lin.run_script.is_some()
+
+        let keep_win = ns.platforms.custom_platform.discover_custom_runners_for_host(
+            "/winonly", "@acme/ns-win", .None, .None, .Windows, "AMD64",
+        )?
+        assert keep_win.runner_binary.map { move p => ns.fs.normalize_slashes(p) }
+            == .Some("/winonly/node_modules/@acme/ns-win/bin/only-win.exe")
+
+        // 4. `<custom_platform>.runners` in `nativescript.config.*` overrides package default & enforces containment.
+        std.sys.Fs.make_dir_all("/proj/tools")?
+        std.sys.write_text("/proj/tools/custom-mac", "BIN")?
+        let blocks: Map<str, str> = Map.new()
+        blocks.insert("desktop", "{\"runtimePackageName\":\"@acme/ns-desktop\",\"runners\":{\"macos\":\"tools/custom-mac\"}}")
+        let cfg = ns.core.config.NativeScriptConfig { custom_blocks_raw_json: blocks }
+        let cfg_mac = ns.platforms.custom_platform.discover_custom_runners_for_host(
+            "/proj", "@acme/ns-desktop", .Some(cfg), .Some("desktop"), .MacOs, "arm64",
+        )?
+        assert cfg_mac.runner_binary.map { move p => ns.fs.normalize_slashes(p) }
+            == .Some("/proj/tools/custom-mac")
+
+        // Containment still fails closed for `.exe` traversal even on Linux.
+        let evil_blocks: Map<str, str> = Map.new()
+        evil_blocks.insert("desktop", "{\"runner\":\"../../evil.exe\"}")
+        let evil_cfg = ns.core.config.NativeScriptConfig { custom_blocks_raw_json: evil_blocks }
+        assert (try ns.platforms.custom_platform.discover_custom_runners_for_host(
+            "/proj", "@acme/ns-desktop", .Some(evil_cfg), .Some("desktop"), .Linux, "x86_64",
+        )).is_err()
+    }
+}

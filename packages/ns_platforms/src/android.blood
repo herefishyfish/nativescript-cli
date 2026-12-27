@@ -36,18 +36,7 @@ pub fn prune_android_values_v_dirs(
         }
         let ver_v: view str = entry.name[8..]
         let ver_str = ver_v.to_owned()
-        if ver_str.is_empty() {
-            continue
-        }
-        let all_digits = for i in 0..ver_str.len() {
-            let c = ver_str.byte(i)
-            if c < '0' || c > '9' {
-                break false
-            }
-        } else {
-            true
-        }
-        if !all_digits {
+        if !ns.core.is_ascii_digits(ver_str) {
             continue
         }
         let api_opt: Option<u64> = try {
@@ -191,7 +180,7 @@ pub fn prepare(
             env: req.env_vars.clone(),
             project_dir: req.project_dir.clone(),
         },
-        .None,
+        req.config_override,
     )?
 
     let android_dir = ns.platforms.driver.resolve_platform_dir(req.project_dir, cfg.build_path, "android")?
@@ -359,7 +348,7 @@ pub fn build(
             env: req.env_vars.clone(),
             project_dir: req.project_dir.clone(),
         },
-        .None,
+        req.config_override,
     )?
 
     let android_dir = ns.platforms.driver.resolve_platform_dir(req.project_dir, cfg.build_path, "android")?

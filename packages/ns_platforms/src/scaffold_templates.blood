@@ -5,40 +5,65 @@ pub fn resolve_template_package(raw: str) -> str {
     let trimmed = raw.trim()
     let low = std.text.ascii_lower_str(trimmed)
     match low {
-        "" | "hello-world" | "js" | "javascript" => "@nativescript/template-hello-world"
-        "hello-world-ts" | "ts" | "typescript" => "@nativescript/template-hello-world-ts"
+        "" | "default" | "hello-world" | "js" | "javascript" => "@nativescript/template-hello-world"
+        "hello-world-ts" | "ts" | "tsc" | "typescript" => "@nativescript/template-hello-world-ts"
         "hello-world-ng" | "ng" | "angular" => "@nativescript/template-hello-world-ng"
         "blank" => "@nativescript/template-blank"
         "blank-ts" => "@nativescript/template-blank-ts"
         "blank-ng" => "@nativescript/template-blank-ng"
         "blank-vue" | "vue" | "vue-ts" => "@nativescript/template-blank-vue"
-        "blank-react" | "react" | "react-ts" => "@nativescript/template-blank-react"
+        "blank-react" | "react" | "reactjs" | "react-ts" => "@nativescript/template-blank-react"
         "blank-svelte" | "svelte" | "svelte-ts" => "@nativescript/template-blank-svelte"
-        "blank-solid" | "solid" | "solid-ts" => "@nativescript/template-blank-solid"
+        "blank-solid" | "solid" | "solidjs" => "@nativescript/template-blank-solid"
+        "blank-solid-ts" | "solid-ts" | "solidts" => "@nativescript/template-blank-solid-ts"
         "drawer-navigation" => "@nativescript/template-drawer-navigation"
         "drawer-navigation-ts" => "@nativescript/template-drawer-navigation-ts"
         "drawer-navigation-ng" => "@nativescript/template-drawer-navigation-ng"
         "tab-navigation" => "@nativescript/template-tab-navigation"
         "tab-navigation-ts" => "@nativescript/template-tab-navigation-ts"
         "tab-navigation-ng" => "@nativescript/template-tab-navigation-ng"
-        "vision" => "@nativescript/template-blank-vision"
-        "vision-ts" => "@nativescript/template-blank-vision-ts"
-        "vision-ng" => "@nativescript/template-blank-vision-ng"
-        "vision-vue" => "@nativescript/template-blank-vision-vue"
-        "vision-react" => "@nativescript/template-blank-vision-react"
-        "vision-svelte" => "@nativescript/template-blank-vision-svelte"
-        "vision-solid" => "@nativescript/template-blank-vision-solid"
+        "vision" | "vision-ts" => "@nativescript/template-hello-world-ts-vision"
+        "vision-vue" => "@nativescript/template-blank-vue-vision"
+        "vision-ng" => "@nativescript/template-hello-world-ng-vision"
+        "vision-react" => "@nativescript/template-blank-react-vision"
+        "vision-solid" => "@nativescript/template-blank-solid-vision"
+        "vision-svelte" => "@nativescript/template-blank-svelte-vision"
         _ => trimmed
     }
 }
 
+priv fn has_cmd_metachar(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&'
+            || c == '|'
+            || c == ';'
+            || c == '%'
+            || c == '!'
+            || c == '^'
+            || c == '<'
+            || c == '>'
+            || c == '\r'
+            || c == '\n'
+        {
+            return true
+        }
+    }
+    false
+}
+
 /// Validates a `--template` argument before passing it to `npm pack`, rejecting values
-/// starting with `-` to prevent CLI flag injection.
+/// starting with `-` or containing Windows `cmd.exe` metacharacters.
 priv fn validate_template_spec(raw: str) -> str fails { ns.core.error.CliError } {
     let trimmed = raw.trim()
     if trimmed.starts_with("-") {
         fail ns.core.error.usage(
             "Invalid --template value '$trimmed'; template name or path must not start with '-'.",
+        )
+    }
+    if has_cmd_metachar(trimmed) {
+        fail ns.core.error.usage(
+            "Invalid --template value '$trimmed'; shell metacharacters are not allowed.",
         )
     }
     trimmed
@@ -118,17 +143,16 @@ priv fn is_tarball_path(p: str) -> bool {
     low.ends_with(".tgz") || low.ends_with(".tar.gz")
 }
 
-priv fn pack_temp_dir(base_dir: str, tag: str, stamp_ms: u64) -> str needs { std.sys.Env } {
-    let root = if std.sys.Env.var("TEMP") is .Some(t) && !t.trim().is_empty() {
-        t.trim()
-    } else if std.sys.Env.var("TMPDIR") is .Some(t) && !t.trim().is_empty() {
-        t.trim()
-    } else if std.sys.Env.var("TMP") is .Some(t) && !t.trim().is_empty() {
-        t.trim()
-    } else {
-        base_dir.clone()
+priv fn pack_temp_dir(base_dir: str, tag: str, stamp_ms: u64) -> str needs { std.sys.Fs, std.sys.Env } {
+    let root = ns.fs.non_empty_env_any(["TEMP", "TMPDIR", "TMP"]) ?? base_dir.clone()
+    let seed = std.sys.Fs.temp_seed("ns-pack")
+    for attempt in 0u64..64u64 {
+        let cand = ns.fs.join_path(root, ".ns-pack-$tag-${seed.0}-${seed.1 + attempt}-$stamp_ms")
+        if !ns.fs.path_exists(cand) {
+            return cand
+        }
     }
-    ns.fs.join_path(root, ".ns-pack-$tag-$stamp_ms")
+    ns.fs.join_path(root, ".ns-pack-$tag-${seed.0}-${seed.1}-$stamp_ms")
 }
 
 priv fn find_first_tgz(dir: str) -> Option<str> needs { std.sys.Fs } {
@@ -171,29 +195,10 @@ priv fn replace_json_name_field(raw: str, new_name: str) -> Option<str> {
     }
 }
 
-priv fn replace_ns_config_id(src: str, escaped_app_id: str) -> str {
-    let lines = src.split("\n")
-    let out: Vec<str> = []
-    let replaced = false
-    for line in lines {
-        let trim = line.trim()
-        if !replaced && (trim.starts_with("id:") || trim.starts_with("'id':") || trim.starts_with("\"id\":")) {
-            let lead = line.len() - line.trim_start().len()
-            let prefix: view str = line[0..lead]
-            let comma = if trim.ends_with(",") { "," } else { "" }
-            out.push("${prefix.to_owned()}id: '$escaped_app_id'$comma")
-            replaced = true
-        } else {
-            out.push(line.clone())
-        }
-    }
-    if replaced { std.text.join(out, "\n") } else { src.clone() }
-}
-
 priv fn substitute_project_identity(
     project_dir: str,
     safe_name: str,
-    escaped_app_id: str,
+    app_id: str,
 ) needs { std.sys.Fs } fails { ns.core.error.CliError } {
     let pkg_path = ns.fs.join_path(project_dir, "package.json")
     if ns.fs.read_text_opt(pkg_path) is .Some(raw_pkg) {
@@ -201,11 +206,20 @@ priv fn substitute_project_identity(
             ns.fs.write_text_atomic(pkg_path, updated)?
         }
     }
-    let cfg_path = ns.fs.join_path(project_dir, "nativescript.config.ts")
-    if ns.fs.read_text_opt(cfg_path) is .Some(raw_cfg) {
-        let updated = replace_ns_config_id(raw_cfg, escaped_app_id)
-        if updated != raw_cfg {
-            ns.fs.write_text_atomic(cfg_path, updated)?
+    let cfg_candidates: Vec<(str, bool)> = [
+        ("nativescript.config.ts", false),
+        ("nativescript.config.js", false),
+        ("nativescript.config.json", true),
+    ]
+    for pair in cfg_candidates {
+        let cfg_path = ns.fs.join_path(project_dir, pair.0)
+        if ns.fs.read_text_opt(cfg_path) is .Some(raw_cfg) {
+            if (try ns.core.config.set_static_config_value(raw_cfg, "id", app_id, pair.1)).ok() is .Some(.Patched(updated)) {
+                if updated != raw_cfg {
+                    ns.fs.write_text_atomic(cfg_path, updated)?
+                }
+            }
+            break
         }
     }
 }
@@ -222,13 +236,16 @@ priv fn try_fetch_and_extract_npm_tarball(
     spec: TarballFetchSpec,
 ) -> bool needs { std.sys.Fs, std.sys.Env, ns.core.ports.ProcessRunner, ns.core.progress.ProgressSink } {
     let pkg = spec.pkg_spec.trim()
-    if pkg.is_empty() || pkg.starts_with("-") {
+    if pkg.is_empty() || pkg.starts_with("-") || has_cmd_metachar(pkg) {
         return false
     }
     let .Some(npm_exe) = ns.core.ports.ProcessRunner.which("npm") else {
         return false
     }
     let tmp_dir = pack_temp_dir(spec.base_dir, spec.tag, spec.stamp_ms)
+    if has_cmd_metachar(tmp_dir) {
+        return false
+    }
     if (try ns.fs.ensure_dir(tmp_dir)).is_err() {
         return false
     }
@@ -274,7 +291,7 @@ priv fn classify_template_flavor(template_pkg: str) -> (str, bool) {
         "svelte"
     } else if low.ends_with("-solid") || low.contains("-solid-") || low == "solid" {
         "solid"
-    } else if low.ends_with("-ts") || low.contains("-typescript") {
+    } else if low.ends_with("-ts") || low.contains("-ts-") || low.contains("-typescript") {
         "ts"
     } else {
         "js"

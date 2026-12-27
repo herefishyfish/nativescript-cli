@@ -42,30 +42,7 @@ pub fn parse_manifest_package(xml_text: str) -> Option<str> {
 
 /// Converts an npm plugin name into a Gradle-safe AAR base name (e.g. `@nativescript/core` -> `nativescript-core`).
 pub fn sanitize_aar_name(pkg_name: str) -> str {
-    let out = std.bytes.Bytes.new()
-    let prev_dash = true
-    for i in 0..pkg_name.len() {
-        let c = pkg_name.byte(i)
-        let is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-        if is_alnum {
-            out.push_byte(c)
-            prev_dash = false
-        } else if c == '_' {
-            out.push_byte('_')
-            prev_dash = false
-        } else if !prev_dash {
-            out.push_byte('-')
-            prev_dash = true
-        }
-    }
-    let s = out.to_str() ?? "plugin"
-    let trimmed = if s.ends_with("-") && s.len() > 1 {
-        let v: view str = s[0..(s.len() - 1)]
-        v.to_owned()
-    } else {
-        s
-    }
-    if trimmed.is_empty() { "plugin" } else { trimmed }
+    ns.core.sanitize_plugin_slug(pkg_name)
 }
 
 priv fn capitalize_first(s: str) -> str {
@@ -292,6 +269,62 @@ priv fn find_prebuilt_aar_in_dir(dir: str, preferred_name: str) -> Option<str> n
     .None
 }
 
+priv struct AarStageSpec {
+    pub gp_src: str
+    pub plugin_dir: str
+    pub work_dir: str
+    pub dest_dir: str
+    pub build_stage: str
+    pub gradle_path: Option<str> = .None
+    pub gradle_args: Option<str> = .None
+}
+
+priv fn run_plugin_aar_stage(
+    spec: AarStageSpec,
+) -> str needs {
+    std.sys.Fs,
+    ns.core.ports.ProcessRunner,
+} fails { ns.core.error.CliError } {
+    let _ = ns.fs.copy_dir_recursive(spec.gp_src, spec.build_stage)?
+
+    let gradle_exe = resolve_gradle_executable(spec.build_stage, spec.gradle_path)
+    let args: Vec<str> = ["assembleRelease", "-PpluginDir=${spec.work_dir}"]
+    if spec.gradle_args is .Some(extra) && !extra.trim().is_empty() {
+        for tok in ns.platforms.assets.split_shell_args(extra) {
+            args.push(tok.clone())
+        }
+    }
+
+    let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
+        program: gradle_exe,
+        args,
+        cwd: .Some(spec.build_stage.clone()),
+        stream_tag: .Some("gradle-plugin"),
+    })?
+    if code != 0 {
+        fail ns.core.error.CliError.new(
+            .PluginError,
+            "NS_PLUGIN_AAR_FAILED",
+            "Plugin AAR Gradle build failed with exit code $code",
+        )
+    }
+
+    let pkg_name = ns.fs.read_package_name(ns.fs.join_path(spec.plugin_dir, "package.json"))
+        ?? ns.fs.file_basename(spec.plugin_dir)
+    let aar_name = sanitize_aar_name(pkg_name)
+    let built_aar = ns.fs.join_path(spec.build_stage, "build/outputs/aar/app-release.aar")
+    if !ns.fs.is_file(built_aar) {
+        fail ns.core.error.CliError.new(
+            .PluginError,
+            "NS_PLUGIN_AAR_MISSING",
+            "Plugin AAR Gradle build completed without producing expected output: $built_aar",
+        )
+    }
+    let dest_aar = ns.fs.join_path(spec.dest_dir, "$aar_name.aar")
+    ns.fs.copy_file_ensured(built_aar, dest_aar)?
+    dest_aar
+}
+
 pub fn build_plugin_aar_into(
     plugin_dir: str,
     dest_dir_override: Option<str>,
@@ -323,41 +356,27 @@ pub fn build_plugin_aar_into(
         _ => work_dir.clone()
     }
     let build_stage = ns.fs.join_path(dest_dir, ".ns-aar-build")
-    let _ = ns.fs.copy_dir_recursive(gp_src, build_stage)?
-
-    let gradle_exe = resolve_gradle_executable(build_stage, gradle_path)
-    let args: Vec<str> = ["assembleRelease", "-PpluginDir=$work_dir"]
-    if gradle_args is .Some(extra) && !extra.trim().is_empty() {
-        for tok in ns.platforms.assets.split_shell_args(extra) {
-            args.push(tok.clone())
+    let res = try run_plugin_aar_stage(AarStageSpec {
+        gp_src,
+        plugin_dir: plugin_dir.clone(),
+        work_dir,
+        dest_dir,
+        build_stage: build_stage.clone(),
+        gradle_path: gradle_path.clone(),
+        gradle_args: gradle_args.clone(),
+    })
+    let _ = (try ns.fs.remove_tree_if_exists(build_stage)).ok()
+    let elapsed = ns.fs.now_ms() - start_ms
+    match res {
+        .Ok(dest_aar) => {
+            ns.core.progress.ProgressSink.emit(.StageDone { stage: "plugin-aar", elapsed_ms: elapsed, ok: true })
+            dest_aar
+        }
+        .Err(err) => {
+            ns.core.progress.ProgressSink.emit(.StageDone { stage: "plugin-aar", elapsed_ms: elapsed, ok: false })
+            fail err
         }
     }
-
-    let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
-        program: gradle_exe,
-        args,
-        cwd: .Some(build_stage.clone()),
-        stream_tag: .Some("gradle-plugin"),
-    })?
-    let elapsed = ns.fs.now_ms() - start_ms
-    ns.core.progress.ProgressSink.emit(.StageDone { stage: "plugin-aar", elapsed_ms: elapsed, ok: code == 0 })
-    if code != 0 {
-        fail ns.core.error.CliError.new(
-            .PluginError,
-            "NS_PLUGIN_AAR_FAILED",
-            "Plugin AAR Gradle build failed with exit code $code",
-        )
-    }
-
-    let pkg_name = ns.fs.read_package_name(ns.fs.join_path(plugin_dir, "package.json"))
-        ?? ns.fs.file_basename(plugin_dir)
-    let aar_name = sanitize_aar_name(pkg_name)
-    let built_aar = ns.fs.join_path(build_stage, "build/outputs/aar/app-release.aar")
-    let dest_aar = ns.fs.join_path(dest_dir, "$aar_name.aar")
-    if ns.fs.is_file(built_aar) {
-        ns.fs.copy_file_ensured(built_aar, dest_aar)?
-    }
-    dest_aar
 }
 
 /// Resolves or builds a real existing plugin `.aar`. Never fabricates a nonexistent `.aar` path:
@@ -405,9 +424,14 @@ pub fn stage_plugin_aar(
         } || ns.fs.embedded_asset_exists(ns.fs.ASSET_GRADLE_PLUGIN_DIR)
         if has_gradle_plugin {
             let target_override: Option<str> = if build_in_platforms { .Some(out_dir) } else { .None }
-            let built = build_plugin_aar_into(plugin.package_dir, target_override, .None, .None)?
-            if ns.fs.is_file(built) {
-                return (aar_name, .Some(built))
+            match try build_plugin_aar_into(plugin.package_dir, target_override, .None, .None) {
+                .Ok(built) => {
+                    if ns.fs.is_file(built) {
+                        return (aar_name, .Some(built.clone()))
+                    }
+                }
+                .Err(err) if err.code == "NS_PLUGIN_AAR_MISSING" => {}
+                .Err(err) => fail err
             }
         }
     }

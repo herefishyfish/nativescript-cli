@@ -87,6 +87,30 @@ pub fn render_podfile(
     render_merged_podfile(spec, project_name, .None, plugin_podfile_snippets, override_pods)
 }
 
+priv fn resolve_xcode_target(platform_dir: str, project_name: str) -> (bool, str) needs { std.sys.Fs } {
+    let ws = ns.fs.join_path(platform_dir, "$project_name.xcworkspace")
+    if ns.fs.path_exists(ws) {
+        (true, ws)
+    } else {
+        (false, ns.fs.join_path(platform_dir, "$project_name.xcodeproj"))
+    }
+}
+
+priv fn push_xcode_target_args(
+    mut args: Vec<str>,
+    platform_dir: str,
+    project_name: str,
+    use_workspace: bool,
+) {
+    if use_workspace {
+        args.push("-workspace")
+        args.push(ns.fs.join_path(platform_dir, "$project_name.xcworkspace"))
+    } else {
+        args.push("-project")
+        args.push(ns.fs.join_path(platform_dir, "$project_name.xcodeproj"))
+    }
+}
+
 /// Builds the `xcodebuild` argument list for Apple TypeScript declarations generation.
 pub fn build_typings_xcodebuild_args(
     spec: AppleTargetSpec,
@@ -96,13 +120,7 @@ pub fn build_typings_xcodebuild_args(
     out_dir: str,
 ) -> Vec<str> {
     let args: Vec<str> = []
-    if use_workspace {
-        args.push("-workspace")
-        args.push(ns.fs.join_path(platform_dir, "$project_name.xcworkspace"))
-    } else {
-        args.push("-project")
-        args.push(ns.fs.join_path(platform_dir, "$project_name.xcodeproj"))
-    }
+    push_xcode_target_args(mut args, platform_dir, project_name, use_workspace)
     args.push("-scheme")
     args.push(project_name.clone())
     args.push("-sdk")
@@ -169,13 +187,7 @@ pub fn build_xcodebuild_args(
     use_workspace: bool,
 ) -> Vec<str> {
     let args: Vec<str> = []
-    if use_workspace {
-        args.push("-workspace")
-        args.push(ns.fs.join_path(platform_dir, "$project_name.xcworkspace"))
-    } else {
-        args.push("-project")
-        args.push(ns.fs.join_path(platform_dir, "$project_name.xcodeproj"))
-    }
+    push_xcode_target_args(mut args, platform_dir, project_name, use_workspace)
 
     args.push("-scheme")
     args.push(project_name.clone())
@@ -341,7 +353,7 @@ pub fn prepare(
             env: req.env_vars.clone(),
             project_dir: req.project_dir.clone(),
         },
-        .None,
+        req.config_override,
     )?
 
     let plat_dir = ns.platforms.driver.resolve_platform_dir(req.project_dir, cfg.build_path, spec.platform_dir_name)?
@@ -418,14 +430,9 @@ pub fn prepare(
             std.json.format_pretty(spm_manifest) ?? spm_manifest,
         )?
         let spm_args: Vec<str> = []
-        let ws_path = ns.fs.join_path(plat_dir, "$proj_name.xcworkspace")
-        let proj_path = ns.fs.join_path(plat_dir, "$proj_name.xcodeproj")
-        if ns.fs.path_exists(ws_path) {
-            spm_args.push("-workspace")
-            spm_args.push(ws_path)
-        } else if ns.fs.path_exists(proj_path) {
-            spm_args.push("-project")
-            spm_args.push(proj_path)
+        let (use_ws, target_path) = resolve_xcode_target(plat_dir, proj_name)
+        if use_ws || ns.fs.path_exists(target_path) {
+            push_xcode_target_args(mut spm_args, plat_dir, proj_name, use_ws)
         }
         spm_args.push("-resolvePackageDependencies")
         let spm_code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
@@ -475,7 +482,7 @@ pub fn build(
             env: req.env_vars.clone(),
             project_dir: req.project_dir.clone(),
         },
-        .None,
+        req.config_override,
     )?
 
     let plat_dir = ns.platforms.driver.resolve_platform_dir(req.project_dir, cfg.build_path, spec.platform_dir_name)?
@@ -488,7 +495,7 @@ pub fn build(
     }
 
     let proj_name = resolve_apple_project_name(cfg, req.project_dir)
-    let use_workspace = ns.fs.path_exists(ns.fs.join_path(plat_dir, "$proj_name.xcworkspace"))
+    let (use_workspace, _) = resolve_xcode_target(plat_dir, proj_name)
     let args = build_xcodebuild_args(req, spec, proj_name, plat_dir, use_workspace)
 
     let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
@@ -592,12 +599,7 @@ pub fn open_ide(
     )?
     let plat_dir = ns.platforms.driver.resolve_platform_dir(project_dir, cfg.build_path, spec.platform_dir_name)?
     let proj_name = resolve_apple_project_name(cfg, project_dir)
-    let workspace = ns.fs.join_path(plat_dir, "$proj_name.xcworkspace")
-    let target = if ns.fs.path_exists(workspace) {
-        workspace
-    } else {
-        ns.fs.join_path(plat_dir, "$proj_name.xcodeproj")
-    }
+    let (_, target) = resolve_xcode_target(plat_dir, proj_name)
     let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
         program: "open",
         args: [target.clone()],
@@ -642,7 +644,7 @@ pub fn generate_typings(
     }
     ns.fs.ensure_dir(out_dir)?
 
-    let use_workspace = ns.fs.path_exists(ns.fs.join_path(plat_dir, "$proj_name.xcworkspace"))
+    let (use_workspace, _) = resolve_xcode_target(plat_dir, proj_name)
     let args = build_typings_xcodebuild_args(spec, proj_name, plat_dir, use_workspace, out_dir)
 
     let env: Map<str, str> = Map.new()

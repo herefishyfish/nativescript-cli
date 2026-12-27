@@ -637,3 +637,92 @@ test "android_prune_values_v_dirs_and_bundletool_args_and_execution" {
         }
     }
 }
+
+priv layer AarBuildMockProc(exit_code: i32, produce_aar: bool): ns.core.ports.ProcessRunner needs { std.sys.Fs } {
+    fn run(_spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "", stderr: "" }
+    }
+    fn run_status(_spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "", stderr: "" }
+    }
+    fn run_streaming(spec: ns.core.ports.ProcessSpec) -> i32 fails { ns.core.error.CliError } {
+        if produce_aar {
+            if spec.cwd is .Some(stage_dir) {
+                ns.fs.write_text_atomic(ns.fs.join_path(stage_dir, "build/outputs/aar/app-release.aar"), "AAR_DATA")?
+            }
+        }
+        exit_code
+    }
+    fn which(program: str) -> Option<str> { .Some(program.clone()) }
+}
+
+test "android_build_plugin_aar_fails_when_output_missing_and_always_cleans_stage" {
+    let env_map = std.sys.EnvMap.empty().set("NS_CLI_ASSETS_DIR", "/assets")?
+
+    // 1. Gradle exits 0 without producing app-release.aar -> fails with NS_PLUGIN_AAR_MISSING and cleans .ns-aar-build.
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(env_map.clone()),
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        ns.core.progress.ProgressSink.Null,
+        AarBuildMockProc(0, false),
+    } {
+        std.sys.Fs.make_dir_all("/assets/vendor/gradle-plugin")?
+        std.sys.write_text("/assets/vendor/gradle-plugin/build.gradle", "// gradle")?
+        std.sys.Fs.make_dir_all("/plug/platforms/android/res")?
+        std.sys.write_text("/plug/package.json", "{\"name\":\"@acme/my-plugin\"}")?
+
+        let missing_res = try build_plugin_aar_into("/plug", .Some("/out"), .None, .None)
+        assert missing_res.is_err()
+        match missing_res {
+            .Err(err) => assert err.kind == .PluginError && err.code == "NS_PLUGIN_AAR_MISSING"
+            .Ok(_) => assert false
+        }
+        assert !std.sys.Fs.exists("/out/.ns-aar-build")?
+        assert !std.sys.Fs.exists("/out/acme-my-plugin.aar")?
+    }
+
+    // 2. Gradle exits non-zero -> fails with NS_PLUGIN_AAR_FAILED and cleans .ns-aar-build.
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(env_map.clone()),
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        ns.core.progress.ProgressSink.Null,
+        AarBuildMockProc(1, false),
+    } {
+        std.sys.Fs.make_dir_all("/assets/vendor/gradle-plugin")?
+        std.sys.write_text("/assets/vendor/gradle-plugin/build.gradle", "// gradle")?
+        std.sys.Fs.make_dir_all("/plug/platforms/android/res")?
+        std.sys.write_text("/plug/package.json", "{\"name\":\"@acme/my-plugin\"}")?
+
+        let fail_res = try build_plugin_aar_into("/plug", .Some("/out"), .None, .None)
+        assert fail_res.is_err()
+        match fail_res {
+            .Err(err) => assert err.kind == .PluginError && err.code == "NS_PLUGIN_AAR_FAILED"
+            .Ok(_) => assert false
+        }
+        assert !std.sys.Fs.exists("/out/.ns-aar-build")?
+    }
+
+    // 3. Gradle produces app-release.aar -> copies to dest_aar and cleans .ns-aar-build.
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move env_map),
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        ns.core.progress.ProgressSink.Null,
+        AarBuildMockProc(0, true),
+    } {
+        std.sys.Fs.make_dir_all("/assets/vendor/gradle-plugin")?
+        std.sys.write_text("/assets/vendor/gradle-plugin/build.gradle", "// gradle")?
+        std.sys.Fs.make_dir_all("/plug/platforms/android/res")?
+        std.sys.write_text("/plug/package.json", "{\"name\":\"@acme/my-plugin\"}")?
+
+        let ok_path = build_plugin_aar_into("/plug", .Some("/out"), .None, .None)?
+        assert ns.fs.normalize_slashes(ok_path) == "/out/acme-my-plugin.aar"
+        assert std.sys.Fs.read_text("/out/acme-my-plugin.aar")? == "AAR_DATA"
+        assert !std.sys.Fs.exists("/out/.ns-aar-build")?
+    }
+}

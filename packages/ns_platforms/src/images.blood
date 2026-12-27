@@ -1,7 +1,6 @@
 namespace ns.platforms.images
 
 pub const MAX_PNG_PIXELS: u64 = 67_108_864
-pub const MAX_CANVAS_PIXELS: u64 = MAX_PNG_PIXELS
 
 @derive(Copy, Eq, Show)
 pub struct Rgba {
@@ -63,18 +62,22 @@ priv fn parse_hex_pair(s: str, at: u64) -> Option<u8> {
     .Some((hi << 4) | lo)
 }
 
+priv fn parse_percent_channel(t: str) -> Option<u8> {
+    let v: view str = t[0..(t.len() - 1)]
+    let pct = (try std.num.parse_f64(v.to_owned().trim())).ok()?
+    if !std.f64.is_finite(pct) || pct < 0.0 || pct > 100.0 {
+        return .None
+    }
+    .Some(clamp_u8_f64(pct * 255.0 / 100.0))
+}
+
 priv fn parse_rgb_channel(raw: str) -> Option<u8> {
     let t = raw.trim()
     if t.is_empty() {
         return .None
     }
     if t.ends_with("%") {
-        let v: view str = t[0..(t.len() - 1)]
-        let pct = (try std.num.parse_f64(v.to_owned().trim())).ok()?
-        if !std.f64.is_finite(pct) || pct < 0.0 || pct > 100.0 {
-            return .None
-        }
-        return .Some(clamp_u8_f64(pct * 255.0 / 100.0))
+        return parse_percent_channel(t)
     }
     let n = (try std.num.parse_u32(t)).ok()?
     if n > 255u32 {
@@ -89,12 +92,7 @@ priv fn parse_alpha_channel(raw: str) -> Option<u8> {
         return .None
     }
     if t.ends_with("%") {
-        let v: view str = t[0..(t.len() - 1)]
-        let pct = (try std.num.parse_f64(v.to_owned().trim())).ok()?
-        if !std.f64.is_finite(pct) || pct < 0.0 || pct > 100.0 {
-            return .None
-        }
-        return .Some(clamp_u8_f64(pct * 255.0 / 100.0))
+        return parse_percent_channel(t)
     }
     let f = (try std.num.parse_f64(t)).ok()?
     if !std.f64.is_finite(f) || f < 0.0 || f > 1.0 {
@@ -248,10 +246,6 @@ pub fn solid_rgba(w: u32, h: u32, color: Rgba) -> image.Image fails { ns.core.er
         i += 4
     }
     image.Image { w, h, pixels: move pixels }
-}
-
-pub fn solid_image(w: u32, h: u32, color: Rgba) -> image.Image fails { ns.core.error.CliError } {
-    solid_rgba(w, h, color)?
 }
 
 pub fn decode_image_bytes(bytes: [u8]) -> image.Image fails { ns.core.error.CliError } {
