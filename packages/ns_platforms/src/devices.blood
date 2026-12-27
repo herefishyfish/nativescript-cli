@@ -310,6 +310,40 @@ priv fn is_ascii_digits(s: str) -> bool {
     true
 }
 
+priv fn resolve_custom_project_dir(artifact_hint: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("NS_PROJECT_DIR") is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    if artifact_hint is .Some(hint) {
+        let cur = hint.trim()
+        let depth: u64 = 0u64
+        while !cur.is_empty() && depth < 8u64 {
+            if ns.fs.is_dir(ns.fs.join_path(cur, "node_modules"))
+                || ns.fs.is_file(ns.fs.join_path(cur, "package.json"))
+            {
+                return cur
+            }
+            match ns.fs.parent_dir(cur) {
+                .Some(parent) if parent != cur => {
+                    cur = parent
+                    depth += 1u64
+                }
+                _ => break
+            }
+        }
+    }
+    if std.sys.Env.var("PWD") is .Some(pwd) {
+        let trimmed = pwd.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    "."
+}
+
 pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
     needs {
         std.sys.Fs,
@@ -371,6 +405,25 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
             }
         }
 
+        // 3. Pluggable custom platform local host target
+        if platform_filter is .Some(.Custom(name)) {
+            let clean = name.trim()
+            let host_os = match std.os.target() {
+                .Windows => "windows"
+                .MacOs => "macos"
+                .Linux => "linux"
+                _ => "host"
+            }
+            result.push(ns.core.ports.DeviceInfo {
+                id: "$clean-local",
+                name: "$clean local host",
+                platform: .Custom(clean.clone()),
+                os_version: host_os,
+                is_emulator: false,
+                state: .Connected,
+            })
+        }
+
         result
     }
 
@@ -386,7 +439,8 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
         match platform {
             .Android => {
                 if std.text.ascii_lower_str(artifact_path.trim()).ends_with(".aab") {
-                    ns.platforms.android.install_aab_via_bundletool(device_id, artifact_path)?
+                    let apks_out = ns.platforms.android_bundletool.default_apks_output_path(artifact_path)
+                    ns.platforms.android_bundletool.build_and_install_aab(artifact_path, device_id, apks_out)?
                 } else {
                     let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
                         program: adb_program(),
@@ -402,7 +456,17 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
                     args: build_apple_install_args(device_id, artifact_path, physical),
                 })?
             }
-            .Custom(name) => fail unsupported_device_op("Device install", name)
+            .Custom(name) => {
+                let project_dir = resolve_custom_project_dir(.Some(artifact_path.clone()))
+                ns.platforms.custom_platform.install_custom_app(
+                    ns.platforms.custom_platform.CustomAppTarget {
+                        project_dir,
+                        platform_name: name.clone(),
+                        device_id: device_id.clone(),
+                    },
+                    artifact_path,
+                )?
+            }
         }
         ns.core.progress.ProgressSink.emit(.StageDone { stage: "install", elapsed_ms: 0, ok: true })
     }
@@ -434,7 +498,18 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
                     args: build_apple_launch_args(device_id, valid_app, physical),
                 })?
             }
-            .Custom(name) => fail unsupported_device_op("Device launch", name)
+            .Custom(name) => {
+                let project_dir = resolve_custom_project_dir(.None)
+                ns.platforms.custom_platform.run_custom_app(
+                    ns.platforms.custom_platform.CustomAppTarget {
+                        project_dir,
+                        platform_name: name.clone(),
+                        device_id: device_id.clone(),
+                    },
+                    valid_app,
+                    just_launch,
+                )?
+            }
         }
         ns.core.progress.ProgressSink.emit(.LogLine {
             source: "device",
@@ -808,7 +883,22 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
                 })
                 url
             }
-            .Custom(name) => fail unsupported_device_op("Debugging", name)
+            .Custom(name) => {
+                let project_dir = resolve_custom_project_dir(.None)
+                ns.platforms.custom_platform.debug_custom_app(
+                    ns.platforms.custom_platform.CustomAppTarget {
+                        project_dir,
+                        platform_name: name.clone(),
+                        device_id: device_id.clone(),
+                    },
+                    valid_app,
+                    ns.platforms.custom_platform.CustomDebugOptions {
+                        port,
+                        brk,
+                        inspector,
+                    },
+                )?
+            }
         }
     }
 }

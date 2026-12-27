@@ -5,12 +5,53 @@ pub const LIVESYNC_OP_DELETE: u8 = 7u8
 pub const LIVESYNC_OP_CREATE: u8 = 8u8
 pub const LIVESYNC_OP_DO_SYNC: u8 = 9u8
 
+/// Decoded Android LiveSync binary protocol frame (verified against its trailing 16-byte MD5).
+@derive(Eq, Show)
+pub struct DecodedLiveSyncFrame {
+    pub op: u8
+    pub rel_path: str = ""
+    pub content: Vec<u8> = []
+    pub operation_uid: str = ""
+}
+
 priv fn push_len_prefixed_field(mut b: std.bytes.Bytes, payload: [u8]) {
     let len_str = "${payload.len()}"
     let len_digits_len = len_str.len().to_u8()
     b.push_byte(len_digits_len)
     b.push_str(len_str)
     b.push_bytes(payload)
+}
+
+priv fn read_len_prefixed_field(body: [u8], pos: u64) -> Option<(Vec<u8>, u64)> {
+    if pos >= body.len() {
+        return .None
+    }
+    let digits_len = body[pos].to_u64()
+    let digits_start = pos + 1u64
+    if digits_len == 0u64 || digits_start + digits_len > body.len() {
+        return .None
+    }
+    let digits_bytes = std.bytes.Bytes.with_capacity(digits_len)
+    for i in 0..digits_len {
+        digits_bytes.push_byte(body[digits_start + i])
+    }
+    let .Some(digits_str) = (try digits_bytes.to_str()).ok() else { return .None }
+    let field_len_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(digits_str)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    let .Some(field_len) = field_len_opt else { return .None }
+    let data_start = digits_start + digits_len
+    if field_len > body.len() - data_start {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(field_len)
+    for i in 0..field_len {
+        out.push_byte(body[data_start + i])
+    }
+    .Some((std.bytes.Bytes.into_vec(move out), data_start + field_len))
 }
 
 priv fn append_md5_trailer(mut b: std.bytes.Bytes) {
@@ -61,7 +102,43 @@ pub fn verify_livesync_frame_md5(frame: [u8]) -> bool {
     true
 }
 
-/// Sends a LiveSync binary frame over TCP loopback to `127.0.0.1:<port>` and reads the device response.
+/// Decodes and MD5-verifies a single Android LiveSync binary frame (ops 7, 8, or 9).
+pub fn decode_livesync_frame(frame: [u8]) -> Option<DecodedLiveSyncFrame> {
+    if !verify_livesync_frame_md5(frame) {
+        return .None
+    }
+    let body_len = frame.len() - 16u64
+    let body: [u8] = frame[0..body_len]
+    let op = body[0]
+    if op == LIVESYNC_OP_DELETE {
+        let .Some((path_bytes, next_pos)) = read_len_prefixed_field(body, 1u64) else { return .None }
+        if next_pos != body_len {
+            return .None
+        }
+        let .Some(rel_path) = (try std.text.from_utf8(path_bytes)).ok() else { return .None }
+        return .Some(DecodedLiveSyncFrame { op, rel_path })
+    }
+    if op == LIVESYNC_OP_CREATE {
+        let .Some((path_bytes, pos1)) = read_len_prefixed_field(body, 1u64) else { return .None }
+        let .Some((content, pos2)) = read_len_prefixed_field(body, pos1) else { return .None }
+        if pos2 != body_len {
+            return .None
+        }
+        let .Some(rel_path) = (try std.text.from_utf8(path_bytes)).ok() else { return .None }
+        return .Some(DecodedLiveSyncFrame { op, rel_path, content })
+    }
+    if op == LIVESYNC_OP_DO_SYNC {
+        let uid_buf = std.bytes.Bytes.with_capacity(body_len - 1u64)
+        for i in 1u64..body_len {
+            uid_buf.push_byte(body[i])
+        }
+        let .Some(operation_uid) = (try uid_buf.to_str()).ok() else { return .None }
+        return .Some(DecodedLiveSyncFrame { op, operation_uid })
+    }
+    .None
+}
+
+/// Sends a LiveSync binary frame over TCP loopback to `127.0.0.1:<port>` and reads any immediate device response.
 pub fn send_livesync_frame(port: u16, frame: [u8]) -> Vec<u8> needs { std.sys.Net } fails { ns.core.error.CliError } {
     let sock = try {
         std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
@@ -84,15 +161,21 @@ pub fn send_livesync_frame(port: u16, frame: [u8]) -> Vec<u8> needs { std.sys.Ne
         )
     }
 
+    let _ = (try std.sys.Net.shutdown_write(sock)).ok()
+    let _ = (try std.sys.Net.set_nonblocking(sock, true)).ok()
+
     let resp = std.bytes.Bytes.new()
-    let _ = try {
-        std.sys.Net.recv(sock, mut resp)?
+    try {
+        let _ = std.sys.Net.recv_upto(sock, mut resp, 65_536u64)?
     } catch {
-        std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
-            .DeviceActionFailed,
-            "NS_LIVESYNC_RECV",
-            "Failed to read LiveSync response on localhost:$port: ${ns.fs.io_kind_label(kind)}",
-        )
+        std.sys.IoError { kind, .. } => match kind {
+            .WouldBlock | .UnexpectedEof => {}
+            _ => fail ns.core.error.CliError.new(
+                .DeviceActionFailed,
+                "NS_LIVESYNC_RECV",
+                "Failed to read LiveSync response on localhost:$port: ${ns.fs.io_kind_label(kind)}",
+            )
+        }
     }
     std.bytes.Bytes.into_vec(move resp)
 }
@@ -129,6 +212,18 @@ pub fn setup_android_livesync_forward(
         program: adb,
         args: ["-s", device_id.clone(), "forward", "tcp:$port", "localabstract:$valid_app-livesync"],
     })?
+}
+
+/// Removes an active `adb -s <device_id> forward --remove tcp:<port>` tunnel.
+pub fn remove_android_livesync_forward(
+    device_id: str,
+    port: u16,
+) needs { ns.core.ports.ProcessRunner } {
+    let adb = ns.core.ports.ProcessRunner.which("adb") ?? "adb"
+    let _ = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+        program: adb,
+        args: ["-s", device_id.clone(), "forward", "--remove", "tcp:$port"],
+    })).ok()
 }
 
 /// Sends a batch of DELETE/CREATE frames followed by a DO_SYNC frame with a fresh CSPRNG UID.

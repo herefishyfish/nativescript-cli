@@ -356,3 +356,111 @@ test "devices_physical_apple_devicectl_dispatch_and_android_aab_bundletool" {
     assert saw_install_apks
     assert saw_adb_apk
 }
+
+test "custom_platform_windows_runner_discovery_containment_and_device_bridge" {
+    let st = std.sync.Shared.new_mutex(MockAdbState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    let proj_env = std.sys.EnvMap.empty()
+        .set("NS_PROJECT_DIR", "/winproj")?
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move proj_env),
+        ns.core.progress.ProgressSink.Null,
+        MockAdbRunner(st),
+        DeviceBridge.Live,
+    } {
+        // 1. Containment check rejects traversal and absolute paths in runnerBinary/buildBinary.
+        std.sys.Fs.make_dir_all("/badproj/node_modules/@nativescript/windows")?
+        std.sys.write_text(
+            "/badproj/node_modules/@nativescript/windows/package.json",
+            "{\"name\":\"@nativescript/windows\",\"nativescript\":{\"runnerBinary\":\"../../evil.exe\"}}",
+        )?
+        assert (try ns.platforms.custom_platform.discover_custom_runners("/badproj", "@nativescript/windows")).is_err()
+
+        std.sys.write_text(
+            "/badproj/node_modules/@nativescript/windows/package.json",
+            "{\"name\":\"@nativescript/windows\",\"nativescript\":{\"buildBinary\":\"/usr/bin/evil\"}}",
+        )?
+        assert (try ns.platforms.custom_platform.discover_custom_runners("/badproj", "@nativescript/windows")).is_err()
+
+        // 2. Fallback scripts/run.js + scripts/debug.js + scripts/open.js discovery when runnerBinary absent.
+        std.sys.Fs.make_dir_all("/fbproj/node_modules/@nativescript/windows/scripts")?
+        std.sys.write_text(
+            "/fbproj/node_modules/@nativescript/windows/package.json",
+            "{\"name\":\"@nativescript/windows\"}",
+        )?
+        std.sys.write_text("/fbproj/node_modules/@nativescript/windows/scripts/run.js", "console.log('run')")?
+        std.sys.write_text("/fbproj/node_modules/@nativescript/windows/scripts/debug.js", "console.log('debug')")?
+        std.sys.write_text("/fbproj/node_modules/@nativescript/windows/scripts/open.js", "console.log('open')")?
+
+        let fb_runners = ns.platforms.custom_platform.discover_custom_runners("/fbproj", "@nativescript/windows")?
+        assert fb_runners.runner_binary.is_none()
+        assert fb_runners.run_script.is_some()
+        assert fb_runners.debug_script.is_some()
+        assert fb_runners.open_script.is_some()
+
+        ns.platforms.custom_platform.run_custom_app(
+            ns.platforms.custom_platform.CustomAppTarget {
+                project_dir: "/fbproj",
+                platform_name: "windows",
+                device_id: "windows-local",
+            },
+            "org.nativescript.win",
+            false,
+        )?
+        ns.platforms.custom_platform.open_custom_ide("/fbproj", "windows")?
+
+        // 3. Valid contained runnerBinary + DeviceBridge.Live listing/install/run/debug for .Custom("windows").
+        std.sys.Fs.make_dir_all("/winproj/node_modules/@nativescript/windows/bin")?
+        std.sys.Fs.make_dir_all("/winproj/platforms/windows")?
+        std.sys.write_text(
+            "/winproj/node_modules/@nativescript/windows/package.json",
+            "{\"name\":\"@nativescript/windows\",\"nativescript\":{\"runnerBinary\":\"bin/ns-win-runner.exe\",\"buildBinary\":\"bin/ns-win-build.exe\"}}",
+        )?
+        std.sys.write_text("/winproj/node_modules/@nativescript/windows/bin/ns-win-runner.exe", "BIN")?
+        std.sys.write_text("/winproj/node_modules/@nativescript/windows/bin/ns-win-build.exe", "BIN")?
+
+        let win_runners = ns.platforms.custom_platform.discover_custom_runners("/winproj", "@nativescript/windows")?
+        assert win_runners.runner_binary.is_some()
+        assert win_runners.build_binary.is_some()
+
+        let custom_devs = ns.core.ports.DeviceBridge.list_devices(.Some(.Custom("windows")), false)?
+        assert custom_devs.len() == 1u64
+        assert custom_devs[0].id == "windows-local"
+        assert custom_devs[0].state == .Connected
+        assert custom_devs[0].platform == .Custom("windows")
+
+        ns.core.ports.DeviceBridge.install_app("windows-local", .Custom("windows"), "/winproj/platforms/windows")?
+        ns.core.ports.DeviceBridge.run_app("windows-local", .Custom("windows"), "org.nativescript.win", true)?
+        let dbg_url = ns.core.ports.DeviceBridge.start_debug(
+            "windows-local",
+            .Custom("windows"),
+            "org.nativescript.win",
+            41000u16,
+            true,
+            true,
+        )?
+        assert dbg_url == "devtools://devtools/bundled/inspector.html?ws=127.0.0.1:41000"
+    }
+
+    let calls = st.with_mutex { mut s => s.calls.clone() }
+    let saw_fb_run = false
+    let saw_fb_open = false
+    let saw_bin_install = false
+    let saw_bin_run = false
+    let saw_bin_debug = false
+    for c in calls {
+        if c.contains("node") && c.contains("scripts") && c.contains("run.js") { saw_fb_run = true }
+        if c.contains("node") && c.contains("scripts") && c.contains("open.js") { saw_fb_open = true }
+        if c.contains("ns-win-runner.exe install") { saw_bin_install = true }
+        if c.contains("ns-win-runner.exe run") && c.contains("--justlaunch") { saw_bin_run = true }
+        if c.contains("ns-win-runner.exe debug") && c.contains("--debug-brk") { saw_bin_debug = true }
+    }
+    assert saw_fb_run
+    assert saw_fb_open
+    assert saw_bin_install
+    assert saw_bin_run
+    assert saw_bin_debug
+}

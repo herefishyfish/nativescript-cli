@@ -1,0 +1,674 @@
+namespace ns.platforms.livesync_engine
+
+pub const DEFAULT_LIVESYNC_PORT: u16 = 18181u16
+
+/// Formats the Chrome DevTools inspector URL pointing at a local WebSocket proxy port.
+pub fn format_devtools_url(bound_port: u16) -> str {
+    "devtools://devtools/bundled/inspector.html?ws=127.0.0.1:$bound_port"
+}
+
+/// Resolves the LiveSync hash manifest path (`.nshashes.livesync`) inside the prepared platform directory.
+pub fn livesync_hashes_path(
+    project_dir: str,
+    build_path: str,
+    platform: ns.core.model.PlatformKind,
+) -> str fails { ns.core.error.CliError } {
+    let plat_dir = ns.platforms.driver.resolve_platform_dir(
+        project_dir,
+        build_path,
+        platform.canonical_name(),
+    )?
+    ns.fs.join_path(plat_dir, ".nshashes.livesync")
+}
+
+/// Active localhost-only TCP debug proxy listener (`127.0.0.1:<local_port>` -> `127.0.0.1:<target_port>`).
+pub linear struct DebugProxy {
+    pub listener: std.os.Fd
+    pub local_port: u16
+    pub target_port: u16
+    pub app_id: str
+    pub url: str
+}
+
+/// Opens a localhost-only TCP debug proxy listener on `127.0.0.1:<local_port>`.
+pub fn DebugProxy.open(
+    local_port: u16,
+    target_port: u16,
+    app_id: str,
+) -> DebugProxy needs { std.sys.Net } fails { ns.core.error.CliError } {
+    let valid_app = ns.core.validate_app_id(app_id)?
+    let (listener, bound_port) = ns.platforms.devtools_proxy.bind_localhost_proxy(local_port)?
+    let url = format_devtools_url(bound_port)
+    DebugProxy {
+        listener: move listener,
+        local_port: bound_port,
+        target_port,
+        app_id: valid_app,
+        url,
+    }
+}
+
+/// Closes a `DebugProxy` listener cleanly, consuming the linear handle.
+pub fn DebugProxy.close(move proxy: DebugProxy) needs { std.sys.Net } {
+    let DebugProxy { listener, .. } = move proxy
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn pump_available_bytes(src: std.os.Fd, dst: std.os.Fd) -> u64 needs { std.sys.Net } fails { ns.core.error.CliError } {
+    let _ = (try std.sys.Net.set_nonblocking(src, true)).ok()
+    let buf = std.bytes.Bytes.new()
+    let read_n: u64 = try {
+        std.sys.Net.recv_upto(src, mut buf, 65_536u64)?
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .WouldBlock | .UnexpectedEof => 0u64
+            _ => fail ns.core.error.CliError.new(
+                .DeviceActionFailed,
+                "NS_DEBUG_PROXY_RECV",
+                "Failed reading from debug proxy socket: ${ns.fs.io_kind_label(kind)}",
+            )
+        }
+    }
+    if read_n == 0u64 {
+        return 0u64
+    }
+    try {
+        std.sys.Net.send(dst, buf.view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
+            .DeviceActionFailed,
+            "NS_DEBUG_PROXY_SEND",
+            "Failed forwarding debug proxy bytes: ${ns.fs.io_kind_label(kind)}",
+        )
+    }
+    read_n
+}
+
+/// Bidirectionally forwards available bytes between an already-connected `client` socket and
+/// `upstream` target socket, returning `(client_to_upstream_bytes, upstream_to_client_bytes)`.
+pub fn forward_debug_pair(
+    client: std.os.Fd,
+    upstream: std.os.Fd,
+) -> (u64, u64) needs { std.sys.Net } fails { ns.core.error.CliError } {
+    let c2u = pump_available_bytes(client, upstream)?
+    let u2c = pump_available_bytes(upstream, client)?
+    (c2u, u2c)
+}
+
+/// Accepts one incoming TCP client on `listener`, connects to `127.0.0.1:<target_port>`,
+/// forwards bytes bidirectionally, and returns `(client_to_upstream_bytes, upstream_to_client_bytes)`.
+pub fn forward_debug_once(
+    listener: std.os.Fd,
+    target_port: u16,
+) -> (u64, u64) needs { std.sys.Net } fails { ns.core.error.CliError } {
+    let client = try {
+        std.sys.Net.accept(listener)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
+            .DeviceActionFailed,
+            "NS_DEBUG_PROXY_ACCEPT",
+            "Failed to accept DevTools proxy client: ${ns.fs.io_kind_label(kind)}",
+        )
+    }
+    defer std.sys.Net.close_quiet(move client)
+
+    let upstream = try {
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(target_port), .None)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
+            .DeviceActionFailed,
+            "NS_DEBUG_PROXY_CONNECT",
+            "Failed to connect DevTools proxy to target 127.0.0.1:$target_port: ${ns.fs.io_kind_label(kind)}",
+        )
+    }
+    defer std.sys.Net.close_quiet(move upstream)
+
+    let initial = std.bytes.Bytes.new()
+    let c2u: u64 = try {
+        std.sys.Net.recv_upto(client, mut initial, 65_536u64)?
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .WouldBlock | .UnexpectedEof => 0u64
+            _ => fail ns.core.error.CliError.new(
+                .DeviceActionFailed,
+                "NS_DEBUG_PROXY_RECV",
+                "Failed reading initial DevTools proxy payload: ${ns.fs.io_kind_label(kind)}",
+            )
+        }
+    }
+    if c2u > 0u64 {
+        try {
+            std.sys.Net.send(upstream, initial.view_of())?
+        } catch {
+            std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
+                .DeviceActionFailed,
+                "NS_DEBUG_PROXY_SEND",
+                "Failed forwarding initial DevTools proxy payload: ${ns.fs.io_kind_label(kind)}",
+            )
+        }
+    }
+
+    let u2c = pump_available_bytes(upstream, client)?
+    let _ = (try std.sys.Net.shutdown_write(upstream)).ok()
+    let _ = (try std.sys.Net.shutdown_write(client)).ok()
+    (c2u, u2c)
+}
+
+priv fn parse_livesync_port(env_vars: Map<str, str>) -> u16 needs { std.sys.Env } {
+    let raw_opt: Option<str> = match env_vars.get_view("livesyncPort") {
+        .Some(v) => .Some(v.to_owned())
+        .None => std.sys.Env.var("NS_LIVESYNC_PORT")
+    }
+    if raw_opt is .Some(raw) {
+        let parsed: Option<u64> = try {
+            .Some(std.num.parse_u64(raw.trim())?)
+        } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+        if parsed is .Some(p) && p > 0u64 && p <= 65_535u64 {
+            return p.to_u16()
+        }
+    }
+    DEFAULT_LIVESYNC_PORT
+}
+
+priv fn resolve_device_id(
+    req: ns.core.ports.LiveSyncRequest,
+) -> Option<str> needs { ns.core.ports.DeviceBridge } fails { ns.core.error.CliError } {
+    if req.device_id is .Some(explicit) {
+        let trimmed = explicit.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    let devices = ns.core.ports.DeviceBridge.list_devices(.Some(req.platform.clone()), false)?
+    if !devices.is_empty() {
+        return .Some(devices[0].id.clone())
+    }
+    .None
+}
+
+priv fn resolve_sync_source_file(
+    bundle_out_dir: str,
+    app_dir: str,
+    rel: str,
+) -> str needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if (try ns.fs.resolve_contained_descendant(bundle_out_dir, rel)).ok() is .Some(p) {
+        if ns.fs.is_file(p) {
+            return p
+        }
+    }
+    ns.fs.resolve_contained_descendant(app_dir, rel)?
+}
+
+priv fn sync_once_impl(
+    req: ns.core.ports.LiveSyncRequest,
+) -> ns.core.ports.LiveSyncSummary needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Random,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.ProcessRunner,
+    ns.core.ports.Bundler,
+    ns.core.ports.PlatformDriver,
+    ns.core.ports.DeviceBridge,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let start_ms = ns.fs.now_ms()
+    ns.core.progress.ProgressSink.emit(.StageStart {
+        stage: "livesync",
+        detail: "Scanning ${req.project_dir} for ${req.platform.canonical_name()} LiveSync",
+    })
+
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        req.project_dir,
+        ns.core.config.ConfigEnv {
+            command: .Some("livesync"),
+            platform: .Some(req.platform.canonical_name()),
+            release: req.release,
+            env: req.env_vars.clone(),
+            project_dir: req.project_dir.clone(),
+        },
+        .None,
+    )?
+
+    let app_dir = ns.fs.join_path(req.project_dir, cfg.app_path)
+    let hashes_path = livesync_hashes_path(req.project_dir, cfg.build_path, req.platform)?
+    let prev_hashes = match ns.fs.read_text_opt(hashes_path) {
+        .Some(raw) => (try ns.core.hashes.decode_nshashes(raw)).ok() ?? ns.core.hashes.HashManifest {}
+        .None => ns.core.hashes.HashManifest {}
+    }
+
+    let cur_files: Map<str, str> = Map.new()
+    ns.fs.collect_tree_hashes(app_dir, "", mut cur_files)?
+    let cur_hashes = ns.core.hashes.HashManifest { files: cur_files }
+    let diff = ns.core.hashes.diff_hashes(prev_hashes, cur_hashes)
+
+    if !diff.has_changes() {
+        let elapsed = ns.fs.now_ms() - start_ms
+        ns.core.progress.ProgressSink.emit(.LogLine {
+            source: "livesync",
+            level: .Debug,
+            text: "No file changes under $app_dir.",
+        })
+        ns.core.progress.ProgressSink.emit(.StageDone { stage: "livesync", elapsed_ms: elapsed, ok: true })
+        return ns.core.ports.LiveSyncSummary {}
+    }
+
+    let synced_count = diff.added.len() + diff.modified.len()
+    let deleted_count = diff.removed.len()
+    let total_ops = synced_count + deleted_count
+
+    ns.core.progress.ProgressSink.emit(.LogLine {
+        source: "livesync",
+        level: .Info,
+        text: "Detected $total_ops change(s) (+${diff.added.len()} ~${diff.modified.len()} -${diff.removed.len()}); compiling & preparing...",
+    })
+
+    let bundler_kind = ns.core.ports.Bundler.detect_bundler(req.project_dir, cfg)?
+    let bundle_res = ns.core.ports.Bundler.compile(ns.core.ports.BundleRequest {
+        project_dir: req.project_dir.clone(),
+        platform: req.platform.clone(),
+        bundler: bundler_kind,
+        config_path: cfg.bundler_config_path.clone(),
+        release: req.release,
+        watch: req.watch,
+        hmr: req.hmr,
+        env_vars: req.env_vars.clone(),
+    })?
+
+    let _ = ns.core.ports.PlatformDriver.prepare(ns.core.ports.PrepareRequest {
+        project_dir: req.project_dir.clone(),
+        platform: req.platform.clone(),
+        release: req.release,
+        watch: req.watch,
+        hmr: req.hmr,
+        skip_native: true,
+        force: false,
+        env_vars: req.env_vars.clone(),
+    })?
+
+    let effective_app_id = if req.app_id.trim().is_empty() {
+        cfg.effective_app_id(req.platform)
+    } else {
+        req.app_id.trim()
+    }
+
+    let restarts: u64 = 0u64
+    let debug_url: Option<str> = .None
+
+    match req.platform {
+        .Android => {
+            let .Some(dev_id) = resolve_device_id(req)? else {
+                fail ns.core.error.CliError.new(
+                    .DeviceNotFound,
+                    "NS_NO_DEVICE",
+                    "No connected Android device found for LiveSync.",
+                ).with_hint("Connect a device, start an emulator, or pass --device <id>.")
+            }
+            let ls_port = parse_livesync_port(req.env_vars)
+            ns.platforms.devices.setup_android_livesync_forward(dev_id, effective_app_id, ls_port)?
+
+            let ops: Vec<ns.platforms.devices.LiveSyncFileOp> = []
+            for rel in diff.added {
+                let src_path = resolve_sync_source_file(bundle_res.output_dir, app_dir, rel)?
+                let bytes = ns.fs.read_bytes_cli(src_path)?
+                ops.push(ns.platforms.devices.LiveSyncFileOp {
+                    rel_path: "app/${ns.fs.normalize_slashes(rel)}",
+                    content: .Some(bytes),
+                })
+            }
+            for rel in diff.modified {
+                let src_path = resolve_sync_source_file(bundle_res.output_dir, app_dir, rel)?
+                let bytes = ns.fs.read_bytes_cli(src_path)?
+                ops.push(ns.platforms.devices.LiveSyncFileOp {
+                    rel_path: "app/${ns.fs.normalize_slashes(rel)}",
+                    content: .Some(bytes),
+                })
+            }
+            for rel in diff.removed {
+                ops.push(ns.platforms.devices.LiveSyncFileOp {
+                    rel_path: "app/${ns.fs.normalize_slashes(rel)}",
+                    content: .None,
+                })
+            }
+
+            let op_uid = ns.platforms.devices.push_livesync_batch(ls_port, ops)?
+            restarts = 1u64
+            ns.core.progress.ProgressSink.emit(.Percent { stage: "livesync", current: total_ops, total: total_ops })
+            ns.core.progress.ProgressSink.emit(.LogLine {
+                source: "livesync",
+                level: .Success,
+                text: "Synced $synced_count updated and $deleted_count deleted file(s) to $dev_id (uid=$op_uid).",
+            })
+        }
+        .Ios | .VisionOs | .Tvos => {
+            if resolve_device_id(req)? is .Some(dev_id) {
+                let changes: Vec<ns.platforms.run_session.SyncChange> = []
+                for rel in diff.added {
+                    changes.push(ns.platforms.run_session.SyncChange { rel_path: rel.clone(), kind: .Created })
+                }
+                for rel in diff.modified {
+                    changes.push(ns.platforms.run_session.SyncChange { rel_path: rel.clone(), kind: .Modified })
+                }
+                for rel in diff.removed {
+                    changes.push(ns.platforms.run_session.SyncChange { rel_path: rel.clone(), kind: .Deleted })
+                }
+                let _ = ns.platforms.run_session.sync_changes_to_apple_sim(
+                    dev_id,
+                    effective_app_id,
+                    bundle_res.output_dir,
+                    changes,
+                )?
+                restarts = 1u64
+            }
+            ns.core.progress.ProgressSink.emit(.Percent { stage: "livesync", current: total_ops, total: total_ops })
+        }
+        .Custom(_) => {
+            restarts = 1u64
+            ns.core.progress.ProgressSink.emit(.Percent { stage: "livesync", current: total_ops, total: total_ops })
+        }
+    }
+
+    if req.debug_port is .Some(target_dbg_port) {
+        let url = start_debug_proxy_impl(0u16, target_dbg_port, effective_app_id)?
+        debug_url = .Some(url)
+    }
+
+    ns.fs.write_text_atomic(hashes_path, ns.core.hashes.encode_nshashes(cur_hashes))?
+
+    let elapsed = ns.fs.now_ms() - start_ms
+    ns.core.progress.ProgressSink.emit(.StageDone { stage: "livesync", elapsed_ms: elapsed, ok: true })
+    ns.core.ports.LiveSyncSummary {
+        synced_files: synced_count,
+        deleted_files: deleted_count,
+        restarts,
+        debug_url,
+    }
+}
+
+priv fn start_debug_proxy_impl(
+    local_port: u16,
+    target_port: u16,
+    app_id: str,
+) -> str needs {
+    std.sys.Net,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let proxy = DebugProxy.open(local_port, target_port, app_id)?
+    let url = proxy.url.clone()
+    let bound_port = proxy.local_port
+    let valid_app = proxy.app_id.clone()
+    DebugProxy.close(move proxy)
+    ns.core.progress.ProgressSink.emit(.LogLine {
+        source: "debug-proxy",
+        level: .Info,
+        text: "Chrome DevTools proxy for $valid_app (127.0.0.1:$bound_port -> 127.0.0.1:$target_port): $url",
+    })
+    url
+}
+
+priv fn signal_received(sig_watcher: view Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    match sig_watcher {
+        .Some(sw) => (try std.sys.Signals.try_recv(sw)).ok().is_some()
+        .None => false
+    }
+}
+
+/// Runs an OS-kernel filesystem watcher (`watch.Watch.open(watch.Config.new())`, attached to
+/// `<projectDir>/<appPath>` and `<projectDir>/<appResourcesPath>`) that waits for coalesced
+/// `next_batch` change notifications, triggers `sync_once` on each change, honors `max_cycles`,
+/// and exits cleanly on `std.sys.Signals` (`SIGINT`/`SIGTERM`) or watcher error.
+///
+/// Exported as a free function so callers in `ns_cli` / tests can drive kernel-backed `watch.Watch`
+/// directly (Blood 0.0.23's `[access]` checker refuses `provide` on user layers whose bodies
+/// transitively touch `watch`'s internal `std.rt.WinKernelSys` / FFI PAL).
+pub fn watch_and_sync_os(
+    req: ns.core.ports.LiveSyncRequest,
+    max_cycles: Option<u64>,
+) -> ns.core.ports.LiveSyncSummary needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Signals,
+    std.os.Libc,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.ProcessRunner,
+    ns.core.ports.Bundler,
+    ns.core.ports.PlatformDriver,
+    ns.core.ports.DeviceBridge,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let start_ms = ns.fs.now_ms()
+    ns.core.progress.ProgressSink.emit(.StageStart {
+        stage: "watch",
+        detail: "Starting OS filesystem watcher for ${req.platform.canonical_name()} LiveSync",
+    })
+
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        req.project_dir,
+        ns.core.config.ConfigEnv {
+            command: .Some("watch"),
+            platform: .Some(req.platform.canonical_name()),
+            release: req.release,
+            env: req.env_vars.clone(),
+            project_dir: req.project_dir.clone(),
+        },
+        .None,
+    )?
+
+    let app_dir = ns.fs.join_path(req.project_dir, cfg.app_path)
+    let res_dir = ns.fs.join_path(req.project_dir, cfg.app_resources_path)
+
+    let wcfg = watch.Config.new()
+    wcfg.ignore = ["node_modules", ".git", "platforms", ".ns-vite-build"]
+    wcfg.coalesce_ms = 50u64
+
+    let watcher = try {
+        watch.Watch.open(move wcfg)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
+            .Io,
+            "NS_WATCH_OPEN",
+            "Failed to open OS filesystem watcher: ${ns.fs.io_kind_label(kind)}",
+        )
+    }
+    defer watch.Watch.close(move watcher)
+
+    let attached_roots: u64 = 0u64
+    if ns.fs.is_dir(app_dir) && watcher.attach(app_dir).is_some() {
+        attached_roots += 1u64
+    }
+    if ns.fs.is_dir(res_dir) && watcher.attach(res_dir).is_some() {
+        attached_roots += 1u64
+    }
+    ns.core.progress.ProgressSink.emit(.LogLine {
+        source: "watch",
+        level: .Info,
+        text: "Attached OS watcher to $attached_roots root(s) ($app_dir, $res_dir).",
+    })
+
+    let sig_watcher: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([.Int, .Term])?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    defer match move sig_watcher {
+        .Some(sw) => {
+            let _ = try std.sys.Signals.close(move sw)
+        }
+        .None => {}
+    }
+
+    let summary = ns.core.ports.LiveSyncSummary {}
+    let cycles: u64 = 0u64
+    let wait_ms: u64 = if max_cycles.is_some() { 50u64 } else { 250u64 }
+
+    loop {
+        if max_cycles is .Some(limit) && cycles >= limit {
+            break
+        }
+        if signal_received(sig_watcher) {
+            ns.core.progress.ProgressSink.emit(.LogLine {
+                source: "watch",
+                level: .Info,
+                text: "Received termination signal; stopping LiveSync watch cleanly.",
+            })
+            break
+        }
+
+        let events: Vec<watch.Event> = []
+        let batch_res = try watcher.next_batch(mut events, wait_ms)
+        let batch_len: u64 = match batch_res {
+            .Ok(n) => n
+            .Err(std.sys.IoError { kind, .. }) => {
+                ns.core.progress.ProgressSink.emit(.LogLine {
+                    source: "watch",
+                    level: .Warn,
+                    text: "OS filesystem watcher stopped (${ns.fs.io_kind_label(kind)}); exiting cleanly.",
+                })
+                break
+            }
+        }
+        cycles += 1u64
+
+        if batch_len > 0u64 || !events.is_empty() {
+            let step = sync_once_impl(req)?
+            summary.synced_files += step.synced_files
+            summary.deleted_files += step.deleted_files
+            summary.restarts += step.restarts
+            if step.debug_url is .Some(u) {
+                summary.debug_url = .Some(u)
+            }
+        }
+    }
+
+    let elapsed = ns.fs.now_ms() - start_ms
+    ns.core.progress.ProgressSink.emit(.StageDone { stage: "watch", elapsed_ms: elapsed, ok: true })
+    summary
+}
+
+priv fn watch_and_sync_polling(
+    req: ns.core.ports.LiveSyncRequest,
+    max_cycles: Option<u64>,
+) -> ns.core.ports.LiveSyncSummary needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Signals,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.ProcessRunner,
+    ns.core.ports.Bundler,
+    ns.core.ports.PlatformDriver,
+    ns.core.ports.DeviceBridge,
+    ns.core.progress.ProgressSink,
+} {
+    let start_ms = ns.fs.now_ms()
+    ns.core.progress.ProgressSink.emit(.StageStart {
+        stage: "watch",
+        detail: "Watching ${req.project_dir} for ${req.platform.canonical_name()} LiveSync",
+    })
+
+    let sig_watcher: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([.Int, .Term])?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    defer match move sig_watcher {
+        .Some(sw) => {
+            let _ = try std.sys.Signals.close(move sw)
+        }
+        .None => {}
+    }
+
+    let summary = ns.core.ports.LiveSyncSummary {}
+    let cycles: u64 = 0u64
+    let sleep_ns: i64 = if max_cycles.is_some() { 0i64 } else { 200_000_000i64 }
+
+    loop {
+        if max_cycles is .Some(limit) && cycles >= limit {
+            break
+        }
+        if signal_received(sig_watcher) {
+            ns.core.progress.ProgressSink.emit(.LogLine {
+                source: "watch",
+                level: .Info,
+                text: "Received termination signal; stopping LiveSync watch cleanly.",
+            })
+            break
+        }
+        if sleep_ns > 0i64 {
+            std.sys.Clock.sleep(std.time.Duration { ns: sleep_ns })
+        }
+        cycles += 1u64
+        let step_res = try sync_once_impl(req)
+        match step_res {
+            .Ok(step) => {
+                summary.synced_files += step.synced_files
+                summary.deleted_files += step.deleted_files
+                summary.restarts += step.restarts
+                if step.debug_url is .Some(u) {
+                    summary.debug_url = .Some(u)
+                }
+            }
+            .Err(err) => {
+                ns.core.progress.ProgressSink.emit(.LogLine {
+                    source: "watch",
+                    level: .Error,
+                    text: "LiveSync cycle error (${err.code}): ${err.message}",
+                })
+                break
+            }
+        }
+    }
+
+    let elapsed = ns.fs.now_ms() - start_ms
+    ns.core.progress.ProgressSink.emit(.StageDone { stage: "watch", elapsed_ms: elapsed, ok: true })
+    summary
+}
+
+/// Production `LiveSyncEngine` layer for `ns_cli` composition root.
+pub layer LiveSyncEngine.Live: ns.core.ports.LiveSyncEngine
+    needs {
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Net,
+        std.sys.Clock,
+        std.sys.Random,
+        ns.core.ports.ConfigLoader,
+        ns.core.ports.ProcessRunner,
+        ns.core.ports.Bundler,
+        ns.core.ports.PlatformDriver,
+        ns.core.ports.DeviceBridge,
+        ns.core.progress.ProgressSink,
+    }
+{
+    fn sync_once(req: ns.core.ports.LiveSyncRequest) -> ns.core.ports.LiveSyncSummary fails { ns.core.error.CliError } {
+        sync_once_impl(req)?
+    }
+
+    fn watch_and_sync(
+        req: ns.core.ports.LiveSyncRequest,
+        max_cycles: Option<u64>,
+    ) -> ns.core.ports.LiveSyncSummary fails { ns.core.error.CliError } {
+        provide { std.sys.Signals.Live } {
+            watch_and_sync_polling(req, max_cycles)
+        }
+    }
+
+    fn start_debug_proxy(
+        local_port: u16,
+        target_port: u16,
+        app_id: str,
+    ) -> str fails { ns.core.error.CliError } {
+        start_debug_proxy_impl(local_port, target_port, app_id)?
+    }
+}

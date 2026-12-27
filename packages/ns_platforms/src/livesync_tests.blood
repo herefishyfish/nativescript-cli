@@ -1,0 +1,476 @@
+namespace ns.platforms.livesync_engine
+
+priv struct MockLiveSyncState {
+    pub proc_calls: Vec<str> = []
+    pub compile_calls: u64 = 0u64
+    pub prepare_calls: u64 = 0u64
+    pub events: Vec<ns.core.progress.ProgressEvent> = []
+}
+
+priv layer MockLiveSyncProgress(state: std.sync.Shared<std.sync.Mutex<MockLiveSyncState>>): ns.core.progress.ProgressSink {
+    fn emit(ev: ns.core.progress.ProgressEvent) {
+        state.with_mutex { mut s => s.events.push(ev.clone()) }
+    }
+}
+
+priv layer MockLiveSyncProcess(state: std.sync.Shared<std.sync.Mutex<MockLiveSyncState>>): ns.core.ports.ProcessRunner {
+    fn run(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        let joined = std.text.join(spec.args, " ")
+        state.with_mutex { mut s => s.proc_calls.push("${spec.program} $joined") }
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "", stderr: "" }
+    }
+
+    fn run_status(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        let joined = std.text.join(spec.args, " ")
+        state.with_mutex { mut s => s.proc_calls.push("${spec.program} $joined") }
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "", stderr: "" }
+    }
+
+    fn run_streaming(spec: ns.core.ports.ProcessSpec) -> i32 fails { ns.core.error.CliError } {
+        let joined = std.text.join(spec.args, " ")
+        state.with_mutex { mut s => s.proc_calls.push("${spec.program} $joined") }
+        0
+    }
+
+    fn which(program: str) -> Option<str> {
+        .Some(program.clone())
+    }
+}
+
+priv layer MockLiveSyncConfig: ns.core.ports.ConfigLoader {
+    fn load_project_config(
+        _project_dir: str,
+        _env: ns.core.config.ConfigEnv,
+        _config_override: Option<str>,
+    ) -> ns.core.config.NativeScriptConfig fails { ns.core.error.CliError } {
+        ns.core.config.NativeScriptConfig {
+            id: "org.nativescript.demo",
+            app_path: "src",
+            app_resources_path: "App_Resources",
+            build_path: "platforms",
+        }
+    }
+
+    fn set_config_value(
+        _project_dir: str,
+        _key: str,
+        _value: str,
+        _config_override: Option<str>,
+    ) fails { ns.core.error.CliError } {}
+}
+
+priv layer MockLiveSyncBundler(state: std.sync.Shared<std.sync.Mutex<MockLiveSyncState>>): ns.core.ports.Bundler {
+    fn detect_bundler(
+        _project_dir: str,
+        _cfg: ns.core.config.NativeScriptConfig,
+    ) -> ns.core.model.BundlerKind fails { ns.core.error.CliError } {
+        .Webpack
+    }
+
+    fn compile(req: ns.core.ports.BundleRequest) -> ns.core.ports.BundleResult fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.compile_calls += 1u64 }
+        ns.core.ports.BundleResult {
+            bundler: req.bundler.clone(),
+            output_dir: ns.fs.join_path(req.project_dir, "platforms/android/app/src/main/assets/app"),
+            entry_main: .Some("bundle"),
+        }
+    }
+
+    fn start_watch_session(
+        _req: ns.core.ports.WatchSessionRequest,
+    ) -> ns.core.ports.WatchSessionReport fails { ns.core.error.CliError } {
+        ns.core.ports.WatchSessionReport {}
+    }
+}
+
+priv layer MockLiveSyncDriver(state: std.sync.Shared<std.sync.Mutex<MockLiveSyncState>>): ns.core.ports.PlatformDriver {
+    fn list_platforms(_project_dir: str) -> Vec<ns.core.ports.InstalledPlatformSummary> fails { ns.core.error.CliError } { [] }
+    fn add_platform(_project_dir: str, _platform: ns.core.model.PlatformKind, _version: Option<str>, _framework_path: Option<str>) fails { ns.core.error.CliError } {}
+    fn remove_platform(_project_dir: str, _platform: ns.core.model.PlatformKind) fails { ns.core.error.CliError } {}
+    fn update_platform(_project_dir: str, _platform: ns.core.model.PlatformKind, _version: Option<str>, _framework_path: Option<str>) fails { ns.core.error.CliError } {}
+    fn clean_platform(_project_dir: str, _platform: ns.core.model.PlatformKind, _framework_path: Option<str>) fails { ns.core.error.CliError } {}
+
+    fn prepare(req: ns.core.ports.PrepareRequest) -> str fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.prepare_calls += 1u64 }
+        ns.fs.join_path(req.project_dir, "platforms/android")
+    }
+
+    fn build(req: ns.core.ports.BuildRequest) -> ns.core.ports.BuildResult fails { ns.core.error.CliError } {
+        ns.core.ports.BuildResult {
+            platform: req.platform.clone(),
+            artifact_path: "/proj/platforms/android/app-debug.apk",
+            build_mode: .Debug,
+        }
+    }
+
+    fn open_ide(_project_dir: str, _platform: ns.core.model.PlatformKind) fails { ns.core.error.CliError } {}
+    fn build_plugin_aar(_plugin_dir: str, _gradle_path: Option<str>, _gradle_args: Option<str>) -> str fails { ns.core.error.CliError } { "" }
+    fn generate_typings(_project_dir: str, _platform: ns.core.model.PlatformKind, _format: ns.core.ports.TypingsFormat, _jars: Vec<str>, _aars: Vec<str>, _copy_to: Option<str>, _filter: Option<str>) -> str fails { ns.core.error.CliError } { "" }
+    fn embed(_project_dir: str, _platform: ns.core.model.PlatformKind, _host_path: str, _host_module: str) fails { ns.core.error.CliError } {}
+}
+
+priv layer MockLiveSyncDevices: ns.core.ports.DeviceBridge {
+    fn list_devices(
+        _platform_filter: Option<ns.core.model.PlatformKind>,
+        _include_available_emulators: bool,
+    ) -> Vec<ns.core.ports.DeviceInfo> fails { ns.core.error.CliError } {
+        [
+            ns.core.ports.DeviceInfo {
+                id: "emulator-5554",
+                name: "Pixel 8",
+                platform: .Android,
+                os_version: "14",
+                is_emulator: true,
+                state: .EmulatorRunning,
+            },
+        ]
+    }
+    fn install_app(_device_id: str, _platform: ns.core.model.PlatformKind, _artifact_path: str) fails { ns.core.error.CliError } {}
+    fn run_app(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str, _just_launch: bool) fails { ns.core.error.CliError } {}
+    fn stop_app(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str) fails { ns.core.error.CliError } {}
+    fn uninstall_app(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str) fails { ns.core.error.CliError } {}
+    fn list_applications(_device_id: str, _platform: ns.core.model.PlatformKind) -> Vec<str> fails { ns.core.error.CliError } { [] }
+    fn list_files(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str, _remote_path: str) -> Vec<str> fails { ns.core.error.CliError } { [] }
+    fn get_file(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str, _remote_path: str, _local_dest: str) fails { ns.core.error.CliError } {}
+    fn put_file(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str, _local_src: str, _remote_path: str) fails { ns.core.error.CliError } {}
+    fn stream_logs(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: Option<str>) fails { ns.core.error.CliError } {}
+    fn start_debug(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str, port: u16, _brk: bool, _inspector: bool) -> str fails { ns.core.error.CliError } {
+        "devtools://devtools/bundled/inspector.html?ws=127.0.0.1:$port"
+    }
+}
+
+priv fn accept_and_read_frame(listener: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(conn, mut buf, 65_536u64)?
+        if n == 0u64 {
+            break
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+test "livesync_loopback_send_frame_create_delete_and_run_sync_with_md5" {
+    provide { std.sys.Net.Live, std.sys.Random.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let create_f = ns.platforms.devices.encode_livesync_create_frame("app/main.js", b"console.log('hi')")
+        let delete_f = ns.platforms.devices.encode_livesync_delete_frame("app/old.js")
+        let uid = ns.platforms.devices.make_operation_uid()?
+        let sync_f = ns.platforms.devices.encode_livesync_sync_frame(uid)
+
+        let _ = ns.platforms.devices.send_livesync_frame(port, create_f)?
+        let rx_create = accept_and_read_frame(listener)?
+        assert ns.platforms.devices.verify_livesync_frame_md5(rx_create)
+        let dec_c = ns.platforms.devices.decode_livesync_frame(rx_create)
+        assert dec_c.is_some()
+        if dec_c is .Some(f) {
+            assert f.op == ns.platforms.devices.LIVESYNC_OP_CREATE
+            assert f.rel_path == "app/main.js"
+            assert (std.text.from_utf8(f.content) ?? "") == "console.log('hi')"
+        }
+
+        let _ = ns.platforms.devices.send_livesync_frame(port, delete_f)?
+        let rx_delete = accept_and_read_frame(listener)?
+        assert ns.platforms.devices.verify_livesync_frame_md5(rx_delete)
+        let dec_d = ns.platforms.devices.decode_livesync_frame(rx_delete)
+        assert dec_d.is_some()
+        if dec_d is .Some(f) {
+            assert f.op == ns.platforms.devices.LIVESYNC_OP_DELETE
+            assert f.rel_path == "app/old.js"
+        }
+
+        let _ = ns.platforms.devices.send_livesync_frame(port, sync_f)?
+        let rx_sync = accept_and_read_frame(listener)?
+        assert ns.platforms.devices.verify_livesync_frame_md5(rx_sync)
+        let dec_s = ns.platforms.devices.decode_livesync_frame(rx_sync)
+        assert dec_s.is_some()
+        if dec_s is .Some(f) {
+            assert f.op == ns.platforms.devices.LIVESYNC_OP_DO_SYNC
+            assert f.operation_uid == uid
+        }
+    }
+}
+
+test "livesync_debug_proxy_loopback_forwarding_and_devtools_url" {
+    provide {
+        std.sys.Net.Live,
+        ns.core.progress.ProgressSink.Null,
+    } {
+        let target_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move target_listener)
+        let target_port = std.sys.Net.local_port(target_listener)?
+
+        let proxy = DebugProxy.open(0u16, target_port, "org.nativescript.demo")?
+        defer DebugProxy.close(move proxy)
+        let proxy_port = proxy.local_port
+        assert proxy_port > 0u16
+        assert proxy.url == "devtools://devtools/bundled/inspector.html?ws=127.0.0.1:$proxy_port"
+
+        // 1. Bidirectional forwarding via forward_debug_pair over real loopback TCP sockets.
+        let client_side = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+        defer std.sys.Net.close_quiet(move client_side)
+        let proxy_client = std.sys.Net.accept(proxy.listener)?
+        defer std.sys.Net.close_quiet(move proxy_client)
+
+        let proxy_upstream = std.sys.Net.connect(std.sys.SocketAddr.localhost(target_port), .None)?
+        defer std.sys.Net.close_quiet(move proxy_upstream)
+        let target_side = std.sys.Net.accept(target_listener)?
+        defer std.sys.Net.close_quiet(move target_side)
+
+        std.sys.Net.send(client_side, b"CDP_REQ_1")?
+        std.sys.Net.send(target_side, b"CDP_RES_1")?
+
+        let (c2u, u2c) = forward_debug_pair(proxy_client, proxy_upstream)?
+        assert c2u == 9u64
+        assert u2c == 9u64
+
+        let target_rx = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(target_side, mut target_rx, 1024u64)?
+        assert (target_rx.to_str() ?? "") == "CDP_REQ_1"
+
+        let client_rx = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(client_side, mut client_rx, 1024u64)?
+        assert (client_rx.to_str() ?? "") == "CDP_RES_1"
+
+        // 2. Accept + connect + forward via forward_debug_once over real loopback TCP.
+        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+        defer std.sys.Net.close_quiet(move c2)
+        std.sys.Net.send(c2, b"GET /json HTTP/1.1\r\n\r\n")?
+
+        let (sent_u, _sent_c) = forward_debug_once(proxy.listener, target_port)?
+        assert sent_u == 22u64
+
+        let t2 = std.sys.Net.accept(target_listener)?
+        defer std.sys.Net.close_quiet(move t2)
+        let t2_rx = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(t2, mut t2_rx, 1024u64)?
+        assert (t2_rx.to_str() ?? "") == "GET /json HTTP/1.1\r\n\r\n"
+
+        // 3. start_debug_proxy_impl returns a valid DevTools URL and rejects invalid app_id.
+        let url = start_debug_proxy_impl(0u16, target_port, "org.nativescript.demo")?
+        assert url.starts_with("devtools://devtools/bundled/inspector.html?ws=127.0.0.1:")
+        assert (try start_debug_proxy_impl(0u16, target_port, "bad;app")).is_err()
+    }
+}
+
+test "android_bundletool_sha256_verify_resolve_and_command_args" {
+    assert ns.platforms.android_bundletool.BUNDLETOOL_VERSION == "1.18.2"
+    assert ns.platforms.android_bundletool.BUNDLETOOL_JAR_NAME == "bundletool-all-1.18.2.jar"
+    assert ns.platforms.android_bundletool.BUNDLETOOL_URL.contains("1.18.2")
+
+    let st = std.sync.Shared.new_mutex(MockLiveSyncState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    let profile_env = std.sys.EnvMap.empty()
+        .set("NATIVESCRIPT_PROFILE_DIR", "/prof")?
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move profile_env),
+        ns.core.progress.ProgressSink.Null,
+        MockLiveSyncProcess(st),
+    } {
+        let jar_path = "/prof/bundletool/bundletool-all-1.18.2.jar"
+        std.sys.Fs.make_dir_all("/prof/bundletool")?
+        std.sys.write_text(jar_path, "FAKE_BUNDLETOOL_BYTES")?
+
+        let resolved = ns.platforms.android_bundletool.resolve_bundletool_jar()
+        assert resolved.is_some()
+        assert ns.fs.normalize_slashes(resolved ?? "") == jar_path
+
+        // SHA-256 verification: pass on real digest, fail on tamper or malformed digest.
+        let expected_sha = ns.core.hashes.sha256_hex(b"FAKE_BUNDLETOOL_BYTES")
+        ns.platforms.android_bundletool.verify_jar_sha256(jar_path, expected_sha)?
+        assert (try ns.platforms.android_bundletool.verify_jar_sha256(jar_path, "0000000000000000000000000000000000000000000000000000000000000000")).is_err()
+        assert (try ns.platforms.android_bundletool.verify_jar_sha256(jar_path, "not-hex")).is_err()
+
+        std.sys.write_text(jar_path, "TAMPERED_BUNDLETOOL_BYTES")?
+        let tamper_res = try ns.platforms.android_bundletool.verify_jar_sha256(jar_path, expected_sha)
+        assert tamper_res.is_err()
+        match tamper_res {
+            .Err(err) => assert err.code == "NS_BUNDLETOOL_CHECKSUM"
+            .Ok(_) => assert false
+        }
+
+        // Verify build-apks & install-apks args and execution.
+        let build_args = ns.platforms.android_bundletool.build_apks_args(
+            ns.platforms.android_bundletool.BundletoolApksSpec {
+                bundletool_jar: jar_path.clone(),
+                aab_path: "/out/app-release.aab",
+                out_apks_path: "/out/app-release.apks",
+                device_id: "emulator-5554",
+            },
+        )
+        assert build_args.contains("build-apks")
+        assert build_args.contains("--bundle=/out/app-release.aab")
+        assert build_args.contains("--output=/out/app-release.apks")
+        assert build_args.contains("--connected-device")
+        assert build_args.contains("--device-id=emulator-5554")
+
+        let inst_args = ns.platforms.android_bundletool.install_apks_args(
+            jar_path,
+            "/out/app-release.apks",
+            "emulator-5554",
+        )
+        assert inst_args.contains("install-apks")
+        assert inst_args.contains("--apks=/out/app-release.apks")
+        assert inst_args.contains("--device-id=emulator-5554")
+
+        ns.platforms.android_bundletool.build_and_install_aab(
+            "/out/app-release.aab",
+            "emulator-5554",
+            "/out/custom.apks",
+        )?
+    }
+
+    let calls = st.with_mutex { mut s => s.proc_calls.clone() }
+    assert calls.len() == 2u64
+    assert calls[0].contains("build-apks") && calls[0].contains("--output=/out/custom.apks") && calls[0].contains("--connected-device")
+    assert calls[1].contains("install-apks") && calls[1].contains("--apks=/out/custom.apks") && calls[1].contains("--device-id=emulator-5554")
+}
+
+test "livesync_engine_sync_once_memfs_mocks_and_loopback_frames" {
+    let st = std.sync.Shared.new_mutex(MockLiveSyncState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Empty,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        MockLiveSyncProgress(st),
+        MockLiveSyncProcess(st),
+        MockLiveSyncConfig,
+        MockLiveSyncBundler(st),
+        MockLiveSyncDriver(st),
+        MockLiveSyncDevices,
+        LiveSyncEngine.Live,
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let ls_port = std.sys.Net.local_port(listener)?
+
+        // Seed MemFs project with an existing .nshashes.livesync tracking stale.js + main.js
+        std.sys.Fs.make_dir_all("/proj/src")?
+        std.sys.Fs.make_dir_all("/proj/platforms/android")?
+        std.sys.write_text("/proj/src/main.js", "console.log('v2')")?
+
+        let prev_files: Map<str, str> = Map.new()
+        prev_files.insert("main.js", ns.core.hashes.sha256_hex(b"console.log('v1')"))
+        prev_files.insert("stale.js", ns.core.hashes.sha256_hex(b"old"))
+        let hashes_file = livesync_hashes_path("/proj", "platforms", .Android)?
+        ns.fs.write_text_atomic(hashes_file, ns.core.hashes.encode_nshashes(ns.core.hashes.HashManifest { files: prev_files }))?
+
+        let env_vars: Map<str, str> = Map.new()
+        env_vars.insert("livesyncPort", "$ls_port")
+
+        let req = ns.core.ports.LiveSyncRequest {
+            project_dir: "/proj",
+            platform: .Android,
+            device_id: .Some("emulator-5554"),
+            app_id: "org.nativescript.demo",
+            env_vars,
+        }
+
+        let summary = ns.core.ports.LiveSyncEngine.sync_once(req)?
+        assert summary.synced_files == 1u64
+        assert summary.deleted_files == 1u64
+        assert summary.restarts == 1u64
+
+        // Read the 3 queued frames from the real loopback listener: CREATE(main.js), DELETE(stale.js), DO_SYNC
+        let f1 = accept_and_read_frame(listener)?
+        let f2 = accept_and_read_frame(listener)?
+        let f3 = accept_and_read_frame(listener)?
+
+        let d1 = ns.platforms.devices.decode_livesync_frame(f1)
+        let d2 = ns.platforms.devices.decode_livesync_frame(f2)
+        let d3 = ns.platforms.devices.decode_livesync_frame(f3)
+        assert d1.is_some() && d2.is_some() && d3.is_some()
+        if d1 is .Some(frame1) {
+            assert frame1.op == ns.platforms.devices.LIVESYNC_OP_CREATE
+            assert frame1.rel_path == "app/main.js"
+            assert (std.text.from_utf8(frame1.content) ?? "") == "console.log('v2')"
+        }
+        if d2 is .Some(frame2) {
+            assert frame2.op == ns.platforms.devices.LIVESYNC_OP_DELETE
+            assert frame2.rel_path == "app/stale.js"
+        }
+        if d3 is .Some(frame3) {
+            assert frame3.op == ns.platforms.devices.LIVESYNC_OP_DO_SYNC
+            assert frame3.operation_uid.len() == 32u64
+        }
+
+        // Second sync_once with no changes is a clean no-op!
+        let second = ns.core.ports.LiveSyncEngine.sync_once(req)?
+        assert second.synced_files == 0u64
+        assert second.deleted_files == 0u64
+        assert second.restarts == 0u64
+
+        // Bounded watch_and_sync via LiveSyncEngine.Live terminates deterministically!
+        let watch_sum = ns.core.ports.LiveSyncEngine.watch_and_sync(req, .Some(1u64))?
+        assert watch_sum.synced_files == 0u64
+
+        // LiveSyncEngine.Live.start_debug_proxy returns Chrome DevTools URL!
+        let dbg_url = ns.core.ports.LiveSyncEngine.start_debug_proxy(0u16, ls_port, "org.nativescript.demo")?
+        assert dbg_url.starts_with("devtools://devtools/bundled/inspector.html?ws=127.0.0.1:")
+    }
+
+    let (compile_n, prepare_n, calls, ev_count) = st.with_mutex { mut s =>
+        (s.compile_calls, s.prepare_calls, s.proc_calls.clone(), s.events.len())
+    }
+    assert compile_n == 1u64
+    assert prepare_n == 1u64
+    assert ev_count >= 4u64
+    let saw_forward = false
+    for c in calls {
+        if c.contains("adb -s emulator-5554 forward tcp:") && c.contains("localabstract:org.nativescript.demo-livesync") {
+            saw_forward = true
+        }
+    }
+    assert saw_forward
+}
+
+test "livesync_os_watch_attaches_tempdir_and_honors_max_cycles" {
+    let st = std.sync.Shared.new_mutex(MockLiveSyncState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide {
+        std.sys.Fs = std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Signals.Live,
+        std.os.Libc,
+        MockLiveSyncProgress(st),
+        MockLiveSyncProcess(st),
+        MockLiveSyncConfig,
+        MockLiveSyncBundler(st),
+        MockLiveSyncDriver(st),
+        MockLiveSyncDevices,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("ns-livesync-watch")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all(ns.fs.join_path(root, "src"))?
+        std.sys.Fs.make_dir_all(ns.fs.join_path(root, "App_Resources"))?
+
+        let req = ns.core.ports.LiveSyncRequest {
+            project_dir: root,
+            platform: .Custom("windows"),
+            device_id: .Some("windows-local"),
+            app_id: "org.nativescript.demo",
+        }
+        let sum = watch_and_sync_os(req, .Some(1u64))?
+        assert sum.synced_files == 0u64
+        assert sum.deleted_files == 0u64
+    }
+}
