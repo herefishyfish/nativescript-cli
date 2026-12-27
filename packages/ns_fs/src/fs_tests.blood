@@ -183,7 +183,6 @@ test "resolve_profile_dir_and_cache_root_hardening_reject_tmp_fallback" {
     } {
         assert (try resolve_profile_dir(.None)).is_err()
         assert (try resolve_embedded_assets_cache_root()).is_err()
-        assert embedded_assets_cache_root() == ""
         assert (try resolve_asset_path(ASSET_GRADLE_PLUGIN_DIR)).is_err()
     }
 }

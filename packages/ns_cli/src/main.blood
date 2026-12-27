@@ -399,6 +399,7 @@ priv fn run_with_live_layers(
     std.os.ExitCleanup,
 } {
     let profile_override = pre.global.profile_dir.clone()
+    let path_override = pre.global.project_path.clone()
     let no_hooks = pre.global.no_hooks
     let verbose = pre.global.verbose
     let output_mode = pre.global.output_mode
@@ -415,7 +416,7 @@ priv fn run_with_live_layers(
         ns.platforms.bundler.Bundler.Live,
         ns.platforms.driver.PlatformDriver.Live,
         ns.platforms.driver.PlatformDriver.WithHooks,
-        ns.platforms.devices.DeviceBridge.Live,
+        ns.platforms.devices.DeviceBridge.LiveIn(path_override),
         ns.platforms.doctor.DoctorService.Live,
         ns.platforms.scaffold.ScaffoldService.Live,
         ns.platforms.appstore.AppStoreService.Live,

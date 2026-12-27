@@ -563,12 +563,6 @@ pub fn resolve_embedded_assets_cache_root() -> str needs { std.sys.Env } fails {
     ).with_hint("Set XDG_CACHE_HOME, HOME, LOCALAPPDATA, or USERPROFILE.")
 }
 
-/// Transitional compatibility wrapper over `resolve_embedded_assets_cache_root()`;
-/// returns `""` (never world-writable `/tmp`) when no per-user cache directory is configured.
-pub fn embedded_assets_cache_root() -> str needs { std.sys.Env } {
-    (try resolve_embedded_assets_cache_root()).ok() ?? ""
-}
-
 priv fn resolve_disk_asset_path(
     rel_path: str,
     require_file: bool,

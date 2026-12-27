@@ -200,7 +200,7 @@ test "effective_app_id_prefers_platform_override" {
         visionos: ApplePlatformConfig { id: .Some("org.app.vision"), discard_uncaught_js_exceptions: .Some(true) },
         tvos: ApplePlatformConfig { discard_uncaught_js_exceptions: .Some(true) },
     }
-    assert effective_app_id(cfg, .Android) == "org.app.android"
+    assert cfg.effective_app_id(.Android) == "org.app.android"
     assert cfg.effective_app_id(.Ios) == "org.app.ios"
     assert cfg.effective_app_id(.VisionOs) == "org.app.vision"
     assert cfg.effective_app_id(.Tvos) == "org.app.base"

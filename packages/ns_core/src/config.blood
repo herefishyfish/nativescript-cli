@@ -525,11 +525,6 @@ pub fn config_from_json(json_text: str, source_kind: ConfigSourceKind, source_fi
     }
 }
 
-/// Effective app ID for a given platform (`cfg.<platform>.id ?? cfg.id`).
-pub fn effective_app_id(cfg: NativeScriptConfig, platform: ns.core.model.PlatformKind) -> str {
-    cfg.effective_app_id(platform)
-}
-
 priv fn lookup_json_path(raw_json: str, parts: Vec<str>, start_idx: u64) -> Option<str> {
     let parsed = (try std.json.Value.parse(raw_json)).ok()
     let .Some(cur_root) = parsed else { return .None }
