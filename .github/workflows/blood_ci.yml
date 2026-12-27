@@ -30,21 +30,24 @@ jobs:
           - target: linux-x86_64
             os: ubuntu-latest
             blood_archive: blood-0.0.23-linux-x86_64.tar.gz
+            blood_sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
           - target: macos-arm64
             os: macos-latest
             blood_archive: blood-0.0.23-macos-arm64.tar.gz
+            blood_sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
           - target: windows-x86_64
             os: windows-latest
             blood_archive: blood-0.0.23-windows-x86_64.zip
+            blood_sha256: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       - name: Setup Node.js for dynamic config and hook tests
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
 
@@ -56,9 +59,22 @@ jobs:
           INSTALL_ROOT="${HOME}/.blood"
           mkdir -p "${INSTALL_ROOT}"
           URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${{ matrix.blood_archive }}"
+          EXPECTED_SHA256="${{ matrix.blood_sha256 }}"
           TMP_ARCHIVE="$(mktemp -t blood-XXXXXX.tar.gz)"
           trap 'rm -f "${TMP_ARCHIVE}"' EXIT
-          curl -fsSL "${URL}" -o "${TMP_ARCHIVE}"
+          curl -fsSL --proto '=https' --tlsv1.2 --max-redirs 5 "${URL}" -o "${TMP_ARCHIVE}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL_SHA256="$(sha256sum "${TMP_ARCHIVE}" | awk '{print tolower($1)}')"
+          elif command -v shasum >/dev/null 2>&1; then
+            ACTUAL_SHA256="$(shasum -a 256 "${TMP_ARCHIVE}" | awk '{print tolower($1)}')"
+          else
+            echo "error: neither sha256sum nor shasum is available" >&2
+            exit 1
+          fi
+          if [ "${ACTUAL_SHA256}" != "${EXPECTED_SHA256}" ]; then
+            echo "error: SHA-256 mismatch for ${{ matrix.blood_archive }}: expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA256}" >&2
+            exit 1
+          fi
           tar -xzf "${TMP_ARCHIVE}" -C "${INSTALL_ROOT}"
           BLOOD_BIN="$(find "${INSTALL_ROOT}" -type f -name blood -perm -u+x | head -n 1)"
           if [ -z "${BLOOD_BIN}" ]; then
@@ -78,9 +94,15 @@ jobs:
           $binDir = Join-Path $installRoot 'bin'
           New-Item -ItemType Directory -Force -Path $binDir | Out-Null
           $url = "https://github.com/anomalyco/blood/releases/download/v$($env:BLOOD_VERSION)/${{ matrix.blood_archive }}"
+          $expectedSha256 = '${{ matrix.blood_sha256 }}'
           $tmpZip = Join-Path $env:RUNNER_TEMP 'blood.zip'
           $tmpExtract = Join-Path $env:RUNNER_TEMP 'blood-extract'
-          Invoke-WebRequest -Uri $url -OutFile $tmpZip -UseBasicParsing
+          & curl.exe -fsSL --proto '=https' --tlsv1.2 --max-redirs 5 $url -o $tmpZip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $actualSha256 = (Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "SHA-256 mismatch for ${{ matrix.blood_archive }}: expected $expectedSha256, got $actualSha256"
+          }
           if (Test-Path $tmpExtract) { Remove-Item -Recurse -Force $tmpExtract }
           Expand-Archive -Path $tmpZip -DestinationPath $tmpExtract -Force
           $bloodExe = Get-ChildItem -Path $tmpExtract -Recurse -Filter 'blood.exe' | Select-Object -First 1

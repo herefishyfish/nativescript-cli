@@ -327,3 +327,167 @@ module.exports = function($$errors) {
         }
     }
 }
+
+test "HookRunnerLive hook_shim handles URL default params, destructured params, and unknown injector lookups" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.SystemStdio,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerLive,
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(false),
+    } {
+        if ns.core.ports.ProcessRunner.which("node").is_none() {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ns-hooks-shim-edge-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/hooks/after-check")?
+        std.sys.write_text(
+            "$dir/package.json",
+            "{\"name\":\"shim-edge-app\",\"version\":\"1.0.0\",\"nativescript\":{\"id\":\"org.nativescript.shimedge\"}}",
+        )?
+
+        // 1. Default params containing // and /* */ inside single, double, and template strings + real comments
+        std.sys.write_text(
+            "$dir/hooks/after-check/01-url-defaults.js",
+            """
+const path = require('path');
+module.exports = function(
+  /* leading block comment */
+  $$logger, // inline comment
+  endpoint = 'https://example.com/a/*keep*/?x=1',
+  altUrl = "https://cdn.example.com//v2",
+  tmplUrl = `https://tmpl.example.com/$${/* inner */ 'ok'}/*not-comment*/`,
+  $$fs,
+  $$injector,
+  hookArgs
+) {
+  $$fs.writeJson(path.join(process.env.NS_PROJECT_DIR, 'url-defaults-out.json'), {
+    endpoint,
+    altUrl,
+    tmplUrl,
+    platform: hookArgs.platform,
+    hasLogger: typeof $$logger.info === 'function',
+    unknownResolveIsUndefined: $$injector.resolve('$$nonExistentService') === undefined,
+    protoResolveIsUndefined: $$injector.resolve('toString') === undefined,
+    injectorSelfOk: $$injector.resolve('$$injector') === $$injector
+  });
+};
+""",
+        )?
+
+        // 2. Single-arg destructured hookArgs with default values
+        std.sys.write_text(
+            "$dir/hooks/after-check/02-destructured-args.js",
+            """
+const fs = require('fs');
+const path = require('path');
+module.exports = ({ platform, release = false, missing = 'fallback' } = {}) => {
+  fs.writeFileSync(
+    path.join(process.env.NS_PROJECT_DIR, 'destructured-args-out.json'),
+    JSON.stringify({ platform, release, missing })
+  );
+};
+""",
+        )?
+
+        // 3. Single-arg destructured services + hookArgs together
+        std.sys.write_text(
+            "$dir/hooks/after-check/03-destructured-services.js",
+            """
+const path = require('path');
+module.exports = ({ $$logger, $$projectData, $$fs, platform }) => {
+  $$logger.info('destructured-services-ran');
+  $$fs.writeJson(path.join($$projectData.projectDir, 'destructured-services-out.json'), {
+    projectName: $$projectData.projectName,
+    platform
+  });
+};
+""",
+        )?
+
+        // 4. Multi-param with destructured hookArgs alongside DI services
+        std.sys.write_text(
+            "$dir/hooks/after-check/04-multi-destructured.js",
+            """
+const path = require('path');
+module.exports = function($$fs, { platform, release = false }) {
+  $$fs.writeJson(path.join(process.env.NS_PROJECT_DIR, 'multi-destructured-out.json'), {
+    platform,
+    release
+  });
+};
+""",
+        )?
+
+        ns.core.ports.HookRunner.run_hook(dir, "after-check", "{\"platform\":\"android\",\"release\":true}")?
+
+        let url_val = ns.fs.read_json_value("$dir/url-defaults-out.json")?
+        assert match url_val.get_view("endpoint") { .Some(v) => v.to_owned().as_str() == .Some("https://example.com/a/*keep*/?x=1"), .None => false }
+        assert match url_val.get_view("altUrl") { .Some(v) => v.to_owned().as_str() == .Some("https://cdn.example.com//v2"), .None => false }
+        assert match url_val.get_view("tmplUrl") { .Some(v) => v.to_owned().as_str() == .Some("https://tmpl.example.com/ok/*not-comment*/"), .None => false }
+        assert match url_val.get_view("platform") { .Some(v) => v.to_owned().as_str() == .Some("android"), .None => false }
+        assert match url_val.get_view("hasLogger") { .Some(v) => v.to_owned() is .Bool { value: true }, .None => false }
+        assert match url_val.get_view("unknownResolveIsUndefined") { .Some(v) => v.to_owned() is .Bool { value: true }, .None => false }
+        assert match url_val.get_view("protoResolveIsUndefined") { .Some(v) => v.to_owned() is .Bool { value: true }, .None => false }
+        assert match url_val.get_view("injectorSelfOk") { .Some(v) => v.to_owned() is .Bool { value: true }, .None => false }
+
+        let dargs_val = ns.fs.read_json_value("$dir/destructured-args-out.json")?
+        assert match dargs_val.get_view("platform") { .Some(v) => v.to_owned().as_str() == .Some("android"), .None => false }
+        assert match dargs_val.get_view("release") { .Some(v) => v.to_owned() is .Bool { value: true }, .None => false }
+        assert match dargs_val.get_view("missing") { .Some(v) => v.to_owned().as_str() == .Some("fallback"), .None => false }
+
+        let dsvc_val = ns.fs.read_json_value("$dir/destructured-services-out.json")?
+        assert match dsvc_val.get_view("projectName") { .Some(v) => v.to_owned().as_str() == .Some("shim-edge-app"), .None => false }
+        assert match dsvc_val.get_view("platform") { .Some(v) => v.to_owned().as_str() == .Some("android"), .None => false }
+
+        let multi_val = ns.fs.read_json_value("$dir/multi-destructured-out.json")?
+        assert match multi_val.get_view("platform") { .Some(v) => v.to_owned().as_str() == .Some("android"), .None => false }
+        assert match multi_val.get_view("release") { .Some(v) => v.to_owned() is .Bool { value: true }, .None => false }
+    }
+}
+
+test "HookRunnerLive validates batch hook paths against cmd metacharacters and uses /d /c" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(false),
+    } {
+        // Safe .cmd hook -> runs with cmd /d /c
+        std.sys.Fs.make_dir_all("/batok/hooks/before-prepare")?
+        std.sys.write_text("/batok/hooks/before-prepare/run.cmd", "@echo ok\r\n")?
+        ns.core.ports.HookRunner.run_hook("/batok", "before-prepare", "{}")?
+
+        // Unsafe .bat hook containing cmd metacharacter `&` -> rejected before ProcessRunner is called
+        std.sys.Fs.make_dir_all("/batbad/hooks/before-prepare")?
+        std.sys.write_text("/batbad/hooks/before-prepare/a&calc.bat", "@echo nope\r\n")?
+        let bad_res = try ns.core.ports.HookRunner.run_hook("/batbad", "before-prepare", "{}")
+        assert bad_res.is_err()
+        if bad_res.err() is .Some(err) {
+            assert err.kind is .HookFailed
+            assert err.code == "NS_HOOK_UNSAFE_PATH"
+        }
+    }
+
+    let ok = std.sync.Shared.with_mutex(shared_proc, |mut st| {
+        st.calls.len() == 1
+            && st.calls[0].program == "cmd"
+            && st.calls[0].args.len() == 3
+            && st.calls[0].args[0] == "/d"
+            && st.calls[0].args[1] == "/c"
+    })
+    assert ok
+}

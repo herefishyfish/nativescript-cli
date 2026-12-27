@@ -4,9 +4,9 @@ Installs the native Blood NativeScript CLI (`ns.exe`) and `tns` / `nativescript`
 
 .DESCRIPTION
 Downloads the matching Windows release archive from GitHub Releases (or installs a local build
-from `target\ns.exe` when `-Local` is passed), verifies SHA-256 checksums when `SHA256SUMS.txt`
-is present, installs `ns.exe`, `tns.cmd`, and `nativescript.cmd` into `%LOCALAPPDATA%\NativeScript\bin`,
-and prints PATH instructions.
+from `target\ns.exe` when `-Local` is passed), enforces TLS 1.2+ and HTTPS-only redirects,
+verifies SHA-256 checksums fail-closed against `SHA256SUMS.txt`, installs `ns.exe`, `tns.cmd`,
+and `nativescript.cmd` into `%LOCALAPPDATA%\NativeScript\bin`, and prints PATH instructions.
 #>
 [CmdletBinding()]
 param(
@@ -21,20 +21,134 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Enforce TLS 1.2+ on Windows PowerShell 5.1 (.NET Framework defaults can allow older protocols).
+if ($PSVersionTable.PSEdition -ne 'Core') {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+    } catch {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    }
+}
+
+$RepoPattern = '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+$VersionPattern = '^(latest|v?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?)$'
+
 function Resolve-TargetArchive {
     $arch = if ($env:PROCESSOR_ARCHITECTURE -match 'ARM64') { "arm64" } else { "x86_64" }
     return "ns-windows-$arch.zip"
 }
 
-function Verify-Sha256IfPresent {
+function Assert-ValidReleaseInputs {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoValue,
+        [Parameter(Mandatory = $true)][string]$VersionValue
+    )
+
+    if ($RepoValue -cnotmatch $RepoPattern) {
+        throw "Invalid repository '$RepoValue'. Expected 'owner/repo' matching $RepoPattern."
+    }
+    $repoParts = $RepoValue.Split('/')
+    if ($repoParts.Length -ne 2 -or $repoParts[0] -eq '.' -or $repoParts[0] -eq '..' -or $repoParts[1] -eq '.' -or $repoParts[1] -eq '..') {
+        throw "Invalid repository '$RepoValue'. Owner and repository segments must not be '.' or '..'."
+    }
+    if ($VersionValue -cnotmatch $VersionPattern) {
+        throw "Invalid version '$VersionValue'. Expected 'latest' or a semantic version matching $VersionPattern."
+    }
+}
+
+function Invoke-HttpsDownload {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [Parameter(Mandatory = $true)][string]$OutFile,
+        [int]$MaxRedirects = 5
+    )
+
+    $currentUri = [System.Uri]$Uri
+    if ($currentUri.Scheme -ine 'https') {
+        throw "Refusing non-HTTPS download URL: '$Uri'"
+    }
+
+    for ($hop = 0; $hop -le $MaxRedirects; $hop++) {
+        $req = [System.Net.HttpWebRequest]::Create($currentUri)
+        $req.Method = "GET"
+        $req.AllowAutoRedirect = $false
+        $req.UserAgent = "nativescript-cli-installer"
+        $req.Timeout = 60000
+        $req.ReadWriteTimeout = 120000
+
+        $resp = $null
+        try {
+            try {
+                $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+            } catch [System.Net.WebException] {
+                if ($_.Exception.Response -is [System.Net.HttpWebResponse]) {
+                    $resp = [System.Net.HttpWebResponse]$_.Exception.Response
+                } else {
+                    throw
+                }
+            }
+
+            $status = [int]$resp.StatusCode
+            if ($status -eq 301 -or $status -eq 302 -or $status -eq 303 -or $status -eq 307 -or $status -eq 308) {
+                $location = $resp.Headers["Location"]
+                $resp.Close()
+                $resp = $null
+                if (-not $location) {
+                    throw "Redirect ($status) without Location header while downloading '$currentUri'."
+                }
+                if ($hop -ge $MaxRedirects) {
+                    throw "Too many redirects (>$MaxRedirects) while downloading '$Uri'."
+                }
+                $nextUri = New-Object System.Uri($currentUri, $location)
+                if ($nextUri.Scheme -ine 'https') {
+                    throw "Refusing insecure redirect from '$currentUri' to '$nextUri' (HTTPS required)."
+                }
+                $currentUri = $nextUri
+                continue
+            }
+
+            if ($status -ne 200) {
+                throw "HTTP $status downloading '$currentUri'."
+            }
+            if ($resp.ResponseUri.Scheme -ine 'https') {
+                throw "Refusing non-HTTPS final response URI '$($resp.ResponseUri)'."
+            }
+
+            $inStream = $null
+            $outStream = $null
+            try {
+                $inStream = $resp.GetResponseStream()
+                $outStream = [System.IO.File]::Create($OutFile)
+                $inStream.CopyTo($outStream)
+                $outStream.Flush()
+            } catch {
+                if ($outStream) { $outStream.Dispose(); $outStream = $null }
+                if (Test-Path -LiteralPath $OutFile) {
+                    Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+                }
+                throw
+            } finally {
+                if ($outStream) { $outStream.Dispose() }
+                if ($inStream) { $inStream.Dispose() }
+            }
+            return
+        } finally {
+            if ($resp) { $resp.Close() }
+        }
+    }
+
+    throw "Too many redirects while downloading '$Uri'."
+}
+
+function Verify-Sha256 {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
         [Parameter(Mandatory = $true)][string]$ExpectedName,
-        [string]$ChecksumsPath
+        [Parameter(Mandatory = $true)][string]$ChecksumsPath
     )
 
     if (-not $ChecksumsPath -or -not (Test-Path -LiteralPath $ChecksumsPath)) {
-        return
+        throw "Required SHA-256 checksum file not found: '$ChecksumsPath'."
     }
 
     $lines = Get-Content -LiteralPath $ChecksumsPath -ErrorAction Stop
@@ -53,8 +167,7 @@ function Verify-Sha256IfPresent {
     }
 
     if (-not $expectedHash) {
-        Write-Warning "Checksum file '$ChecksumsPath' has no entry for '$ExpectedName'; skipping checksum verification."
-        return
+        throw "Checksum file '$ChecksumsPath' has no SHA-256 entry for '$ExpectedName'."
     }
 
     $actualHash = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -105,7 +218,9 @@ try {
             if (Test-Path -LiteralPath $adjacent) { $adjacent } else { "" }
         }
 
-        Verify-Sha256IfPresent -FilePath $resolvedLocal -ExpectedName (Split-Path -Leaf $resolvedLocal) -ChecksumsPath $localChecksums
+        if ($ChecksumFile -or $localChecksums) {
+            Verify-Sha256 -FilePath $resolvedLocal -ExpectedName (Split-Path -Leaf $resolvedLocal) -ChecksumsPath $localChecksums
+        }
 
         if ($resolvedLocal.EndsWith(".zip", [System.StringComparison]::OrdinalIgnoreCase)) {
             $extractDir = Join-Path $tmpRoot "extract"
@@ -119,6 +234,8 @@ try {
             $sourceBinary = $resolvedLocal
         }
     } else {
+        Assert-ValidReleaseInputs -RepoValue $Repo -VersionValue $Version
+
         $archive = Resolve-TargetArchive
         $baseUrl = if ($Version -eq "latest") {
             "https://github.com/$Repo/releases/latest/download"
@@ -133,16 +250,12 @@ try {
         $checksumPath = Join-Path $tmpRoot "SHA256SUMS.txt"
 
         Write-Host "Downloading $archiveUrl ..."
-        Invoke-WebRequest -Uri $archiveUrl -OutFile $archivePath -UseBasicParsing
+        Invoke-HttpsDownload -Uri $archiveUrl -OutFile $archivePath -MaxRedirects 5
 
-        try {
-            Invoke-WebRequest -Uri $checksumUrl -OutFile $checksumPath -UseBasicParsing -ErrorAction Stop
-        } catch {
-            Write-Warning "Could not download SHA256SUMS.txt from $checksumUrl; continuing without checksum verification."
-            $checksumPath = ""
-        }
+        Write-Host "Downloading $checksumUrl ..."
+        Invoke-HttpsDownload -Uri $checksumUrl -OutFile $checksumPath -MaxRedirects 5
 
-        Verify-Sha256IfPresent -FilePath $archivePath -ExpectedName $archive -ChecksumsPath $checksumPath
+        Verify-Sha256 -FilePath $archivePath -ExpectedName $archive -ChecksumsPath $checksumPath
 
         $extractDir = Join-Path $tmpRoot "extract"
         Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force

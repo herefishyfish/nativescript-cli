@@ -19,7 +19,7 @@ env:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Verify & Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -31,32 +31,36 @@ jobs:
             binary: ns.exe
             archive: ns-windows-x86_64.zip
             blood_archive: blood-0.0.23-windows-x86_64.zip
+            blood_sha256: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
           - target: macos-arm64
             os: macos-14
             binary: ns
             archive: ns-macos-arm64.tar.gz
             blood_archive: blood-0.0.23-macos-arm64.tar.gz
-          - target: macos-x86_64
-            os: macos-15-intel
-            binary: ns
-            archive: ns-macos-x86_64.tar.gz
-            blood_archive: blood-0.0.23-macos-x86_64.tar.gz
+            blood_sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
           - target: linux-x86_64
             os: ubuntu-latest
             binary: ns
             archive: ns-linux-x86_64.tar.gz
             blood_archive: blood-0.0.23-linux-x86_64.tar.gz
+            blood_sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
           - target: linux-arm64
             os: ubuntu-24.04-arm
             binary: ns
             archive: ns-linux-arm64.tar.gz
             blood_archive: blood-0.0.23-linux-arm64.tar.gz
+            blood_sha256: d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+
+      - name: Setup Node.js for dynamic config and hook tests
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
 
       - name: Install Blood ${{ env.BLOOD_VERSION }} (Unix)
         if: runner.os != 'Windows'
@@ -66,9 +70,22 @@ jobs:
           INSTALL_ROOT="${HOME}/.blood"
           mkdir -p "${INSTALL_ROOT}"
           URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${{ matrix.blood_archive }}"
+          EXPECTED_SHA256="${{ matrix.blood_sha256 }}"
           TMP_ARCHIVE="$(mktemp -t blood-XXXXXX.tar.gz)"
           trap 'rm -f "${TMP_ARCHIVE}"' EXIT
-          curl -fsSL "${URL}" -o "${TMP_ARCHIVE}"
+          curl -fsSL --proto '=https' --tlsv1.2 --max-redirs 5 "${URL}" -o "${TMP_ARCHIVE}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL_SHA256="$(sha256sum "${TMP_ARCHIVE}" | awk '{print tolower($1)}')"
+          elif command -v shasum >/dev/null 2>&1; then
+            ACTUAL_SHA256="$(shasum -a 256 "${TMP_ARCHIVE}" | awk '{print tolower($1)}')"
+          else
+            echo "error: neither sha256sum nor shasum is available" >&2
+            exit 1
+          fi
+          if [ "${ACTUAL_SHA256}" != "${EXPECTED_SHA256}" ]; then
+            echo "error: SHA-256 mismatch for ${{ matrix.blood_archive }}: expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA256}" >&2
+            exit 1
+          fi
           tar -xzf "${TMP_ARCHIVE}" -C "${INSTALL_ROOT}"
           BLOOD_BIN="$(find "${INSTALL_ROOT}" -type f -name blood | head -n 1)"
           chmod +x "${BLOOD_BIN}"
@@ -84,9 +101,15 @@ jobs:
           $binDir = Join-Path $installRoot 'bin'
           New-Item -ItemType Directory -Force -Path $binDir | Out-Null
           $url = "https://github.com/anomalyco/blood/releases/download/v$($env:BLOOD_VERSION)/${{ matrix.blood_archive }}"
+          $expectedSha256 = '${{ matrix.blood_sha256 }}'
           $tmpZip = Join-Path $env:RUNNER_TEMP 'blood.zip'
           $tmpExtract = Join-Path $env:RUNNER_TEMP 'blood-extract'
-          Invoke-WebRequest -Uri $url -OutFile $tmpZip -UseBasicParsing
+          & curl.exe -fsSL --proto '=https' --tlsv1.2 --max-redirs 5 $url -o $tmpZip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $actualSha256 = (Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "SHA-256 mismatch for ${{ matrix.blood_archive }}: expected $expectedSha256, got $actualSha256"
+          }
           if (Test-Path $tmpExtract) { Remove-Item -Recurse -Force $tmpExtract }
           Expand-Archive -Path $tmpZip -DestinationPath $tmpExtract -Force
           $bloodExe = Get-ChildItem -Path $tmpExtract -Recurse -Filter 'blood.exe' | Select-Object -First 1
@@ -97,6 +120,27 @@ jobs:
           Copy-Item -Path (Join-Path $srcDir '*') -Destination $binDir -Recurse -Force
           Add-Content -Path $env:GITHUB_PATH -Value $binDir
           & .\scripts\blood.ps1 --version
+
+      - name: Check and test before release build (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check
+          blood test --engine vm -k ns.core
+          blood test
+
+      - name: Check and test before release build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\scripts\blood.ps1 check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\scripts\blood.ps1 test --engine vm -k ns.core
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\scripts\blood.ps1 test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build and package release binary (Unix)
         if: runner.os != 'Windows'
@@ -122,7 +166,7 @@ jobs:
           Compress-Archive -Path "dist\pkg\${{ matrix.binary }}" -DestinationPath "dist\${{ matrix.archive }}" -Force
 
       - name: Upload target archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-${{ matrix.target }}
           path: dist/${{ matrix.archive }}
@@ -138,7 +182,7 @@ jobs:
 
     steps:
       - name: Download all target archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: release-assets
           pattern: release-*
@@ -154,7 +198,7 @@ jobs:
 
       - name: Publish release artifacts
         if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true

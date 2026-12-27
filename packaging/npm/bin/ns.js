@@ -5,11 +5,57 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const https = require('https');
-const http = require('http');
 const crypto = require('crypto');
 const { spawnSync } = require('child_process');
 
 const pkg = require('../package.json');
+
+const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const VERSION_RE = /^(latest|v?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?)$/;
+const EXACT_VERSION_RE = /^v?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$/;
+const MAX_REDIRECTS = 5;
+
+function validateRepo(repo) {
+	if (typeof repo !== 'string' || !REPO_RE.test(repo)) {
+		throw new Error(`Invalid repository "${repo}": expected owner/repo matching ${REPO_RE}`);
+	}
+	const [owner, name] = repo.split('/');
+	if (owner === '.' || owner === '..' || name === '.' || name === '..') {
+		throw new Error(`Invalid repository "${repo}": segments must not be "." or ".."`);
+	}
+	return repo;
+}
+
+function validateVersion(version) {
+	if (typeof version !== 'string' || !VERSION_RE.test(version)) {
+		throw new Error(`Invalid version "${version}": expected "latest" or semver matching ${VERSION_RE}`);
+	}
+	return version;
+}
+
+function normalizeTag(version) {
+	return version.startsWith('v') ? version : `v${version}`;
+}
+
+function sanitizeRepoId(repo) {
+	const lowered = repo.toLowerCase();
+	const slug = lowered.replace(/[^a-z0-9._-]+/g, '_');
+	const shortHash = crypto.createHash('sha256').update(lowered).digest('hex').slice(0, 8);
+	return `${slug}-${shortHash}`;
+}
+
+function assertHttpsUrl(urlStr) {
+	let parsed;
+	try {
+		parsed = new URL(urlStr);
+	} catch (_) {
+		throw new Error(`Invalid URL: ${urlStr}`);
+	}
+	if (parsed.protocol !== 'https:') {
+		throw new Error(`Refusing non-HTTPS URL: ${urlStr}`);
+	}
+	return parsed;
+}
 
 function resolvePlatformTarget() {
 	const platformMap = {
@@ -35,25 +81,112 @@ function resolvePlatformTarget() {
 	};
 }
 
-function resolveCacheDir(versionTag, target) {
+function resolveCacheDir(repoScope, versionTag, target) {
 	if (process.env.NS_CLI_CACHE_DIR) {
-		return path.join(path.resolve(process.env.NS_CLI_CACHE_DIR), versionTag, target);
+		return path.join(path.resolve(process.env.NS_CLI_CACHE_DIR), repoScope, versionTag, target);
 	}
 	if (process.platform === 'win32') {
 		const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-		return path.join(base, 'NativeScript', 'cache', versionTag, target);
+		return path.join(base, 'NativeScript', 'cache', repoScope, versionTag, target);
 	}
 	const xdg = process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache');
-	return path.join(xdg, 'nativescript-cli', versionTag, target);
+	return path.join(xdg, 'nativescript-cli', repoScope, versionTag, target);
+}
+
+function httpsRequest(urlStr, options) {
+	assertHttpsUrl(urlStr);
+	return new Promise((resolve, reject) => {
+		const req = https.get(
+			urlStr,
+			Object.assign(
+				{
+					minVersion: 'TLSv1.2',
+					headers: { 'User-Agent': `nativescript-cli-npm/${pkg.version}` },
+				},
+				options || {}
+			),
+			resolve
+		);
+		req.on('error', reject);
+	});
+}
+
+async function resolveLatestTagFromRedirect(repo) {
+	let currentUrl = `https://github.com/${repo}/releases/latest`;
+	for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+		const res = await httpsRequest(currentUrl);
+		res.resume();
+		if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+			const nextUrl = new URL(res.headers.location, currentUrl).toString();
+			assertHttpsUrl(nextUrl);
+			const match = nextUrl.match(/\/releases\/tag\/([^/?#]+)$/);
+			if (match) {
+				const tag = decodeURIComponent(match[1]);
+				if (!EXACT_VERSION_RE.test(tag)) {
+					throw new Error(`Resolved release tag "${tag}" does not match expected semver format`);
+				}
+				return normalizeTag(tag);
+			}
+			currentUrl = nextUrl;
+			continue;
+		}
+		break;
+	}
+	return null;
+}
+
+async function resolveLatestTagFromApi(repo, redirectsLeft) {
+	const remaining = redirectsLeft === undefined ? MAX_REDIRECTS : redirectsLeft;
+	let currentUrl = `https://api.github.com/repos/${repo}/releases/latest`;
+	for (let hop = 0; hop <= remaining; hop++) {
+		const res = await httpsRequest(currentUrl, {
+			headers: {
+				'User-Agent': `nativescript-cli-npm/${pkg.version}`,
+				Accept: 'application/vnd.github+json',
+			},
+		});
+		if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+			res.resume();
+			const nextUrl = new URL(res.headers.location, currentUrl).toString();
+			assertHttpsUrl(nextUrl);
+			currentUrl = nextUrl;
+			continue;
+		}
+		if (res.statusCode !== 200) {
+			res.resume();
+			throw new Error(`HTTP ${res.statusCode} querying latest release for ${repo}`);
+		}
+		const chunks = [];
+		for await (const chunk of res) {
+			chunks.push(chunk);
+		}
+		const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+		if (!data || typeof data.tag_name !== 'string' || !EXACT_VERSION_RE.test(data.tag_name)) {
+			throw new Error(`GitHub API returned invalid tag_name for ${repo}`);
+		}
+		return normalizeTag(data.tag_name);
+	}
+	throw new Error(`Too many redirects querying latest release for ${repo}`);
+}
+
+async function resolveLatestTag(repo) {
+	const fromRedirect = await resolveLatestTagFromRedirect(repo);
+	if (fromRedirect) {
+		return fromRedirect;
+	}
+	return resolveLatestTagFromApi(repo);
 }
 
 function downloadToFile(urlStr, destPath, redirectsLeft) {
-	const remaining = redirectsLeft === undefined ? 5 : redirectsLeft;
+	const remaining = redirectsLeft === undefined ? MAX_REDIRECTS : redirectsLeft;
+	assertHttpsUrl(urlStr);
 	return new Promise((resolve, reject) => {
-		const client = urlStr.startsWith('http://') ? http : https;
-		const req = client.get(
+		const req = https.get(
 			urlStr,
-			{ headers: { 'User-Agent': `nativescript-cli-npm/${pkg.version}` } },
+			{
+				minVersion: 'TLSv1.2',
+				headers: { 'User-Agent': `nativescript-cli-npm/${pkg.version}` },
+			},
 			(res) => {
 				if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
 					res.resume();
@@ -61,7 +194,14 @@ function downloadToFile(urlStr, destPath, redirectsLeft) {
 						reject(new Error(`Too many redirects downloading ${urlStr}`));
 						return;
 					}
-					const nextUrl = new URL(res.headers.location, urlStr).toString();
+					let nextUrl;
+					try {
+						nextUrl = new URL(res.headers.location, urlStr).toString();
+						assertHttpsUrl(nextUrl);
+					} catch (err) {
+						reject(err);
+						return;
+					}
 					downloadToFile(nextUrl, destPath, remaining - 1).then(resolve, reject);
 					return;
 				}
@@ -89,8 +229,10 @@ function sha256File(filePath) {
 	return hash.digest('hex').toLowerCase();
 }
 
-function verifyChecksumIfPresent(archivePath, archiveName, sumsPath) {
-	if (!fs.existsSync(sumsPath)) return;
+function verifyChecksum(archivePath, archiveName, sumsPath) {
+	if (!fs.existsSync(sumsPath)) {
+		throw new Error(`Required checksum file not found: ${sumsPath}`);
+	}
 	const lines = fs.readFileSync(sumsPath, 'utf8').split(/\r?\n/);
 	let expected = null;
 	for (const line of lines) {
@@ -100,7 +242,9 @@ function verifyChecksumIfPresent(archivePath, archiveName, sumsPath) {
 			break;
 		}
 	}
-	if (!expected) return;
+	if (!expected) {
+		throw new Error(`SHA256SUMS.txt does not contain an entry for ${archiveName}`);
+	}
 	const actual = sha256File(archivePath);
 	if (actual !== expected) {
 		throw new Error(`SHA-256 mismatch for ${archiveName}: expected ${expected}, got ${actual}`);
@@ -149,18 +293,21 @@ async function ensureNativeBinary() {
 	}
 
 	const info = resolvePlatformTarget();
-	const versionTag = process.env.NS_CLI_VERSION || 'latest';
-	const cacheDir = resolveCacheDir(versionTag, info.target);
+	const repo = validateRepo(process.env.NS_RELEASE_REPO || 'NativeScript/nativescript-cli');
+	const rawVersion = validateVersion(process.env.NS_CLI_VERSION || 'latest');
+	const resolvedTag = rawVersion === 'latest'
+		? await resolveLatestTag(repo)
+		: normalizeTag(rawVersion);
+
+	const repoScope = sanitizeRepoId(repo);
+	const cacheDir = resolveCacheDir(repoScope, resolvedTag, info.target);
 	const cachedBin = path.join(cacheDir, info.binaryName);
 
 	if (fs.existsSync(cachedBin)) {
 		return cachedBin;
 	}
 
-	const repo = process.env.NS_RELEASE_REPO || 'NativeScript/nativescript-cli';
-	const baseUrl = versionTag === 'latest'
-		? `https://github.com/${repo}/releases/latest/download`
-		: `https://github.com/${repo}/releases/download/${versionTag.startsWith('v') ? versionTag : `v${versionTag}`}`;
+	const baseUrl = `https://github.com/${repo}/releases/download/${resolvedTag}`;
 
 	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ns-npm-bin-'));
 	try {
@@ -168,12 +315,8 @@ async function ensureNativeBinary() {
 		const sumsPath = path.join(tmpDir, 'SHA256SUMS.txt');
 
 		await downloadToFile(`${baseUrl}/${info.archive}`, archivePath);
-		try {
-			await downloadToFile(`${baseUrl}/SHA256SUMS.txt`, sumsPath);
-		} catch (_) {
-			// Checksums file is optional when pointing at custom mirrors or prereleases.
-		}
-		verifyChecksumIfPresent(archivePath, info.archive, sumsPath);
+		await downloadToFile(`${baseUrl}/SHA256SUMS.txt`, sumsPath);
+		verifyChecksum(archivePath, info.archive, sumsPath);
 
 		const extractDir = path.join(tmpDir, 'extract');
 		extractArchive(archivePath, extractDir, info.isWin);
@@ -208,7 +351,19 @@ async function main() {
 	process.exit(res.status === null ? 1 : res.status);
 }
 
-main().catch((err) => {
-	process.stderr.write(`ns launcher error: ${err && err.message ? err.message : String(err)}\n`);
-	process.exit(1);
-});
+if (require.main === module) {
+	main().catch((err) => {
+		process.stderr.write(`ns launcher error: ${err && err.message ? err.message : String(err)}\n`);
+		process.exit(1);
+	});
+} else {
+	module.exports = {
+		validateRepo,
+		validateVersion,
+		normalizeTag,
+		sanitizeRepoId,
+		assertHttpsUrl,
+		resolveCacheDir,
+		verifyChecksum,
+	};
+}

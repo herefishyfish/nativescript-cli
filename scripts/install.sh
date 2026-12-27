@@ -7,6 +7,7 @@ REPO="${NS_RELEASE_REPO:-NativeScript/nativescript-cli}"
 INSTALL_DIR="${NS_INSTALL_DIR:-$HOME/.local/bin}"
 LOCAL_BIN=""
 CHECKSUM_FILE=""
+EXPLICIT_CHECKSUMS=0
 
 usage() {
 	cat <<'EOF'
@@ -17,7 +18,7 @@ Options:
   --version <tag>       Release tag to download (default: latest)
   --repo <owner/repo>   GitHub repository for releases (default: NativeScript/nativescript-cli)
   --dir <path>          Install directory (default: $NS_INSTALL_DIR or $HOME/.local/bin)
-  --checksums <file>    Optional SHA256SUMS.txt file to verify against
+  --checksums <file>    SHA256SUMS.txt file to verify against (required for remote downloads)
   -h, --help            Show this help message
 EOF
 }
@@ -47,6 +48,7 @@ while [ "$#" -gt 0 ]; do
 		--checksums)
 			[ "$#" -ge 2 ] || { printf 'error: --checksums requires a path\n' >&2; exit 1; }
 			CHECKSUM_FILE="$2"
+			EXPLICIT_CHECKSUMS=1
 			shift 2
 			;;
 		-h|--help)
@@ -60,6 +62,23 @@ while [ "$#" -gt 0 ]; do
 			;;
 	esac
 done
+
+validate_release_inputs() {
+	if ! printf '%s\n' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+		printf 'error: invalid repository "%s" (expected owner/repo)\n' "$REPO" >&2
+		exit 1
+	fi
+	case "$REPO" in
+		./*|*/.|../*|*/..)
+			printf 'error: invalid repository "%s"\n' "$REPO" >&2
+			exit 1
+			;;
+	esac
+	if ! printf '%s\n' "$VERSION" | grep -Eq '^(latest|v?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?)$'; then
+		printf 'error: invalid version "%s"\n' "$VERSION" >&2
+		exit 1
+	fi
+}
 
 detect_os() {
 	case "$(uname -s)" in
@@ -89,6 +108,7 @@ sha256_file() {
 	elif command -v shasum >/dev/null 2>&1; then
 		shasum -a 256 "$1" | awk '{print tolower($1)}'
 	else
+		printf 'error: neither sha256sum nor shasum is installed; cannot verify SHA-256 checksum\n' >&2
 		return 1
 	fi
 }
@@ -98,7 +118,10 @@ verify_checksum() {
 	expected_name="$2"
 	sums_path="$3"
 
-	[ -n "$sums_path" ] && [ -f "$sums_path" ] || return 0
+	if [ -z "$sums_path" ] || [ ! -f "$sums_path" ]; then
+		printf 'error: required SHA-256 checksum file not found: %s\n' "${sums_path:-<none>}" >&2
+		exit 1
+	fi
 
 	expected_hash="$(awk -v name="$expected_name" '
 		$0 !~ /^#/ && NF >= 2 {
@@ -113,14 +136,19 @@ verify_checksum() {
 	' "$sums_path")"
 
 	if [ -z "$expected_hash" ]; then
-		printf 'warning: %s has no entry for %s; skipping checksum verification\n' "$sums_path" "$expected_name" >&2
-		return 0
+		printf 'error: %s has no SHA-256 entry for %s\n' "$sums_path" "$expected_name" >&2
+		exit 1
 	fi
 
-	actual_hash="$(sha256_file "$file_path" || true)"
+	if ! printf '%s\n' "$expected_hash" | grep -Eq '^[0-9a-f]{64}$'; then
+		printf 'error: malformed SHA-256 entry for %s in %s\n' "$expected_name" "$sums_path" >&2
+		exit 1
+	fi
+
+	actual_hash="$(sha256_file "$file_path")" || exit 1
 	if [ -z "$actual_hash" ]; then
-		printf 'warning: neither sha256sum nor shasum found; skipping checksum verification\n' >&2
-		return 0
+		printf 'error: failed to compute SHA-256 for %s\n' "$file_path" >&2
+		exit 1
 	fi
 
 	if [ "$actual_hash" != "$expected_hash" ]; then
@@ -133,10 +161,17 @@ verify_checksum() {
 download_file() {
 	url="$1"
 	dest="$2"
+	case "$url" in
+		https://*) ;;
+		*)
+			printf 'error: refusing non-HTTPS download URL: %s\n' "$url" >&2
+			exit 1
+			;;
+	esac
 	if command -v curl >/dev/null 2>&1; then
-		curl -fsSL "$url" -o "$dest"
+		curl -fsSL --proto '=https' --tlsv1.2 --max-redirs 5 "$url" -o "$dest"
 	elif command -v wget >/dev/null 2>&1; then
-		wget -qO "$dest" "$url"
+		wget --https-only --secure-protocol=TLSv1_2 --max-redirect=5 -qO "$dest" "$url"
 	else
 		printf 'error: curl or wget is required to download release artifacts\n' >&2
 		exit 1
@@ -157,7 +192,9 @@ if [ -n "$LOCAL_BIN" ]; then
 		ADJACENT="$(dirname "$LOCAL_BIN")/SHA256SUMS.txt"
 		[ -f "$ADJACENT" ] && CHECKSUM_FILE="$ADJACENT"
 	fi
-	verify_checksum "$LOCAL_BIN" "$(basename "$LOCAL_BIN")" "$CHECKSUM_FILE"
+	if [ "$EXPLICIT_CHECKSUMS" -eq 1 ] || [ -n "$CHECKSUM_FILE" ]; then
+		verify_checksum "$LOCAL_BIN" "$(basename "$LOCAL_BIN")" "$CHECKSUM_FILE"
+	fi
 	case "$LOCAL_BIN" in
 		*.tar.gz|*.tgz)
 			mkdir -p "$TMP_DIR/extract"
@@ -170,6 +207,7 @@ if [ -n "$LOCAL_BIN" ]; then
 			;;
 	esac
 else
+	validate_release_inputs
 	OS="$(detect_os)"
 	ARCH="$(detect_arch)"
 	ARCHIVE="ns-${OS}-${ARCH}.tar.gz"
@@ -188,11 +226,12 @@ else
 	printf 'Downloading %s/%s ...\n' "$BASE_URL" "$ARCHIVE"
 	download_file "${BASE_URL}/${ARCHIVE}" "$ARCHIVE_PATH"
 
-	if download_file "${BASE_URL}/SHA256SUMS.txt" "$SUMS_PATH" 2>/dev/null; then
-		verify_checksum "$ARCHIVE_PATH" "$ARCHIVE" "$SUMS_PATH"
-	else
-		printf 'warning: SHA256SUMS.txt not found at %s; continuing without checksum verification\n' "$BASE_URL" >&2
+	printf 'Downloading %s/SHA256SUMS.txt ...\n' "$BASE_URL"
+	if ! download_file "${BASE_URL}/SHA256SUMS.txt" "$SUMS_PATH"; then
+		printf 'error: failed to download required SHA256SUMS.txt from %s\n' "$BASE_URL" >&2
+		exit 1
 	fi
+	verify_checksum "$ARCHIVE_PATH" "$ARCHIVE" "$SUMS_PATH"
 
 	mkdir -p "$TMP_DIR/extract"
 	tar -xzf "$ARCHIVE_PATH" -C "$TMP_DIR/extract"
