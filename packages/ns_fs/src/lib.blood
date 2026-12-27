@@ -445,15 +445,13 @@ priv fn walk_up_for_asset(start_dir: str, rel_path: str) -> Option<str> needs { 
 }
 
 /// Locates the root directory containing preserved CLI runtime assets.
-/// Resolution order:
+/// Resolution order (never trusts untrusted CWD / `.` / `PWD`):
 /// 1. `NS_CLI_ASSETS_DIR` environment variable override
 /// 2. Walking upward from `std.sys.Process.self_path()`
-/// 3. Walking upward from current working directory (`.` / `PWD`)
 pub fn find_assets_root() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    if std.sys.Env.var("NS_CLI_ASSETS_DIR") is .Some(override_dir) {
-        let trimmed = override_dir.trim()
-        if !trimmed.is_empty() && path_exists(trimmed) {
-            return .Some(trimmed)
+    if non_empty_env("NS_CLI_ASSETS_DIR") is .Some(override_dir) {
+        if path_exists(override_dir) {
+            return .Some(override_dir)
         }
     }
 
@@ -473,16 +471,6 @@ pub fn find_assets_root() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sy
         }
     }
 
-    if has_asset_marker(".", ASSET_IMAGE_DEFINITIONS) || has_asset_marker(".", ASSET_GRADLE_PLUGIN_DIR) {
-        return .Some(".")
-    }
-
-    if std.sys.Env.var("PWD") is .Some(pwd) {
-        if walk_up_for_asset(pwd, ASSET_IMAGE_DEFINITIONS) is .Some(found) {
-            return .Some(found)
-        }
-    }
-
     .None
 }
 
@@ -494,14 +482,57 @@ priv fn missing_asset_error(rel_path: str) -> ns.core.error.CliError {
     ).with_hint("Set NS_CLI_ASSETS_DIR to the NativeScript CLI assets directory.")
 }
 
-priv fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
-    if std.sys.Env.var(name) is .Some(raw) {
-        let trimmed = raw.trim()
-        if !trimmed.is_empty() {
-            return .Some(trimmed)
+/// Looks up an environment variable by exact name first, falling back to an ASCII
+/// case-insensitive scan of `std.sys.Env.vars()` so Windows/mixed-case lookups
+/// (`APPDATA`/`AppData`, `USERPROFILE`/`UserProfile`, `NS_HOOK_DEPTH`, `NS_CLI_NO_LOCAL`)
+/// behave consistently without hardcoded casing duplicates.
+pub fn env_var_ci(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        return .Some(v)
+    }
+    let want = std.text.ascii_lower_str(name)
+    for pair in std.sys.Env.vars() {
+        if std.text.ascii_lower_str(pair.0) == want {
+            return .Some(pair.1.clone())
         }
     }
     .None
+}
+
+/// Returns the first non-empty (trimmed) environment variable value matching any name in `names`
+/// in priority order, checking exact name first and falling back to ASCII case-insensitive match.
+pub fn non_empty_env_any(names: Vec<str>) -> Option<str> needs { std.sys.Env } {
+    let all_vars_opt: Option<Vec<(str, str)>> = .None
+    for name in names {
+        if std.sys.Env.var(name) is .Some(raw) {
+            let trimmed = raw.trim()
+            if !trimmed.is_empty() {
+                return .Some(trimmed)
+            }
+        }
+        let all_vars = match all_vars_opt {
+            .Some(v) => v
+            .None => {
+                let fetched = std.sys.Env.vars()
+                all_vars_opt = .Some(fetched.clone())
+                fetched
+            }
+        }
+        let want = std.text.ascii_lower_str(name)
+        for pair in all_vars {
+            if std.text.ascii_lower_str(pair.0) == want {
+                let trimmed = pair.1.trim()
+                if !trimmed.is_empty() {
+                    return .Some(trimmed)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
+    non_empty_env_any([name.clone()])
 }
 
 /// Resolves the NativeScript CLI profile directory from an explicit override, `NATIVESCRIPT_PROFILE_DIR`,
@@ -520,13 +551,7 @@ pub fn resolve_profile_dir(override_dir: Option<str>) -> str needs { std.sys.Env
         if non_empty_env("APPDATA") is .Some(appdata) {
             return join_path(appdata, ".nativescript-cli")
         }
-        if non_empty_env("AppData") is .Some(appdata) {
-            return join_path(appdata, ".nativescript-cli")
-        }
         if non_empty_env("USERPROFILE") is .Some(home) {
-            return join_path(join_path3(home, "AppData", "Roaming"), ".nativescript-cli")
-        }
-        if non_empty_env("UserProfile") is .Some(home) {
             return join_path(join_path3(home, "AppData", "Roaming"), ".nativescript-cli")
         }
         fail ns.core.error.io_err("profile_dir", "APPDATA / USERPROFILE environment variable is not set")
@@ -553,9 +578,6 @@ pub fn resolve_embedded_assets_cache_root() -> str needs { std.sys.Env } fails {
     if non_empty_env("USERPROFILE") is .Some(home) {
         return join_path(join_path3(home, "AppData", "Local"), join_path("nativescript-cli", "assets"))
     }
-    if non_empty_env("UserProfile") is .Some(home) {
-        return join_path(join_path3(home, "AppData", "Local"), join_path("nativescript-cli", "assets"))
-    }
     fail ns.core.error.CliError.new(
         .Io,
         "NS_CACHE_DIR_MISSING",
@@ -568,17 +590,19 @@ priv fn resolve_disk_asset_path(
     require_file: bool,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if non_empty_env("NS_CLI_ASSETS_DIR") is .Some(override_dir) {
-        let candidate = join_path(override_dir, rel_path)
-        let ok = if require_file { is_file(candidate) } else { path_exists(candidate) }
-        if ok {
-            return .Some(candidate)
+        if (try resolve_contained_descendant(override_dir, rel_path)).ok() is .Some(candidate) {
+            let ok = if require_file { is_file(candidate) } else { path_exists(candidate) }
+            if ok {
+                return .Some(candidate)
+            }
         }
     }
     if find_assets_root() is .Some(root) {
-        let candidate = join_path(root, rel_path)
-        let ok = if require_file { is_file(candidate) } else { path_exists(candidate) }
-        if ok {
-            return .Some(candidate)
+        if (try resolve_contained_descendant(root, rel_path)).ok() is .Some(candidate) {
+            let ok = if require_file { is_file(candidate) } else { path_exists(candidate) }
+            if ok {
+                return .Some(candidate)
+            }
         }
     }
     .None
@@ -668,13 +692,11 @@ pub fn find_asset_file_in_dir(
 }
 
 /// Resolves a specific preserved runtime asset path (e.g. `ASSET_GRADLE_PLUGIN_DIR`).
-/// Falls back to materializing embedded assets into the per-user cache directory when absent on disk.
+/// Resolution order: explicit `NS_CLI_ASSETS_DIR` -> `self_path()` ancestors -> materializing
+/// compiled-in embedded assets into the per-user cache directory (never falls back to untrusted CWD).
 pub fn resolve_asset_path(rel_path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ns.core.error.CliError } {
     if resolve_disk_asset_path(rel_path, false) is .Some(disk_path) {
         return disk_path
-    }
-    if path_exists(rel_path) {
-        return rel_path.clone()
     }
     if !embedded_asset_exists(rel_path) {
         fail missing_asset_error(rel_path)

@@ -202,3 +202,78 @@ test "resolve_embedded_asset_text_reads_embedded_first_and_resists_cwd_hijack" {
         assert parsed.get_view("hijacked").is_none()
     }
 }
+
+test "asset_locator_never_trusts_cwd_or_pwd_and_enforces_containment" {
+    // 1. Untrusted files planted in CWD (`.`) and `PWD` must be ignored by find_assets_root & resolve_asset_path
+    let env_cwd = std.sys.EnvMap.empty()
+        .set("PWD", "/untrusted-pwd")?
+        .set("XDG_CACHE_HOME", "/safe-cache")?
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Fixed(move env_cwd),
+        std.sys.Process.Test,
+    } {
+        write_text_atomic(ASSET_IMAGE_DEFINITIONS, "{\"hijacked_cwd\":true}")?
+        write_text_atomic("vendor/gradle-plugin/build.gradle", "// hijacked cwd")?
+        write_text_atomic("/untrusted-pwd/resources/assets/image-definitions.json", "{\"hijacked_pwd\":true}")?
+        write_text_atomic("/untrusted-pwd/vendor/gradle-plugin/build.gradle", "// hijacked pwd")?
+
+        assert find_assets_root() == .None
+
+        // read_asset_text must return the embedded asset, NOT the hijacked CWD or PWD copy
+        let img_text = read_asset_text(ASSET_IMAGE_DEFINITIONS)?
+        let img_json = std.json.Value.parse(img_text)?
+        assert img_json.get_view("android").is_some()
+        assert img_json.get_view("hijacked_cwd").is_none()
+        assert img_json.get_view("hijacked_pwd").is_none()
+
+        // resolve_asset_path must materialize from embedded assets into /safe-cache, never return CWD path
+        let gp_path = resolve_asset_path(ASSET_GRADLE_PLUGIN_DIR)?
+        assert normalize_slashes(gp_path).starts_with("/safe-cache/nativescript-cli/assets/$EMBEDDED_ASSETS_HASH/")
+    }
+
+    // 2. Traversal outside NS_CLI_ASSETS_DIR must be rejected by resolve_disk_asset_path containment
+    let env_override = std.sys.EnvMap.empty()
+        .set("NS_CLI_ASSETS_DIR", "/cli-assets")?
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Fixed(move env_override),
+        std.sys.Process.Test,
+    } {
+        write_text_atomic("/secret.txt", "top-secret")?
+        write_text_atomic("/cli-assets/resources/assets/image-definitions.json", "{\"ok\":true}")?
+        assert (try read_asset_text("../secret.txt")).is_err()
+        assert (try resolve_asset_path("../secret.txt")).is_err()
+        assert (try resolve_asset_path("/secret.txt")).is_err()
+    }
+}
+
+test "env_var_ci_and_non_empty_env_any_handle_mixed_case_and_priority" {
+    let env_map = std.sys.EnvMap.empty()
+        .set("AppData", "  C:\\Users\\Dev\\AppData\\Roaming  ")?
+        .set("UserProfile", "C:\\Users\\Dev")?
+        .set("ns_hook_depth", "3")?
+        .set("Ns_Cli_No_Local", "1")?
+        .set("BLANK_FIRST", "   ")?
+        .set("second_var", "value-2")?
+    provide {
+        std.sys.Env.Fixed(move env_map),
+    } {
+        // Case-insensitive exact & mixed-case lookups
+        assert env_var_ci("APPDATA") == .Some("  C:\\Users\\Dev\\AppData\\Roaming  ")
+        assert env_var_ci("USERPROFILE") == .Some("C:\\Users\\Dev")
+        assert env_var_ci("NS_HOOK_DEPTH") == .Some("3")
+        assert env_var_ci("NS_CLI_NO_LOCAL") == .Some("1")
+        assert env_var_ci("MISSING_VAR") == .None
+
+        // non_empty_env_any trims, skips whitespace-only entries, and respects priority order
+        assert non_empty_env_any(["APPDATA", "USERPROFILE"]) == .Some("C:\\Users\\Dev\\AppData\\Roaming")
+        assert non_empty_env_any(["BLANK_FIRST", "SECOND_VAR"]) == .Some("value-2")
+        assert non_empty_env_any(["NS_HOOK_DEPTH"]) == .Some("3")
+        assert non_empty_env_any(["MISSING_A", "MISSING_B"]) == .None
+
+        // resolve_embedded_assets_cache_root picks up mixed-case UserProfile via non_empty_env_any
+        let cache = resolve_embedded_assets_cache_root()?
+        assert normalize_slashes(cache).ends_with("AppData/Local/nativescript-cli/assets")
+    }
+}

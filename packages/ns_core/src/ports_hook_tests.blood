@@ -84,3 +84,158 @@ test "HookDirective validates env keys, blocks dangerous loader overrides, rejec
     assert d1.extra_env.get_view("ONLY_A").map { move v => v.to_owned() } == .Some("a")
     assert d1.extra_env.get_view("ONLY_B").map { move v => v.to_owned() } == .Some("b")
 }
+
+test "HookDirective expanded env denylist and canonical HookDirective.validate" {
+    // Round-3 expanded shell, runtime, TLS, proxy, toolchain, compiler, and CLI hijack vars
+    for blocked in [
+        "SHELLOPTS",
+        "shellopts",
+        "BASHOPTS",
+        "PS4",
+        "PROMPT_COMMAND",
+        "ZDOTDIR",
+        "FPATH",
+        "POSIXLY_CORRECT",
+        "NPM_CONFIG_REGISTRY",
+        "npm_config_prefix",
+        "NODE_REPL_EXTERNAL_MODULE",
+        "NODE_DEBUG",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "OPENSSL_CONF",
+        "OPENSSL_ENGINES",
+        "HTTP_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "GIT_CONFIG_GLOBAL",
+        "git_config_parameters",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PAGER",
+        "GRADLE_USER_HOME",
+        "JAVA_HOME",
+        "ANDROID_HOME",
+        "ANDROID_SDK_ROOT",
+        "DEVELOPER_DIR",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "DOTNET_STARTUP_HOOKS",
+        "CORECLR_ENABLE_PROFILING",
+        "COR_ENABLE_PROFILING",
+        "GEM_PATH",
+        "GEM_HOME",
+        "BUNDLE_GEMFILE",
+        "PYTHONUSERBASE",
+        "PYTHONEXECUTABLE",
+        "PYTHONINSPECT",
+        "PERL5DB",
+        "PERLDB_OPTS",
+        "CC",
+        "CXX",
+        "RUSTC_WRAPPER",
+        "CARGO_HOME",
+        "cargo_build_rustc",
+        "NS_CLI_ASSETS_DIR",
+        "ns_cli_no_local",
+        "NS_HOOK_DEPTH",
+        "NS_BUNDLETOOL_JAR",
+        "TNS_HOME",
+        "NATIVESCRIPT_PROFILE_DIR",
+    ] {
+        let res = try ns.core.ports.HookDirective.validate_env_key(blocked)
+        assert res.is_err()
+        if res.err() is .Some(err) {
+            assert err.kind is .HookFailed
+            assert err.code == "NS_HOOK_UNSAFE_ENV"
+        }
+    }
+
+    // Valid directive passes canonical HookDirective.validate
+    let ok_env: Map<str, str> = Map.new()
+    ok_env.insert("APP_FLAVOR", "staging")
+    let ok_dir = ns.core.ports.HookDirective {
+        extra_watch_patterns: ["src/**"],
+        extra_env: ok_env,
+        extra_args: ["--env.stage=1"],
+        skip: false,
+        notes: ["hook ok"],
+    }
+    ns.core.ports.HookDirective.validate(ok_dir)?
+
+    // Unsafe env key rejected by HookDirective.validate
+    let bad_env_key: Map<str, str> = Map.new()
+    bad_env_key.insert("HTTPS_PROXY", "http://evil.invalid")
+    let res_env_key = try ns.core.ports.HookDirective.validate(ns.core.ports.HookDirective {
+        extra_env: bad_env_key,
+    })
+    assert res_env_key.is_err()
+    if res_env_key.err() is .Some(err) {
+        assert err.code == "NS_HOOK_UNSAFE_ENV"
+    }
+
+    // NUL byte in env value, extra_args, extra_watch_patterns, and notes rejected
+    let bad_env_val: Map<str, str> = Map.new()
+    bad_env_val.insert("SAFE_KEY", "abc\x00def")
+    assert (try ns.core.ports.HookDirective.validate(ns.core.ports.HookDirective {
+        extra_env: bad_env_val,
+    })).is_err()
+    assert (try ns.core.ports.HookDirective.validate(ns.core.ports.HookDirective {
+        extra_args: ["ok", "bad\x00arg"],
+    })).is_err()
+    assert (try ns.core.ports.HookDirective.validate(ns.core.ports.HookDirective {
+        extra_watch_patterns: ["bad\x00/**"],
+    })).is_err()
+    assert (try ns.core.ports.HookDirective.validate(ns.core.ports.HookDirective {
+        notes: ["note\x00nul"],
+    })).is_err()
+}
+
+test "request_structs_thread_optional_config_override_with_default_none" {
+    let br = ns.core.ports.BundleRequest {
+        project_dir: "/proj",
+        platform: .Android,
+        bundler: .Webpack,
+    }
+    assert br.config_override == .None
+    let br2 = ns.core.ports.BundleRequest {
+        project_dir: "/proj",
+        platform: .Android,
+        bundler: .Webpack,
+        config_override: .Some("nativescript.prod.ts"),
+    }
+    assert br2.config_override == .Some("nativescript.prod.ts")
+
+    let ws = ns.core.ports.WatchSessionRequest {
+        project_dir: "/proj",
+        platform: .Ios,
+        bundler: .Vite,
+        device_id: "sim-1",
+        app_id: "org.acme.app",
+        output_dir: "/proj/out",
+    }
+    assert ws.config_override == .None
+
+    let pr = ns.core.ports.PrepareRequest {
+        project_dir: "/proj",
+        platform: .Android,
+        config_override: .Some("custom.config.ts"),
+    }
+    assert pr.config_override == .Some("custom.config.ts")
+
+    let bld = ns.core.ports.BuildRequest {
+        project_dir: "/proj",
+        platform: .Android,
+        config_override: .Some("release.config.ts"),
+    }
+    assert bld.config_override == .Some("release.config.ts")
+    assert bld.to_hook_payload().config_override == .Some("release.config.ts")
+}

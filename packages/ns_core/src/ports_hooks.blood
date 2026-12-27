@@ -1,0 +1,313 @@
+namespace ns.core.ports
+
+// =========================================================================
+// Hooks Port & HookDirective Validation
+// =========================================================================
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum HookSource {
+    ProjectDir
+    ConfigInline
+}
+
+pub fn HookSource.parse(raw: str) -> Option<HookSource> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "project_dir" | "projectdir" => .Some(.ProjectDir)
+        "config_inline" | "configinline" => .Some(.ConfigInline)
+        _ => .None
+    }
+}
+
+pub fn HookSource.canonical_name(s: HookSource) -> str {
+    match s {
+        .ProjectDir => "project_dir"
+        .ConfigInline => "config_inline"
+    }
+}
+
+pub fn HookSource.label(s: HookSource) -> str {
+    HookSource.canonical_name(s)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DiscoveredHook {
+    pub hook_type: str
+    pub name: str
+    pub full_path: str
+    pub source: HookSource
+    pub sha256: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HookVerifyResult {
+    pub ok: bool
+    pub matched: u64
+    pub mismatched: Vec<str> = []
+    pub missing: Vec<str> = []
+    pub unlocked: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HookDirective {
+    pub extra_watch_patterns: Vec<str> = []
+    pub extra_env: Map<str, str> = Map.new()
+    pub extra_args: Vec<str> = []
+    pub skip: bool = false
+    pub notes: Vec<str> = []
+}
+
+/// Validates that `text` contains no embedded NUL byte (`\0`).
+pub fn HookDirective.validate_no_nul(field_name: str, text: str) fails { ns.core.error.CliError } {
+    for i in 0..text.len() {
+        if text.byte(i) == 0u8 {
+            fail ns.core.error.CliError.new(
+                .HookFailed,
+                "NS_HOOK_INVALID_DIRECTIVE",
+                "Hook directive field '$field_name' must not contain NUL bytes",
+            )
+        }
+    }
+}
+
+/// Validates a hook directive `extraEnv` variable name (`^[A-Za-z_][A-Za-z0-9_]*$`)
+/// and blocks dangerous dynamic-linker, shell, runtime, toolchain, proxy, and CLI overrides.
+pub fn HookDirective.validate_env_key(key: str) fails { ns.core.error.CliError } {
+    if key.is_empty() {
+        fail ns.core.error.CliError.new(
+            .HookFailed,
+            "NS_HOOK_UNSAFE_ENV",
+            "Hook directive extraEnv key must not be empty",
+        )
+    }
+    let b0 = key.byte(0)
+    let first_ok = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z') || b0 == '_'
+    if !first_ok {
+        fail ns.core.error.CliError.new(
+            .HookFailed,
+            "NS_HOOK_UNSAFE_ENV",
+            "Hook directive extraEnv key '$key' must match ^[A-Za-z_][A-Za-z0-9_]*$",
+        )
+    }
+    for i in 1..key.len() {
+        let b = key.byte(i)
+        let ok = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+        if !ok {
+            fail ns.core.error.CliError.new(
+                .HookFailed,
+                "NS_HOOK_UNSAFE_ENV",
+                "Hook directive extraEnv key '$key' must match ^[A-Za-z_][A-Za-z0-9_]*$",
+            )
+        }
+    }
+    let upper = std.text.ascii_upper_str(key)
+    let blocked_prefix = upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("BASH_FUNC_")
+        || upper.starts_with("NPM_CONFIG_")
+        || upper.starts_with("GIT_CONFIG_")
+        || upper.starts_with("CARGO_")
+        || upper.starts_with("NS_CLI_")
+        || upper.starts_with("NS_HOOK_")
+        || upper.starts_with("NS_BUNDLETOOL_")
+        || upper.starts_with("TNS_")
+        || upper.starts_with("NATIVESCRIPT_")
+    let blocked_exact = match upper {
+        // Shell & process path/startup hijack
+        "PATH"
+        | "PATHEXT"
+        | "COMSPEC"
+        | "SHELL"
+        | "SHELLOPTS"
+        | "BASHOPTS"
+        | "PS4"
+        | "PROMPT_COMMAND"
+        | "ZDOTDIR"
+        | "FPATH"
+        | "POSIXLY_CORRECT"
+        | "IFS"
+        | "ENV"
+        | "BASH_ENV"
+        | "CDPATH"
+        // User profile, temp, and XDG directories
+        | "HOME"
+        | "USERPROFILE"
+        | "TEMP"
+        | "TMP"
+        | "TMPDIR"
+        | "APPDATA"
+        | "LOCALAPPDATA"
+        | "XDG_CONFIG_HOME"
+        | "XDG_CACHE_HOME"
+        // Node.js / Electron runtime hijack
+        | "NODE_OPTIONS"
+        | "NODE_PATH"
+        | "NODE_EXTRA_CA_CERTS"
+        | "NODE_TLS_REJECT_UNAUTHORIZED"
+        | "NODE_REPL_EXTERNAL_MODULE"
+        | "NODE_DEBUG"
+        | "ELECTRON_RUN_AS_NODE"
+        // TLS & proxy redirection
+        | "SSL_CERT_FILE"
+        | "SSL_CERT_DIR"
+        | "OPENSSL_CONF"
+        | "OPENSSL_ENGINES"
+        | "HTTP_PROXY"
+        | "HTTPS_PROXY"
+        | "ALL_PROXY"
+        | "NO_PROXY"
+        // Python / Perl / Ruby / .NET runtime hijack
+        | "PYTHONPATH"
+        | "PYTHONSTARTUP"
+        | "PYTHONHOME"
+        | "PYTHONUSERBASE"
+        | "PYTHONEXECUTABLE"
+        | "PYTHONINSPECT"
+        | "PERL5OPT"
+        | "PERL5LIB"
+        | "PERL5DB"
+        | "PERLDB_OPTS"
+        | "RUBYOPT"
+        | "RUBYLIB"
+        | "GEM_PATH"
+        | "GEM_HOME"
+        | "BUNDLE_GEMFILE"
+        | "DOTNET_STARTUP_HOOKS"
+        | "CORECLR_ENABLE_PROFILING"
+        | "COR_ENABLE_PROFILING"
+        // Java / Gradle / Maven / Android / Apple / C / Rust toolchains
+        | "JAVA_TOOL_OPTIONS"
+        | "_JAVA_OPTIONS"
+        | "JDK_JAVA_OPTIONS"
+        | "CLASSPATH"
+        | "GRADLE_OPTS"
+        | "GRADLE_USER_HOME"
+        | "MAVEN_OPTS"
+        | "JAVA_HOME"
+        | "ANDROID_HOME"
+        | "ANDROID_SDK_ROOT"
+        | "DEVELOPER_DIR"
+        | "CC"
+        | "CXX"
+        | "RUSTC_WRAPPER"
+        // Git & SSH command execution hooks
+        | "GIT_CONFIG"
+        | "GIT_SSH"
+        | "GIT_SSH_COMMAND"
+        | "GIT_EXEC_PATH"
+        | "GIT_PROXY_COMMAND"
+        | "GIT_ASKPASS"
+        | "SSH_ASKPASS"
+        | "GIT_DIR"
+        | "GIT_WORK_TREE"
+        | "GIT_EXTERNAL_DIFF"
+        | "GIT_PAGER" => true
+        _ => false
+    }
+    if blocked_prefix || blocked_exact {
+        fail ns.core.error.CliError.new(
+            .HookFailed,
+            "NS_HOOK_UNSAFE_ENV",
+            "Hook directive rejected disallowed environment override '$key'",
+        )
+    }
+}
+
+/// Canonical validator for a `HookDirective`: checks all env keys/values against
+/// `validate_env_key` and rejects NUL bytes in watch patterns, args, notes, and env values.
+pub fn HookDirective.validate(d: HookDirective) fails { ns.core.error.CliError } {
+    for pat in d.extra_watch_patterns {
+        HookDirective.validate_no_nul("extraWatchPatterns", pat)?
+    }
+    for arg in d.extra_args {
+        HookDirective.validate_no_nul("extraArgs", arg)?
+    }
+    for note in d.notes {
+        HookDirective.validate_no_nul("notes", note)?
+    }
+    let env_entries: Vec<(str, str)> = []
+    d.extra_env.for_each { k, v =>
+        env_entries.push((k.clone(), v.clone()))
+    }
+    env_entries.sort_by { a, b => a.0.cmp(b.0) }
+    for entry in env_entries {
+        HookDirective.validate_env_key(entry.0)?
+        HookDirective.validate_no_nul("extraEnv", entry.1)?
+    }
+}
+
+/// Merges `next` into `target` in execution order (`skip` OR-ed, lists appended, env merged).
+pub fn HookDirective.merge(mut target: HookDirective, next: HookDirective) {
+    target.skip = target.skip || next.skip
+    for pat in next.extra_watch_patterns {
+        target.extra_watch_patterns.push(pat.clone())
+    }
+    for arg in next.extra_args {
+        target.extra_args.push(arg.clone())
+    }
+    for note in next.notes {
+        target.notes.push(note.clone())
+    }
+    next.extra_env.for_each { k, v =>
+        target.extra_env.insert(k.clone(), v.clone())
+    }
+}
+
+/// Sanitized build payload for lifecycle hooks — intentionally omits `key_store_password`
+/// and `key_store_alias_password` so signing secrets never leak into `NS_HOOK_ARGS` or process argv.
+@derive(Eq, Show, std.Json)
+pub struct HookBuildPayload {
+    pub project_dir: str
+    pub platform: ns.core.model.PlatformKind
+    pub config_override: Option<str> = .None
+    pub release: bool = false
+    pub aab: bool = false
+    pub for_device: bool = false
+    pub for_appstore: bool = false
+    pub clean: bool = false
+    pub copy_to: Option<str> = .None
+    pub gradle_flavor: Option<str> = .None
+    pub gradle_path: Option<str> = .None
+    pub gradle_args: Option<str> = .None
+    pub compile_sdk: Option<u32> = .None
+    pub key_store_path: Option<str> = .None
+    pub key_store_alias: Option<str> = .None
+    pub provision: Option<str> = .None
+    pub team_id: Option<str> = .None
+    pub env_vars: Map<str, str> = Map.new()
+}
+
+pub fn BuildRequest.to_hook_payload(req: BuildRequest) -> HookBuildPayload {
+    HookBuildPayload {
+        project_dir: req.project_dir.clone(),
+        platform: req.platform.clone(),
+        config_override: req.config_override.clone(),
+        release: req.release,
+        aab: req.aab,
+        for_device: req.for_device,
+        for_appstore: req.for_appstore,
+        clean: req.clean,
+        copy_to: req.copy_to.clone(),
+        gradle_flavor: req.gradle_flavor.clone(),
+        gradle_path: req.gradle_path.clone(),
+        gradle_args: req.gradle_args.clone(),
+        compile_sdk: req.compile_sdk,
+        key_store_path: req.key_store_path.clone(),
+        key_store_alias: req.key_store_alias.clone(),
+        provision: req.provision.clone(),
+        team_id: req.team_id.clone(),
+        env_vars: req.env_vars.clone(),
+    }
+}
+
+pub service HookRunner {
+    fn list_hooks(project_dir: str) -> Vec<DiscoveredHook> fails { ns.core.error.CliError }
+    fn run_hook(project_dir: str, hook_name: str, hook_args_json: str) fails { ns.core.error.CliError }
+    fn run_hook_with_result(project_dir: str, hook_name: str, hook_args_json: str) -> HookDirective fails { ns.core.error.CliError }
+    fn install_plugin_hooks(project_dir: str) fails { ns.core.error.CliError }
+    fn lock_hooks(project_dir: str) -> u64 fails { ns.core.error.CliError }
+    fn verify_hooks(project_dir: str) -> HookVerifyResult fails { ns.core.error.CliError }
+}

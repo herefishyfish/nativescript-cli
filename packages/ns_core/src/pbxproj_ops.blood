@@ -190,6 +190,73 @@ priv fn replace_word_bounded(text: str, old_tok: str, new_tok: str) -> str {
     out.to_str() ?? text.clone()
 }
 
+/// Splits a scalar Xcode search-path / flag string into individual entries,
+/// respecting embedded quotes (`"..."`, `'...'`) and backslash-escaped spaces/quotes.
+priv fn split_search_path_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let has_tok = false
+    let quote: u8 = 0u8
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let c = raw.byte(i)
+        if quote != 0u8 {
+            if c == '\\' && quote == '"' && i + 1 < n {
+                let nxt = raw.byte(i + 1)
+                if nxt == '"' || nxt == '\\' {
+                    cur.push_byte(nxt)
+                    i += 2
+                    continue
+                }
+            }
+            if c == quote {
+                quote = 0u8
+                i += 1
+                continue
+            }
+            cur.push_byte(c)
+            i += 1
+        } else if is_ws(c) {
+            if has_tok {
+                let tok = cur.to_str() ?? ""
+                if !tok.is_empty() {
+                    out.push(tok)
+                }
+                cur = std.bytes.Bytes.new()
+                has_tok = false
+            }
+            i += 1
+        } else if c == '"' || c == '\'' {
+            quote = c
+            has_tok = true
+            i += 1
+        } else if c == '\\' && i + 1 < n {
+            let nxt = raw.byte(i + 1)
+            if is_ws(nxt) || nxt == '"' || nxt == '\'' || nxt == '\\' {
+                cur.push_byte(nxt)
+                has_tok = true
+                i += 2
+                continue
+            }
+            cur.push_byte(c)
+            has_tok = true
+            i += 1
+        } else {
+            cur.push_byte(c)
+            has_tok = true
+            i += 1
+        }
+    }
+    if has_tok {
+        let tok = cur.to_str() ?? ""
+        if !tok.is_empty() {
+            out.push(tok)
+        }
+    }
+    out
+}
+
 priv fn append_search_path_impl(pbx_text: str, key: str, path_entry: str) -> str {
     let configs = parse_section_objects(pbx_text, "XCBuildConfiguration")
     if configs.is_empty() { return pbx_text.clone() }
@@ -216,12 +283,19 @@ priv fn append_search_path_impl(pbx_text: str, key: str, path_entry: str) -> str
                 }
             } else {
                 let current_val = pbx_unquote(slice_owned(pbx_text, existing.val_start, existing.val_end))
-                if current_val != path_entry {
-                    let qcur = pbx_quote(current_val)
+                let tokens = split_search_path_tokens(current_val)
+                if !tokens.contains(path_entry) {
+                    let b = std.bytes.Bytes.new()
+                    b.push_str("(\n")
+                    for tok in tokens {
+                        let qtok = pbx_quote(tok)
+                        b.push_str("$list_item_indent$qtok,\n")
+                    }
+                    b.push_str("$list_item_indent$qentry,\n$item_indent)")
                     edits.push(TextEdit {
                         start: existing.val_start,
                         end: existing.val_end,
-                        replacement: "(\n$list_item_indent$qcur,\n$list_item_indent$qentry,\n$item_indent)",
+                        replacement: b.to_str() ?? "(\n$list_item_indent$qentry,\n$item_indent)",
                     })
                 }
             }
@@ -229,7 +303,13 @@ priv fn append_search_path_impl(pbx_text: str, key: str, path_entry: str) -> str
             let block = "$item_indent$qkey = (\n$list_item_indent\"$(inherited)\",\n$list_item_indent$qentry,\n$item_indent);\n"
             if !slice_owned(pbx_text, inner_start, inner_end).contains("\n") {
                 let inner = slice_owned(pbx_text, inner_start, inner_end).trim()
-                let existing_part = if inner.is_empty() { "" } else { "$item_indent$inner\n" }
+                let existing_part = if inner.is_empty() {
+                    ""
+                } else if inner.ends_with(";") {
+                    "$item_indent$inner\n"
+                } else {
+                    "$item_indent$inner;\n"
+                }
                 edits.push(TextEdit { start: bs.val_start, end: bs.val_end, replacement: "{\n$existing_part$block$base_indent}" })
             } else {
                 let insert_at = line_start_at(pbx_text, inner_end)

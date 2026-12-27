@@ -503,3 +503,94 @@ test "pbx_single_line_and_commaless_lists_append_without_corruption" {
     assert sitems.len() == 2
     assert sitems[0] == "111111111111111111111111"
 }
+
+test "pbx_single_line_build_settings_semicolon_and_space_separated_scalar_search_paths" {
+    let lines: Vec<str> = [
+        "// !$*UTF8*$!",
+        "{",
+        "\tarchiveVersion = 1;",
+        "\tobjects = {",
+        "/* Begin PBXNativeTarget section */",
+        "\t\t777777777777777777777777 /* Demo */ = {",
+        "\t\t\tisa = PBXNativeTarget;",
+        "\t\t\tbuildConfigurationList = 888888888888888888888888;",
+        "\t\t\tname = Demo;",
+        "\t\t};",
+        "/* End PBXNativeTarget section */",
+        "/* Begin XCBuildConfiguration section */",
+        "\t\tDDDDDDDDDDDDDDDDDDDDDDDD /* Debug */ = {",
+        "\t\t\tisa = XCBuildConfiguration;",
+        "\t\t\tbuildSettings = { PRODUCT_NAME = Demo };",
+        "\t\t\tname = Debug;",
+        "\t\t};",
+        "\t\tEEEEEEEEEEEEEEEEEEEEEEEE /* Release */ = {",
+        "\t\t\tisa = XCBuildConfiguration;",
+        "\t\t\tbuildSettings = {",
+        "\t\t\t\tHEADER_SEARCH_PATHS = \"$(inherited) $(SRCROOT)/foo \\\"$(SRCROOT)/My Dir\\\"\";",
+        "\t\t\t\tOTHER_LDFLAGS = \"$(inherited) -ObjC -framework Foo\";",
+        "\t\t\t};",
+        "\t\t\tname = Release;",
+        "\t\t};",
+        "/* End XCBuildConfiguration section */",
+        "/* Begin XCConfigurationList section */",
+        "\t\t888888888888888888888888 = {",
+        "\t\t\tisa = XCConfigurationList;",
+        "\t\t\tbuildConfigurations = (DDDDDDDDDDDDDDDDDDDDDDDD, EEEEEEEEEEEEEEEEEEEEEEEE);",
+        "\t\t};",
+        "/* End XCConfigurationList section */",
+        "\t};",
+        "}",
+        "",
+    ]
+    let base = std.text.join(lines, "\n")
+
+    // 1. Single-line buildSettings missing trailing ';' gets ';' before inserted LIBRARY_SEARCH_PATHS
+    let p1 = append_search_path(base, "LIBRARY_SEARCH_PATHS", "$(SRCROOT)/libs")
+    assert p1.contains("PRODUCT_NAME = Demo;\n")
+    assert !p1.contains("PRODUCT_NAME = Demo;;")
+
+    let cfgs1 = parse_section_objects(p1, "XCBuildConfiguration")
+    assert cfgs1.len() == 2
+    let .Some(bs_dbg) = find_field_span(p1, cfgs1[0].body_start, cfgs1[0].body_end, "buildSettings") else { assert false; return }
+    let .Some(prod) = find_field_span(p1, bs_dbg.val_start + 1, bs_dbg.val_end - 1, "PRODUCT_NAME") else { assert false; return }
+    assert pbx_unquote(slice_owned(p1, prod.val_start, prod.val_end)) == "Demo"
+    let .Some(lib_dbg) = find_field_span(p1, bs_dbg.val_start + 1, bs_dbg.val_end - 1, "LIBRARY_SEARCH_PATHS") else { assert false; return }
+    assert parse_list_items(p1, lib_dbg.val_start, lib_dbg.val_end) == ["$(inherited)", "$(SRCROOT)/libs"]
+
+    // 2. Space-separated scalar HEADER_SEARCH_PATHS splits cleanly into individual list tokens
+    //    (including embedded quoted paths with spaces) rather than quoting all flags as one blob.
+    let p2 = append_search_path(p1, "HEADER_SEARCH_PATHS", "$(SRCROOT)/bar")
+    let p2_again = append_search_path(p2, "HEADER_SEARCH_PATHS", "$(SRCROOT)/bar")
+    assert p2 == p2_again
+
+    // Appending an entry already present inside Release's space-separated scalar leaves Release untouched
+    let p2_dup = append_search_path(p1, "HEADER_SEARCH_PATHS", "$(SRCROOT)/foo")
+    let cfgs_dup = parse_section_objects(p2_dup, "XCBuildConfiguration")
+    let .Some(bs_rel_dup) = find_field_span(p2_dup, cfgs_dup[1].body_start, cfgs_dup[1].body_end, "buildSettings") else { assert false; return }
+    let .Some(hdr_dup) = find_field_span(p2_dup, bs_rel_dup.val_start + 1, bs_rel_dup.val_end - 1, "HEADER_SEARCH_PATHS") else { assert false; return }
+    assert p2_dup.byte(hdr_dup.val_start) == '"'
+    assert append_search_path(p2_dup, "HEADER_SEARCH_PATHS", "$(SRCROOT)/foo") == p2_dup
+
+    let cfgs2 = parse_section_objects(p2, "XCBuildConfiguration")
+    let .Some(bs_rel) = find_field_span(p2, cfgs2[1].body_start, cfgs2[1].body_end, "buildSettings") else { assert false; return }
+    let .Some(hdr) = find_field_span(p2, bs_rel.val_start + 1, bs_rel.val_end - 1, "HEADER_SEARCH_PATHS") else { assert false; return }
+    assert parse_list_items(p2, hdr.val_start, hdr.val_end) == [
+        "$(inherited)",
+        "$(SRCROOT)/foo",
+        "$(SRCROOT)/My Dir",
+        "$(SRCROOT)/bar",
+    ]
+
+    // 3. Space-separated scalar OTHER_LDFLAGS splits each flag individually
+    let p3 = append_search_path(p2, "OTHER_LDFLAGS", "-all_load")
+    let cfgs3 = parse_section_objects(p3, "XCBuildConfiguration")
+    let .Some(bs_rel3) = find_field_span(p3, cfgs3[1].body_start, cfgs3[1].body_end, "buildSettings") else { assert false; return }
+    let .Some(ldf) = find_field_span(p3, bs_rel3.val_start + 1, bs_rel3.val_end - 1, "OTHER_LDFLAGS") else { assert false; return }
+    assert parse_list_items(p3, ldf.val_start, ldf.val_end) == [
+        "$(inherited)",
+        "-ObjC",
+        "-framework",
+        "Foo",
+        "-all_load",
+    ]
+}

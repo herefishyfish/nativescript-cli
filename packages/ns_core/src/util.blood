@@ -232,3 +232,145 @@ pub fn short_hash(hash: str) -> str {
         hash.clone()
     }
 }
+
+/// Returns true iff `s` is non-empty and every byte is an ASCII digit `'0'..'9'`.
+pub fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Converts an npm plugin/package name into a filesystem- and Gradle-safe slug
+/// (e.g. `@nativescript/core` -> `nativescript-core`, falling back to `"plugin"` if empty).
+pub fn sanitize_plugin_slug(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_dash = true
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        let is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if is_alnum {
+            out.push_byte(c)
+            prev_dash = false
+        } else if c == '_' {
+            out.push_byte('_')
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let s = out.to_str() ?? "plugin"
+    let trimmed = if s.ends_with("-") && s.len() > 1 {
+        let v: view str = s[0..(s.len() - 1)]
+        v.to_owned()
+    } else {
+        s
+    }
+    if trimmed.is_empty() { "plugin" } else { trimmed }
+}
+
+priv fn is_semver_numeric_ident(part: str) -> bool {
+    if !is_ascii_digits(part) {
+        return false
+    }
+    !(part.len() > 1 && part.byte(0) == '0')
+}
+
+priv fn is_valid_semver_prerelease(pre: str) -> bool {
+    if pre.is_empty() {
+        return false
+    }
+    let idents = pre.split(".")
+    for ident in idents {
+        if ident.is_empty() {
+            return false
+        }
+        let all_digits = true
+        for i in 0..ident.len() {
+            let c = ident.byte(i)
+            let ok = is_ascii_digit(c)
+                || (c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || c == '-'
+            if !ok {
+                return false
+            }
+            if !is_ascii_digit(c) {
+                all_digits = false
+            }
+        }
+        if all_digits && ident.len() > 1 && ident.byte(0) == '0' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_semver_str(s: str) -> bool {
+    let core: str = s.clone()
+    let pre_opt: Option<str> = .None
+    if (try s.find("-")).ok() is .Some(pos) {
+        let cv: view str = s[0..pos]
+        let pv: view str = s[(pos + 1)..]
+        core = cv.to_owned()
+        pre_opt = .Some(pv.to_owned())
+    }
+    let parts = core.split(".")
+    if parts.len() != 3 {
+        return false
+    }
+    if !is_semver_numeric_ident(parts[0])
+        || !is_semver_numeric_ident(parts[1])
+        || !is_semver_numeric_ident(parts[2])
+    {
+        return false
+    }
+    match pre_opt {
+        .Some(pre) => is_valid_semver_prerelease(pre)
+        .None => true
+    }
+}
+
+/// Extracts the first `MAJOR.MINOR.PATCH[-prerelease]` semver string from arbitrary CLI version output
+/// (normalizing `MAJOR` -> `MAJOR.0.0` and `MAJOR.MINOR` -> `MAJOR.MINOR.0`, matching `ns.platforms.doctor.extract_semver_token`).
+pub fn extract_semver_token(raw: str) -> Option<str> {
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let c = raw.byte(i)
+        if is_ascii_digit(c) {
+            let j = i
+            while j < n {
+                let ch = raw.byte(j)
+                let ok = is_ascii_digit(ch)
+                    || ch == '.'
+                    || ch == '-'
+                    || (ch >= 'a' && ch <= 'z')
+                    || (ch >= 'A' && ch <= 'Z')
+                if !ok { break }
+                j += 1
+            }
+            let cand: view str = raw[i..j]
+            let s = cand.to_owned()
+            let normalized = if !s.contains(".") {
+                "$s.0.0"
+            } else {
+                let parts = s.split(".")
+                if parts.len() == 2 { "$s.0" } else { s }
+            }
+            if is_valid_semver_str(normalized) {
+                return .Some(normalized)
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    .None
+}

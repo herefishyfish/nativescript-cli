@@ -61,6 +61,31 @@ test "core_util_helpers_bom_map_split_validation_and_escaping" {
     // short_hash
     assert short_hash("0123456789abcdef") == "0123456789ab"
     assert short_hash("abc") == "abc"
+
+    // is_ascii_digits
+    assert is_ascii_digits("0")
+    assert is_ascii_digits("1234567890")
+    assert !is_ascii_digits("")
+    assert !is_ascii_digits("12a")
+    assert !is_ascii_digits("-12")
+    assert !is_ascii_digits("12 3")
+
+    // sanitize_plugin_slug
+    assert sanitize_plugin_slug("@nativescript/core") == "nativescript-core"
+    assert sanitize_plugin_slug("tns-core-modules") == "tns-core-modules"
+    assert sanitize_plugin_slug("@scope/my_plugin.v2!!") == "scope-my_plugin-v2"
+    assert sanitize_plugin_slug("///---") == "plugin"
+    assert sanitize_plugin_slug("") == "plugin"
+
+    // extract_semver_token
+    assert extract_semver_token("v20.11.1") == .Some("20.11.1")
+    assert extract_semver_token("javac 17.0.9") == .Some("17.0.9")
+    assert extract_semver_token("Xcode 15.2") == .Some("15.2.0")
+    assert extract_semver_token("Java 17") == .Some("17.0.0")
+    assert extract_semver_token("cli 9.2.2-rc.1 (darwin)") == .Some("9.2.2-rc.1")
+    assert extract_semver_token("date 2024-01-02 node v18.19.0") == .Some("18.19.0")
+    assert extract_semver_token("01.2.3 bad 1.2.3.4 ok 3.4.5") == .Some("3.4.5")
+    assert extract_semver_token("no version at all") == .None
 }
 
 test "ports_enums_labels_and_sanitized_hook_build_payload" {
