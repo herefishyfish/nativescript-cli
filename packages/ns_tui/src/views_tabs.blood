@@ -1,33 +1,5 @@
 namespace ns.tui.views
 
-priv fn config_file_basename(path: str) -> str {
-    let last_slash: Option<u64> = match try std.text.rfind(path, "/") {
-        .Ok(i) => .Some(i)
-        .Err(_) => .None
-    }
-    let last_bslash: Option<u64> = match try std.text.rfind(path, "\\") {
-        .Ok(i) => .Some(i)
-        .Err(_) => .None
-    }
-    let sep_idx: Option<u64> = match (last_slash, last_bslash) {
-        (.Some(a), .Some(b)) => .Some(if a > b { a } else { b })
-        (.Some(a), .None) => .Some(a)
-        (.None, .Some(b)) => .Some(b)
-        (.None, .None) => .None
-    }
-    match sep_idx {
-        .Some(idx) => {
-            if idx + 1 < path.len() {
-                let tail: view str = path[(idx + 1)..path.len()]
-                tail.to_owned()
-            } else {
-                path.clone()
-            }
-        }
-        .None => path.clone()
-    }
-}
-
 priv fn level_tag(lvl: ns.core.progress.ProgressLevel) -> str {
     match lvl {
         .Debug => "DBG"
@@ -63,20 +35,6 @@ priv fn primary_target_label(state: ns.tui.state.TuiState) -> str {
         }
     }
     "Target: none"
-}
-
-priv fn render_kv_row(
-    key: str,
-    val: str,
-    val_fg: tui.Color,
-    bold_val: bool,
-    pal: ns.tui.theme.NoirPalette,
-    mut v: tui.View<ns.tui.state.TuiMsg>,
-) {
-    v.row(tui.Box { width: .Fill, background: pal.surface, gap: 1 }) { v =>
-        v.text(key, tui.TextOptions { width: .Fixed { cells: 9 }, foreground: pal.muted, background: pal.surface })
-        v.text_untrusted(val, tui.TextOptions { foreground: val_fg, background: pal.surface, bold: bold_val })
-    }
 }
 
 priv fn render_overview_tab(
@@ -139,13 +97,13 @@ priv fn render_overview_tab(
                             .Some(hv) => if hv.ok { "locked" } else { "unverified" }
                             .None => "discovered"
                         }
-                        render_kv_row("Name", "${snap.name} @ ${snap.version}", pal.title, true, pal, mut v)
-                        render_kv_row("App ID", app_id, pal.text, false, pal, mut v)
-                        render_kv_row("Flavor", "${snap.framework.label()} · ${config_source_label(snap.config.source_kind)}", pal.text, false, pal, mut v)
-                        render_kv_row("Bundler", "${snap.config.effective_bundler()} $bundler_v", pal.text, false, pal, mut v)
-                        render_kv_row("Core", "@nativescript/core $core_v", pal.text, false, pal, mut v)
-                        render_kv_row("Plugins", "$plg_n native plugins", pal.text, false, pal, mut v)
-                        render_kv_row("Hooks", "${state.hooks.len()} workspace hooks ($hk_state)", pal.text, false, pal, mut v)
+                        render_kv_row("Name", "${snap.name} @ ${snap.version}", 9u16, pal.title, true, pal, mut v)
+                        render_kv_row("App ID", app_id, 9u16, pal.text, false, pal, mut v)
+                        render_kv_row("Flavor", "${snap.framework.label()} · ${config_source_label(snap.config.source_kind)}", 9u16, pal.text, false, pal, mut v)
+                        render_kv_row("Bundler", "${snap.config.effective_bundler()} $bundler_v", 9u16, pal.text, false, pal, mut v)
+                        render_kv_row("Core", "@nativescript/core $core_v", 9u16, pal.text, false, pal, mut v)
+                        render_kv_row("Plugins", "$plg_n native plugins", 9u16, pal.text, false, pal, mut v)
+                        render_kv_row("Hooks", "${state.hooks.len()} workspace hooks ($hk_state)", 9u16, pal.text, false, pal, mut v)
 
                         v.divider(tui.DividerOptions { foreground: pal.border, background: pal.surface })
                         match state.doctor {
@@ -161,7 +119,7 @@ priv fn render_overview_tab(
                                 }
                             }
                             .None => {
-                                render_kv_row("Doctor", "Press [d] or [6] to run checks", pal.muted, false, pal, mut v)
+                                render_kv_row("Doctor", "Press [d] or [6] to run checks", 9u16, pal.muted, false, pal, mut v)
                             }
                         }
                     }
@@ -227,10 +185,7 @@ priv fn render_overview_tab(
                 }
 
                 v.divider(tui.DividerOptions { foreground: pal.border, background: pal.surface })
-                v.row(tui.Box { width: .Fill, background: pal.surface, gap: 1 }) { v =>
-                    v.text("Devices", tui.TextOptions { width: .Fixed { cells: 9 }, foreground: pal.muted, background: pal.surface })
-                    v.text("${state.devices.len()} target(s)", tui.TextOptions { foreground: pal.title, background: pal.surface, bold: true })
-                }
+                render_kv_row("Devices", "${state.devices.len()} target(s)", 9u16, pal.title, true, pal, mut v)
                 if !state.devices.is_empty() {
                     let d = state.devices[0]
                     let d_fg = match d.state {
@@ -302,34 +257,15 @@ priv fn render_runner_tab(
             track_color: pal.elevated,
         })
 
-        let vr = state.log_vlist.visible_range(state.log_viewport_h, 2)
-        let scroll_off: u32 = if vr.offset_y > vr.first_y {
-            (vr.offset_y - vr.first_y).to_u32()
-        } else {
-            0u32
-        }
-        v.scroll("runner-logs", tui.Scroll {
-            width: .Fill,
-            height: .Fill,
-            background: pal.surface,
-            border: .Rounded,
-            border_color: pal.border,
-            padding: tui.Insets.x(1),
-            offset_y: scroll_off,
-        }) { v =>
-            if state.logs.is_empty() {
-                v.text("No log output yet. Press Ctrl+K or Ctrl+P to run a command.", tui.TextOptions { foreground: pal.muted, background: pal.surface })
-            } else {
-                let first = vr.first
-                let end_ex = if vr.end <= state.logs.len() { vr.end } else { state.logs.len() }
-                for i in first..end_ex {
-                    let entry = state.logs[i]
-                    let (_, _, msg_fg) = log_entry_colors(entry.level, pal)
-                    let line = "[${level_tag(entry.level)}] [${entry.source}] ${entry.text}"
-                    v.text_untrusted(line, tui.TextOptions { foreground: msg_fg, background: pal.surface })
-                }
-            }
-        }
+        render_log_slice(
+            state,
+            pal,
+            "runner-logs",
+            state.log_viewport_h,
+            "No log output yet. Press Ctrl+K or Ctrl+P to run a command.",
+            true,
+            mut v,
+        )
     }
 }
 
@@ -561,20 +497,20 @@ priv fn render_config_fonts_tab(
             match state.project {
                 .Some(snap) => {
                     let cfg = snap.config
-                    v.text_untrusted("id:               ${cfg.id}", tui.TextOptions { foreground: pal.text, background: pal.surface })
-                    v.text_untrusted("appPath:          ${cfg.app_path}", tui.TextOptions { foreground: pal.text, background: pal.surface })
-                    v.text_untrusted("appResourcesPath: ${cfg.app_resources_path}", tui.TextOptions { foreground: pal.text, background: pal.surface })
-                    v.text_untrusted("buildPath:        ${cfg.build_path}", tui.TextOptions { foreground: pal.text, background: pal.surface })
-                    v.text_untrusted("bundler:          ${cfg.effective_bundler()}", tui.TextOptions { foreground: pal.text, background: pal.surface })
-                    v.text("source:           ${config_source_label(cfg.source_kind)}", tui.TextOptions { foreground: pal.muted, background: pal.surface })
+                    render_kv_row("id:", cfg.id, 17u16, pal.text, false, pal, mut v)
+                    render_kv_row("appPath:", cfg.app_path, 17u16, pal.text, false, pal, mut v)
+                    render_kv_row("appResourcesPath:", cfg.app_resources_path, 17u16, pal.text, false, pal, mut v)
+                    render_kv_row("buildPath:", cfg.build_path, 17u16, pal.text, false, pal, mut v)
+                    render_kv_row("bundler:", cfg.effective_bundler(), 17u16, pal.text, false, pal, mut v)
+                    render_kv_row("source:", config_source_label(cfg.source_kind), 17u16, pal.muted, false, pal, mut v)
                     if cfg.android.v8_flags is .Some(vf) {
-                        v.text_untrusted("android.v8Flags:  $vf", tui.TextOptions { foreground: pal.text, background: pal.surface })
+                        render_kv_row("android.v8Flags:", vf, 17u16, pal.text, false, pal, mut v)
                     }
                     if cfg.android.marking_mode is .Some(mm) {
-                        v.text_untrusted("android.marking:  $mm", tui.TextOptions { foreground: pal.text, background: pal.surface })
+                        render_kv_row("android.marking:", mm, 17u16, pal.text, false, pal, mut v)
                     }
                     if !cfg.ios.spm_packages.is_empty() {
-                        v.text("ios.SPMPackages:  ${cfg.ios.spm_packages.len()} package(s)", tui.TextOptions { foreground: pal.text, background: pal.surface })
+                        render_kv_row("ios.SPMPackages:", "${cfg.ios.spm_packages.len()} package(s)", 17u16, pal.text, false, pal, mut v)
                     }
                     if !cfg.custom_blocks_raw_json.is_empty() {
                         v.text("Custom Blocks:", tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })

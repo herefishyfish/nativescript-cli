@@ -1,5 +1,95 @@
 namespace ns.tui.views
 
+priv fn config_file_basename(path: str) -> str {
+    (try std.path.file_name_in(.Windows, path)).ok() ?? path.clone()
+}
+
+priv fn render_kv_row(
+    key: str,
+    val: str,
+    key_width: u16,
+    val_fg: tui.Color,
+    bold_val: bool,
+    pal: ns.tui.theme.NoirPalette,
+    mut v: tui.View<ns.tui.state.TuiMsg>,
+) {
+    v.row(tui.Box { width: .Fill, background: pal.surface, gap: 1 }) { v =>
+        v.text(key, tui.TextOptions { width: .Fixed { cells: key_width }, foreground: pal.muted, background: pal.surface })
+        v.text_untrusted(val, tui.TextOptions { foreground: val_fg, background: pal.surface, bold: bold_val })
+    }
+}
+
+priv fn render_log_slice(
+    state: ns.tui.state.TuiState,
+    pal: ns.tui.theme.NoirPalette,
+    scroll_key: str,
+    viewport_h: i64,
+    empty_msg: str,
+    framed: bool,
+    mut v: tui.View<ns.tui.state.TuiMsg>,
+) {
+    let total = state.logs.len()
+    let vis: u64 = if viewport_h > 0 { viewport_h.to_u64() } else { 1 }
+    let (first, end_ex, scroll_off) = if state.follow_tail {
+        let f = if total > vis { total - vis } else { 0 }
+        (f, total, 0u32)
+    } else {
+        let vr = state.log_vlist.visible_range(viewport_h, 2)
+        let f = if vr.first <= total { vr.first } else { total }
+        let e = if vr.end <= total { vr.end } else { total }
+        let off: u32 = if vr.offset_y > vr.first_y {
+            (vr.offset_y - vr.first_y).to_u32()
+        } else {
+            0u32
+        }
+        (f, e, off)
+    }
+
+    let scroll_box = if framed {
+        tui.Scroll {
+            width: .Fill,
+            height: .Fill,
+            background: pal.surface,
+            border: .Rounded,
+            border_color: pal.border,
+            padding: tui.Insets.x(1),
+            offset_y: scroll_off,
+        }
+    } else {
+        tui.Scroll {
+            width: .Fill,
+            height: .Fill,
+            background: pal.surface,
+            padding: tui.Insets.x(2),
+            offset_y: scroll_off,
+        }
+    }
+
+    v.scroll(scroll_key, scroll_box) { v =>
+        if state.logs.is_empty() {
+            v.text(empty_msg, tui.TextOptions {
+                foreground: if framed { pal.muted } else { pal.faint },
+                background: pal.surface,
+            })
+        } else {
+            for i in first..end_ex {
+                let entry = state.logs[i]
+                let (glyph, glyph_fg, msg_fg) = log_entry_colors(entry.level, pal)
+                if framed {
+                    let line = "[${level_tag(entry.level)}] [${entry.source}] ${entry.text}"
+                    v.text_untrusted(line, tui.TextOptions { foreground: msg_fg, background: pal.surface })
+                } else {
+                    v.row(tui.Box { width: .Fill, background: pal.surface, gap: 1 }) { v =>
+                        v.text(glyph, tui.TextOptions { foreground: glyph_fg, background: pal.surface, bold: true })
+                        v.text_untrusted("[${entry.source}]", tui.TextOptions { foreground: pal.faint, background: pal.surface })
+                        v.text_untrusted(entry.text, tui.TextOptions { foreground: msg_fg, background: pal.surface })
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn render_action_pill(
     key: str,
     label: str,
@@ -400,38 +490,16 @@ priv fn render_output_drawer(
 
         v.divider(tui.DividerOptions { foreground: pal.border, background: pal.surface })
 
-        // Virtualized sanitized tail logs (pure read-only view)
-        let vr = state.log_vlist.visible_range(state.log_viewport_h, 2)
-        let total = state.logs.len()
-        let end_ex = if vr.end <= total { vr.end } else { total }
-        let first = if state.follow_tail && end_ex > 10 {
-            let tail_start = end_ex - 10
-            if tail_start > vr.first { tail_start } else { vr.first }
-        } else {
-            vr.first
-        }
-
-        v.scroll("drawer-logs", tui.Scroll {
-            width: .Fill,
-            height: .Fill,
-            background: pal.surface,
-            padding: tui.Insets.x(2),
-            offset_y: 0u32,
-        }) { v =>
-            if state.logs.is_empty() {
-                v.text("No output yet. Press Ctrl+K or [p] Prepare to run a command.", tui.TextOptions { foreground: pal.faint, background: pal.surface })
-            } else {
-                for i in first..end_ex {
-                    let entry = state.logs[i]
-                    let (glyph, glyph_fg, msg_fg) = log_entry_colors(entry.level, pal)
-                    v.row(tui.Box { width: .Fill, background: pal.surface, gap: 1 }) { v =>
-                        v.text(glyph, tui.TextOptions { foreground: glyph_fg, background: pal.surface, bold: true })
-                        v.text_untrusted("[${entry.source}]", tui.TextOptions { foreground: pal.faint, background: pal.surface })
-                        v.text_untrusted(entry.text, tui.TextOptions { foreground: msg_fg, background: pal.surface })
-                    }
-                }
-            }
-        }
+        // Virtualized sanitized tail logs sized dynamically to the drawer viewport height
+        render_log_slice(
+            state,
+            pal,
+            "drawer-logs",
+            state.drawer_viewport_h,
+            "No output yet. Press Ctrl+K or [p] Prepare to run a command.",
+            false,
+            mut v,
+        )
     }
 }
 
@@ -529,6 +597,11 @@ priv fn render_palette_overlay(
         } else {
             state.palette_query.clone()
         }
+        let cursor_col: u32 = if state.palette_query.is_empty() {
+            0u32
+        } else {
+            ns.tui.state.clamp_char_cursor(state.palette_query, state.palette_cursor).to_u32()
+        }
         v.input_box("palette-query", display_q, tui.InputOptions {
             width: .Fill,
             border: .Single,
@@ -537,7 +610,7 @@ priv fn render_palette_overlay(
             foreground: pal.title,
             placeholder_color: pal.faint,
             is_placeholder: state.palette_query.is_empty(),
-            cursor_col: state.palette_query.len().to_u32(),
+            cursor_col,
         })
 
         v.col(tui.Box {

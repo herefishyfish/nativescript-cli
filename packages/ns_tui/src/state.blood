@@ -79,6 +79,10 @@ pub enum TuiMsg {
     TogglePalette
     ClosePalette
     PaletteSetQuery(str)
+    PaletteEdit { query: str, cursor: u64 }
+    PaletteCursorMove(i64)
+    PaletteCursorHome
+    PaletteCursorEnd
     PaletteMove(i64)
     PaletteExecute
     PaletteSelectIndex(u64)
@@ -129,8 +133,10 @@ pub struct TuiState {
     pub log_vlist: tui.VList
     pub follow_tail: bool = true
     pub log_viewport_h: i64 = 16
+    pub drawer_viewport_h: i64 = 6
     pub palette_open: bool = false
     pub palette_query: str = ""
+    pub palette_cursor: u64 = 0
     pub palette_selected: u64 = 0
     pub palette_specs: Vec<tui.CommandSpec> = []
     pub palette_command_ids: Vec<str> = []
@@ -174,6 +180,85 @@ pub fn strip_ansi_str(raw: str) -> str {
     terminal.sanitize(clean)
 }
 
+/// Counts Unicode scalar values in a valid UTF-8 string (UTF-8 leading bytes).
+pub fn unicode_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if (s.byte(i) & 192u8) != 128u8 {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Maps a 0-based Unicode character/scalar column to a safe UTF-8 byte boundary offset in `s`.
+pub fn byte_offset_for_char_col(s: str, char_col: u64) -> u64 {
+    let seen: u64 = 0
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if (s.byte(i) & 192u8) != 128u8 {
+            if seen == char_col {
+                return i
+            }
+            seen += 1
+        }
+        i += 1
+    }
+    n
+}
+
+/// Clamps a character cursor column to `[0, unicode_char_count(s)]`.
+pub fn clamp_char_cursor(s: str, char_col: u64) -> u64 {
+    let total = unicode_char_count(s)
+    if char_col > total { total } else { char_col }
+}
+
+/// Inserts `ins` at Unicode character column `char_col`, returning `(updated, next_char_col)`.
+pub fn insert_str_at_char_col(s: str, char_col: u64, ins: str) -> (str, u64) {
+    let col = clamp_char_cursor(s, char_col)
+    let off = byte_offset_for_char_col(s, col)
+    let left: view str = s[0..off]
+    let right: view str = s[off..s.len()]
+    let next = "${left.to_owned()}$ins${right.to_owned()}"
+    (move next, col + unicode_char_count(ins))
+}
+
+/// Deletes the Unicode scalar immediately before `char_col`, returning `(updated, next_char_col)`.
+pub fn backspace_at_char_col(s: str, char_col: u64) -> (str, u64) {
+    let col = clamp_char_cursor(s, char_col)
+    if col == 0 {
+        return (s.clone(), 0)
+    }
+    let prev_off = byte_offset_for_char_col(s, col - 1)
+    let cur_off = byte_offset_for_char_col(s, col)
+    let left: view str = s[0..prev_off]
+    let right: view str = s[cur_off..s.len()]
+    ("${left.to_owned()}${right.to_owned()}", col - 1)
+}
+
+/// Deletes the Unicode scalar at `char_col`, returning `(updated, char_col)`.
+pub fn delete_at_char_col(s: str, char_col: u64) -> (str, u64) {
+    let total = unicode_char_count(s)
+    let col = if char_col > total { total } else { char_col }
+    if col >= total {
+        return (s.clone(), col)
+    }
+    let cur_off = byte_offset_for_char_col(s, col)
+    let next_off = byte_offset_for_char_col(s, col + 1)
+    let left: view str = s[0..cur_off]
+    let right: view str = s[next_off..s.len()]
+    ("${left.to_owned()}${right.to_owned()}", col)
+}
+
+/// Computes visible log line capacity of the 30% docked Output Drawer (min height 6, 3 chrome rows).
+pub fn compute_drawer_viewport_h(rows: u32) -> i64 {
+    let content_rows: u32 = if rows > 3u32 { rows - 3u32 } else { 6u32 }
+    let pct_h: u32 = (content_rows * 30u32) / 100u32
+    let drawer_h: u32 = if pct_h < 6u32 { 6u32 } else { pct_h }
+    if drawer_h > 3u32 { (drawer_h - 3u32).to_i64() } else { 3i64 }
+}
+
 /// Builds `tui.CommandSpec` entries and parallel canonical command IDs from `default_registry()`.
 pub fn build_palette_entries() -> (Vec<tui.CommandSpec>, Vec<str>) {
     let reg = ns.core.command.default_registry()
@@ -213,7 +298,16 @@ pub fn TuiState.new(project_dir: Option<str>, initial_tab: TuiTab) -> TuiState {
     s
 }
 
+pub fn TuiState.active_log_viewport_h(s: TuiState) -> i64 {
+    if s.active_tab == .Runner {
+        s.log_viewport_h
+    } else {
+        s.drawer_viewport_h
+    }
+}
+
 pub fn TuiState.push_log(mut s: TuiState, source: str, level: ns.core.progress.ProgressLevel, text: str) {
+    let vp = s.active_log_viewport_h()
     let sanitized = strip_ansi_str(text)
     if s.logs.len() >= LOG_MAX_LINES + LOG_TRIM_BATCH {
         let drop_n = LOG_TRIM_BATCH
@@ -230,7 +324,7 @@ pub fn TuiState.push_log(mut s: TuiState, source: str, level: ns.core.progress.P
             } else {
                 0i64
             }
-            s.log_vlist.scroll_to(next_off, s.log_viewport_h)
+            s.log_vlist.scroll_to(next_off, vp)
         }
     }
     s.logs.push(LogEntry {
@@ -240,7 +334,7 @@ pub fn TuiState.push_log(mut s: TuiState, source: str, level: ns.core.progress.P
     })
     let _ = s.log_vlist.push(1)
     if s.follow_tail {
-        s.log_vlist.set_follow_tail(true, s.log_viewport_h)
+        s.log_vlist.set_follow_tail(true, vp)
     }
 }
 

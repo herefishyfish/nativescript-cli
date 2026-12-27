@@ -11,18 +11,22 @@ priv fn clamp_index(cur: u64, delta: i64, len: u64) -> u64 {
     }
 }
 
-priv fn pop_last_utf8_char(s: str) -> str {
-    if s.is_empty() { return "" }
-    let cut = s.floor_char_boundary(s.len() - 1)
-    let prefix: view str = s[0..cut]
-    prefix.to_owned()
+priv fn clamp_cursor(cur: u64, delta: i64, max_col: u64) -> u64 {
+    if delta < 0 {
+        let back = (0i64 - delta).to_u64()
+        if back >= cur { 0 } else { cur - back }
+    } else {
+        let next = cur + delta.to_u64()
+        if next > max_col { max_col } else { next }
+    }
 }
 
-priv fn append_ascii_code(s: str, code: u32) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_str(s)
-    b.push_byte(code.to_u8())
-    b.to_str() ?? s.clone()
+priv fn is_printable_scalar(code: u32) -> bool {
+    code >= 32u32
+        && code != 127u32
+        && code <= 0x10FFFFu32
+        && !(code >= 0xD800u32 && code <= 0xDFFFu32)
+        && !(code >= 0xE000u32 && code <= 0xF8FFu32)
 }
 
 priv fn apply_progress_event(mut state: ns.tui.state.TuiState, ev: ns.core.progress.ProgressEvent) {
@@ -112,6 +116,12 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
         .SwitchTab(tab) => {
             state.active_tab = tab
             state.toast = .None
+            let vp = state.active_log_viewport_h()
+            if state.follow_tail {
+                state.log_vlist.set_follow_tail(true, vp)
+            } else {
+                state.log_vlist.scroll_to(state.log_vlist.offset(), vp)
+            }
             if tab == .Devices && !state.devices_loaded {
                 state.devices_loaded = true
                 state.toast = .Some("Loading devices...")
@@ -127,6 +137,7 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
             state.palette_open = !state.palette_open
             if state.palette_open {
                 state.palette_query = ""
+                state.palette_cursor = 0
                 state.palette_selected = 0
                 state.refilter_palette()
             }
@@ -138,8 +149,29 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
         }
         .PaletteSetQuery(q) => {
             state.palette_query = q.clone()
+            state.palette_cursor = ns.tui.state.unicode_char_count(state.palette_query)
             state.palette_selected = 0
             state.refilter_palette()
+            .Redraw
+        }
+        .PaletteEdit { query, cursor } => {
+            state.palette_query = query.clone()
+            state.palette_cursor = ns.tui.state.clamp_char_cursor(state.palette_query, cursor)
+            state.palette_selected = 0
+            state.refilter_palette()
+            .Redraw
+        }
+        .PaletteCursorMove(delta) => {
+            let max_col = ns.tui.state.unicode_char_count(state.palette_query)
+            state.palette_cursor = clamp_cursor(state.palette_cursor, delta, max_col)
+            .Redraw
+        }
+        .PaletteCursorHome => {
+            state.palette_cursor = 0
+            .Redraw
+        }
+        .PaletteCursorEnd => {
+            state.palette_cursor = ns.tui.state.unicode_char_count(state.palette_query)
             .Redraw
         }
         .PaletteMove(delta) => {
@@ -176,28 +208,32 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
             .Redraw
         }
         .ScrollLogs(delta) => {
+            let vp = state.active_log_viewport_h()
             if delta < 0 {
+                if state.follow_tail {
+                    state.log_vlist.set_follow_tail(true, vp)
+                }
                 state.follow_tail = false
-                state.log_vlist.set_follow_tail(false, state.log_viewport_h)
+                state.log_vlist.set_follow_tail(false, vp)
             }
-            state.log_vlist.scroll_by(delta, state.log_viewport_h)
-            let vr = state.log_vlist.visible_range(state.log_viewport_h, 2)
+            state.log_vlist.scroll_by(delta, vp)
+            let vr = state.log_vlist.visible_range(vp, 2)
             if vr.at_bottom && delta > 0 {
                 state.follow_tail = true
-                state.log_vlist.set_follow_tail(true, state.log_viewport_h)
+                state.log_vlist.set_follow_tail(true, vp)
             }
             .Redraw
         }
         .ToggleFollowTail => {
             state.follow_tail = !state.follow_tail
-            state.log_vlist.set_follow_tail(state.follow_tail, state.log_viewport_h)
+            state.log_vlist.set_follow_tail(state.follow_tail, state.active_log_viewport_h())
             .Redraw
         }
         .ClearLogs => {
             state.logs = []
             state.log_vlist.clear()
             state.follow_tail = true
-            state.log_vlist.set_follow_tail(true, state.log_viewport_h)
+            state.log_vlist.set_follow_tail(true, state.active_log_viewport_h())
             .Redraw
         }
         .RunCommand { command_id, args } => {
@@ -365,6 +401,11 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
             .Redraw
         }
         .Quit => {
+            if state.running || state.active_command.is_some() {
+                state.running = false
+                state.active_command = .None
+                state.pending_actions.push(.CancelJob)
+            }
             state.user_quit = true
             .Quit
         }
@@ -377,8 +418,9 @@ pub fn handle_event(mut state: ns.tui.state.TuiState, ev: terminal.Event, raw: [
         .Resize { rows, .. } => {
             let vp = if rows > 10 { (rows - 10).to_i64() } else { 4i64 }
             state.log_viewport_h = vp
+            state.drawer_viewport_h = ns.tui.state.compute_drawer_viewport_h(rows)
             if state.follow_tail {
-                state.log_vlist.set_follow_tail(true, vp)
+                state.log_vlist.set_follow_tail(true, state.active_log_viewport_h())
             }
             .Redraw
         }
@@ -389,8 +431,8 @@ pub fn handle_event(mut state: ns.tui.state.TuiState, ev: terminal.Event, raw: [
                 if end_ex <= raw.len() {
                     let pasted = std.text.from_utf8_lossy(raw[start..end_ex])
                     let clean = ns.tui.state.strip_ansi_str(pasted).replace("\r", "").replace("\n", "")
-                    let next_q = "${state.palette_query}$clean"
-                    return update(mut state, .PaletteSetQuery(move next_q))
+                    let (next_q, next_cur) = ns.tui.state.insert_str_at_char_col(state.palette_query, state.palette_cursor, clean)
+                    return update(mut state, .PaletteEdit { query: move next_q, cursor: next_cur })
                 }
             }
             .None
@@ -423,15 +465,48 @@ pub fn handle_event(mut state: ns.tui.state.TuiState, ev: terminal.Event, raw: [
                 if code == terminal.KEY_DOWN {
                     return update(mut state, .PaletteMove(1))
                 }
-                if code == terminal.KEY_BACKSPACE {
-                    let next_q = pop_last_utf8_char(state.palette_query)
-                    return update(mut state, .PaletteSetQuery(move next_q))
+                if code == terminal.KEY_LEFT {
+                    return update(mut state, .PaletteCursorMove(-1))
                 }
-                if !has_ctrl && !has_alt && code >= 32 && code <= 126 {
-                    let next_q = append_ascii_code(state.palette_query, code)
-                    return update(mut state, .PaletteSetQuery(move next_q))
+                if code == terminal.KEY_RIGHT {
+                    return update(mut state, .PaletteCursorMove(1))
+                }
+                if code == terminal.KEY_HOME {
+                    return update(mut state, .PaletteCursorHome)
+                }
+                if code == terminal.KEY_END {
+                    return update(mut state, .PaletteCursorEnd)
+                }
+                if code == terminal.KEY_BACKSPACE {
+                    let (next_q, next_cur) = ns.tui.state.backspace_at_char_col(state.palette_query, state.palette_cursor)
+                    return update(mut state, .PaletteEdit { query: move next_q, cursor: next_cur })
+                }
+                if code == terminal.KEY_DELETE {
+                    let (next_q, next_cur) = ns.tui.state.delete_at_char_col(state.palette_query, state.palette_cursor)
+                    return update(mut state, .PaletteEdit { query: move next_q, cursor: next_cur })
+                }
+                if !has_ctrl && !has_alt && is_printable_scalar(code) {
+                    let ch = std.text.from_scalar(code)
+                    let (next_q, next_cur) = ns.tui.state.insert_str_at_char_col(state.palette_query, state.palette_cursor, ch)
+                    return update(mut state, .PaletteEdit { query: move next_q, cursor: next_cur })
                 }
                 return .None
+            }
+
+            // Output drawer / log scroll shortcuts with Ctrl+Up/Down/PageUp/PageDown from any tab
+            if has_ctrl && !has_alt && (state.drawer_open || state.active_tab == .Runner) {
+                if code == terminal.KEY_UP {
+                    return update(mut state, .ScrollLogs(-1))
+                }
+                if code == terminal.KEY_DOWN {
+                    return update(mut state, .ScrollLogs(1))
+                }
+                if code == terminal.KEY_PAGE_UP {
+                    return update(mut state, .ScrollLogs(0i64 - state.active_log_viewport_h()))
+                }
+                if code == terminal.KEY_PAGE_DOWN {
+                    return update(mut state, .ScrollLogs(state.active_log_viewport_h()))
+                }
             }
 
             // Palette closed: global & tab navigation
@@ -475,6 +550,13 @@ pub fn handle_event(mut state: ns.tui.state.TuiState, ev: terminal.Event, raw: [
                         .Runner => update(mut state, .ScrollLogs(-10))
                         _ => update(mut state, .ListMove(-5))
                     }
+                }
+                if (code == '[' || code == ']' || code == '{' || code == '}') && (state.drawer_open || state.active_tab == .Runner) {
+                    let page = state.active_log_viewport_h()
+                    if code == '[' { return update(mut state, .ScrollLogs(-1)) }
+                    if code == ']' { return update(mut state, .ScrollLogs(1)) }
+                    if code == '{' { return update(mut state, .ScrollLogs(0i64 - page)) }
+                    return update(mut state, .ScrollLogs(page))
                 }
                 if code == 't' {
                     return update(mut state, .CycleTheme)

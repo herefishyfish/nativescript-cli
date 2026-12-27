@@ -1,0 +1,194 @@
+namespace ns.tui.tests
+
+test "visual polish: zero coral #e8605b bleed across Noir/Blue/Light with palette and drawer scrollbar" {
+    let state = sample_state()
+    // Populate enough logs so Output Drawer renders a visible vertical scrollbar
+    for i in 0..20u64 {
+        state.push_log("cmd", .Info, "output line $i for scrollbar rendering")
+    }
+    // Open Command Palette so focused input_box border is painted too
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'k', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+    assert state.palette_open
+
+    let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 36u16)
+    let modes: [ns.tui.theme.TuiThemeMode; 3] = [.Noir, .Blue, .Light]
+    for m in modes {
+        state.theme_mode = m
+        let active_theme = ns.tui.theme.palette(m).to_tui_theme(m)
+        app.rt.set_theme(active_theme)
+        let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+        let ansi_out = app.ansi_str()
+        assert !ansi_out.contains("232;96;91")
+    }
+}
+
+test "visual polish: Project basename header, Doctor fixed badges, Devices spacing, no sidebar underline, left-aligned palette" {
+    let state = sample_state()
+    // Full Windows config path must render basename only so "Project" never truncates
+    if state.project is .Some(snap) {
+        let next_snap = snap.clone()
+        next_snap.config.source_file = .Some("D:\\Code\\NativeScript\\fosi-audio\\nativescript.config.ts")
+        state.project = .Some(move next_snap)
+    }
+
+    let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 36u16)
+    app.rt.set_theme(ns.tui.theme.palette(.Noir).to_tui_theme(.Noir))
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("Project")
+    assert app.contains("nativescript.config.ts")
+    assert !app.contains("Proj…")
+    assert !app.contains("D:\\Code\\NativeScript")
+
+    // Switch to Doctor with very long check details: status badges must never shrink
+    let _ = ns.tui.update.update(mut state, .DoctorLoaded(ns.core.ports.DoctorReport {
+        host_os: .Windows,
+        cli_version: ns.core.model.CLI_VERSION,
+        checks: [
+            ns.core.ports.DoctorCheckResult {
+                id: "blood",
+                category: "toolchain",
+                title: "Blood Toolchain",
+                status: .Warn,
+                detail: "blood compiler not detected on PATH (optional for end-user CLI usage; required only when building from source)",
+            },
+            ns.core.ports.DoctorCheckResult {
+                id: "sdk",
+                category: "android",
+                title: "Android SDK",
+                status: .Pass,
+                detail: "Android SDK found at C:\\Users\\Dylan\\AppData\\Local\\Android\\Sdk with platform-tools and build-tools",
+            },
+            ns.core.ports.DoctorCheckResult {
+                id: "xcode",
+                category: "apple",
+                title: "Xcode & CocoaPods",
+                status: .Skipped,
+                detail: "Apple toolchain checks are skipped on windows (requires macOS host with Xcode CLI tools)",
+            },
+        ],
+    }))
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: '6', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("▲ WARN")
+    assert app.contains("● PASS")
+    assert app.contains("○ SKIP")
+    assert !app.contains("…▲")
+    assert !app.contains("…●")
+    // No focus underline on inactive sidebar Overview button
+    let doc_ansi = app.ansi_str()
+    assert !doc_ansi.contains("\x1b[4m")
+    assert !doc_ansi.contains(";4m")
+
+    // Devices with long AVD name must keep column spacing cleanly separated
+    let _ = ns.tui.update.update(mut state, .DevicesLoaded([
+        ns.core.ports.DeviceInfo {
+            id: "Medium_Phone_API_36.1",
+            name: "Medium Phone API 36.1",
+            platform: .Android,
+            os_version: "android-36.1",
+            is_emulator: true,
+            state: .EmulatorAvailable,
+        },
+    ]))
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: '3', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("Medium Phone API 36.1")
+    assert app.contains("EmulatorAvailable")
+    assert !app.contains("36.1(Medium")
+
+    // Command Palette rows must be left-aligned (not centered)
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'k', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("❯ create")
+    assert app.contains("clean")
+    assert !app.contains("--dry-ru")
+}
+
+priv struct MockTuiPrefsStore {
+    pub prefs: ns.core.ports.TuiPreferences = ns.core.ports.TuiPreferences {}
+    pub fail_writes: bool = false
+    pub save_count: u64 = 0
+}
+
+priv layer MockSettingsForTui(
+    store: view std.sync.Shared<std.sync.Mutex<MockTuiPrefsStore>>,
+): ns.core.ports.SettingsStore {
+    fn profile_dir() -> str fails { ns.core.error.CliError } { "/tmp/mock-ns-profile" }
+    fn get_setting(_key: str) -> Option<str> fails { ns.core.error.CliError } { .None }
+    fn set_setting(_key: str, _value: str) fails { ns.core.error.CliError } {}
+    fn delete_setting(_key: str) fails { ns.core.error.CliError } {}
+    fn get_package_manager() -> Option<ns.core.model.PackageManagerKind> fails { ns.core.error.CliError } { .None }
+    fn set_package_manager(_pm: ns.core.model.PackageManagerKind) fails { ns.core.error.CliError } {}
+    fn get_proxy() -> Option<ns.core.ports.ProxySettings> fails { ns.core.error.CliError } { .None }
+    fn set_proxy(_proxy: ns.core.ports.ProxySettings) fails { ns.core.error.CliError } {}
+    fn clear_proxy() fails { ns.core.error.CliError } {}
+
+    fn get_tui_prefs() -> ns.core.ports.TuiPreferences fails { ns.core.error.CliError } {
+        std.sync.Shared.with_mutex(store) { st => st.prefs.clone() }
+    }
+
+    fn set_tui_prefs(prefs: ns.core.ports.TuiPreferences) fails { ns.core.error.CliError } {
+        let should_fail = std.sync.Shared.with_mutex(store) { mut st =>
+            if st.fail_writes {
+                true
+            } else {
+                st.prefs = prefs.clone()
+                st.save_count += 1
+                false
+            }
+        }
+        if should_fail {
+            fail ns.core.error.io_err("tui-prefs.json", "disk full")
+        }
+    }
+}
+
+test "TuiPreferences theme_from_pref / theme_to_pref round-trip and SettingsStore persistence" {
+    assert ns.tui.theme.theme_from_pref("noir") == .Noir
+    assert ns.tui.theme.theme_from_pref("blue") == .Blue
+    assert ns.tui.theme.theme_from_pref("light") == .Light
+    assert ns.tui.theme.theme_from_pref("  BLUE ") == .Blue
+    assert ns.tui.theme.theme_from_pref("Light") == .Light
+    assert ns.tui.theme.theme_from_pref("unknown-theme") == .Noir
+    assert ns.tui.theme.theme_from_pref("") == .Noir
+
+    assert ns.tui.theme.theme_to_pref(.Noir) == "noir"
+    assert ns.tui.theme.theme_to_pref(.Blue) == "blue"
+    assert ns.tui.theme.theme_to_pref(.Light) == "light"
+
+    let store = std.sync.Shared.new_mutex(MockTuiPrefsStore {
+        prefs: ns.core.ports.TuiPreferences { theme: "blue", drawer_open: false },
+    })
+    let state = sample_state()
+    provide { MockSettingsForTui(store) } {
+        ns.tui.app.load_tui_prefs_into_state(mut state)
+        assert state.theme_mode == .Blue
+        assert !state.drawer_open
+        assert state.theme_sync_needed
+        assert !state.prefs_dirty
+
+        // Cycling theme marks prefs_dirty and persists "light"
+        let _ = ns.tui.update.handle_event(mut state, .Key { code: 't', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+        assert state.theme_mode == .Light
+        assert state.prefs_dirty
+        ns.tui.app.persist_tui_prefs_from_state(mut state)
+
+        // Toggling drawer marks prefs_dirty and persists drawer_open = true
+        state.prefs_dirty = false
+        let _ = ns.tui.update.handle_event(mut state, .Key { code: 'l', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+        assert state.drawer_open
+        assert state.prefs_dirty
+        ns.tui.app.persist_tui_prefs_from_state(mut state)
+
+        // Non-fatal persistence errors set a subtle toast without crashing
+        std.sync.Shared.with_mutex(store) { mut st => st.fail_writes = true }
+        ns.tui.app.persist_tui_prefs_from_state(mut state)
+        let toast_txt = state.toast ?? ""
+        assert toast_txt.contains("disk full")
+    }
+
+    let (saved_prefs, saves) = std.sync.Shared.with_mutex(store) { st => (st.prefs.clone(), st.save_count) }
+    std.sync.Shared.release_mutex(move store)
+    assert saves == 2
+    assert saved_prefs == ns.core.ports.TuiPreferences { theme: "light", drawer_open: true }
+}

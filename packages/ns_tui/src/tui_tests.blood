@@ -597,199 +597,6 @@ test "push_log batch trims only past LOG_MAX_LINES + LOG_TRIM_BATCH" {
     assert state.logs[state.logs.len() - 1].text == "line-trigger"
 }
 
-test "visual polish: zero coral #e8605b bleed across Noir/Blue/Light with palette and drawer scrollbar" {
-    let state = sample_state()
-    // Populate enough logs so Output Drawer renders a visible vertical scrollbar
-    for i in 0..20u64 {
-        state.push_log("cmd", .Info, "output line $i for scrollbar rendering")
-    }
-    // Open Command Palette so focused input_box border is painted too
-    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'k', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
-    assert state.palette_open
-
-    let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 36u16)
-    let modes: [ns.tui.theme.TuiThemeMode; 3] = [.Noir, .Blue, .Light]
-    for m in modes {
-        state.theme_mode = m
-        let active_theme = ns.tui.theme.palette(m).to_tui_theme(m)
-        app.rt.set_theme(active_theme)
-        let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
-        let ansi_out = app.ansi_str()
-        assert !ansi_out.contains("232;96;91")
-    }
-}
-
-test "visual polish: Project basename header, Doctor fixed badges, Devices spacing, no sidebar underline, left-aligned palette" {
-    let state = sample_state()
-    // Full Windows config path must render basename only so "Project" never truncates
-    if state.project is .Some(snap) {
-        let next_snap = snap.clone()
-        next_snap.config.source_file = .Some("D:\\Code\\NativeScript\\fosi-audio\\nativescript.config.ts")
-        state.project = .Some(move next_snap)
-    }
-
-    let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 36u16)
-    app.rt.set_theme(ns.tui.theme.palette(.Noir).to_tui_theme(.Noir))
-    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
-    assert app.contains("Project")
-    assert app.contains("nativescript.config.ts")
-    assert !app.contains("Proj…")
-    assert !app.contains("D:\\Code\\NativeScript")
-
-    // Switch to Doctor with very long check details: status badges must never shrink
-    let _ = ns.tui.update.update(mut state, .DoctorLoaded(ns.core.ports.DoctorReport {
-        host_os: .Windows,
-        cli_version: ns.core.model.CLI_VERSION,
-        checks: [
-            ns.core.ports.DoctorCheckResult {
-                id: "blood",
-                category: "toolchain",
-                title: "Blood Toolchain",
-                status: .Warn,
-                detail: "blood compiler not detected on PATH (optional for end-user CLI usage; required only when building from source)",
-            },
-            ns.core.ports.DoctorCheckResult {
-                id: "sdk",
-                category: "android",
-                title: "Android SDK",
-                status: .Pass,
-                detail: "Android SDK found at C:\\Users\\Dylan\\AppData\\Local\\Android\\Sdk with platform-tools and build-tools",
-            },
-            ns.core.ports.DoctorCheckResult {
-                id: "xcode",
-                category: "apple",
-                title: "Xcode & CocoaPods",
-                status: .Skipped,
-                detail: "Apple toolchain checks are skipped on windows (requires macOS host with Xcode CLI tools)",
-            },
-        ],
-    }))
-    let _ = ns.tui.update.handle_event(mut state, .Key { code: '6', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
-    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
-    assert app.contains("▲ WARN")
-    assert app.contains("● PASS")
-    assert app.contains("○ SKIP")
-    assert !app.contains("…▲")
-    assert !app.contains("…●")
-    // No focus underline on inactive sidebar Overview button
-    let doc_ansi = app.ansi_str()
-    assert !doc_ansi.contains("\x1b[4m")
-    assert !doc_ansi.contains(";4m")
-
-    // Devices with long AVD name must keep column spacing cleanly separated
-    let _ = ns.tui.update.update(mut state, .DevicesLoaded([
-        ns.core.ports.DeviceInfo {
-            id: "Medium_Phone_API_36.1",
-            name: "Medium Phone API 36.1",
-            platform: .Android,
-            os_version: "android-36.1",
-            is_emulator: true,
-            state: .EmulatorAvailable,
-        },
-    ]))
-    let _ = ns.tui.update.handle_event(mut state, .Key { code: '3', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
-    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
-    assert app.contains("Medium Phone API 36.1")
-    assert app.contains("EmulatorAvailable")
-    assert !app.contains("36.1(Medium")
-
-    // Command Palette rows must be left-aligned (not centered)
-    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'k', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
-    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
-    assert app.contains("❯ create")
-    assert app.contains("clean")
-    assert !app.contains("--dry-ru")
-}
-
-priv struct MockTuiPrefsStore {
-    pub prefs: ns.core.ports.TuiPreferences = ns.core.ports.TuiPreferences {}
-    pub fail_writes: bool = false
-    pub save_count: u64 = 0
-}
-
-priv layer MockSettingsForTui(
-    store: view std.sync.Shared<std.sync.Mutex<MockTuiPrefsStore>>,
-): ns.core.ports.SettingsStore {
-    fn profile_dir() -> str fails { ns.core.error.CliError } { "/tmp/mock-ns-profile" }
-    fn get_setting(_key: str) -> Option<str> fails { ns.core.error.CliError } { .None }
-    fn set_setting(_key: str, _value: str) fails { ns.core.error.CliError } {}
-    fn delete_setting(_key: str) fails { ns.core.error.CliError } {}
-    fn get_package_manager() -> Option<ns.core.model.PackageManagerKind> fails { ns.core.error.CliError } { .None }
-    fn set_package_manager(_pm: ns.core.model.PackageManagerKind) fails { ns.core.error.CliError } {}
-    fn get_proxy() -> Option<ns.core.ports.ProxySettings> fails { ns.core.error.CliError } { .None }
-    fn set_proxy(_proxy: ns.core.ports.ProxySettings) fails { ns.core.error.CliError } {}
-    fn clear_proxy() fails { ns.core.error.CliError } {}
-
-    fn get_tui_prefs() -> ns.core.ports.TuiPreferences fails { ns.core.error.CliError } {
-        std.sync.Shared.with_mutex(store) { st => st.prefs.clone() }
-    }
-
-    fn set_tui_prefs(prefs: ns.core.ports.TuiPreferences) fails { ns.core.error.CliError } {
-        let should_fail = std.sync.Shared.with_mutex(store) { mut st =>
-            if st.fail_writes {
-                true
-            } else {
-                st.prefs = prefs.clone()
-                st.save_count += 1
-                false
-            }
-        }
-        if should_fail {
-            fail ns.core.error.io_err("tui-prefs.json", "disk full")
-        }
-    }
-}
-
-test "TuiPreferences theme_from_pref / theme_to_pref round-trip and SettingsStore persistence" {
-    assert ns.tui.theme.theme_from_pref("noir") == .Noir
-    assert ns.tui.theme.theme_from_pref("blue") == .Blue
-    assert ns.tui.theme.theme_from_pref("light") == .Light
-    assert ns.tui.theme.theme_from_pref("  BLUE ") == .Blue
-    assert ns.tui.theme.theme_from_pref("Light") == .Light
-    assert ns.tui.theme.theme_from_pref("unknown-theme") == .Noir
-    assert ns.tui.theme.theme_from_pref("") == .Noir
-
-    assert ns.tui.theme.theme_to_pref(.Noir) == "noir"
-    assert ns.tui.theme.theme_to_pref(.Blue) == "blue"
-    assert ns.tui.theme.theme_to_pref(.Light) == "light"
-
-    let store = std.sync.Shared.new_mutex(MockTuiPrefsStore {
-        prefs: ns.core.ports.TuiPreferences { theme: "blue", drawer_open: false },
-    })
-    let state = sample_state()
-    provide { MockSettingsForTui(store) } {
-        ns.tui.app.load_tui_prefs_into_state(mut state)
-        assert state.theme_mode == .Blue
-        assert !state.drawer_open
-        assert state.theme_sync_needed
-        assert !state.prefs_dirty
-
-        // Cycling theme marks prefs_dirty and persists "light"
-        let _ = ns.tui.update.handle_event(mut state, .Key { code: 't', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
-        assert state.theme_mode == .Light
-        assert state.prefs_dirty
-        ns.tui.app.persist_tui_prefs_from_state(mut state)
-
-        // Toggling drawer marks prefs_dirty and persists drawer_open = true
-        state.prefs_dirty = false
-        let _ = ns.tui.update.handle_event(mut state, .Key { code: 'l', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
-        assert state.drawer_open
-        assert state.prefs_dirty
-        ns.tui.app.persist_tui_prefs_from_state(mut state)
-
-        // Non-fatal persistence errors set a subtle toast without crashing
-        std.sync.Shared.with_mutex(store) { mut st => st.fail_writes = true }
-        ns.tui.app.persist_tui_prefs_from_state(mut state)
-        let toast_txt = state.toast ?? ""
-        assert toast_txt.contains("disk full")
-    }
-
-    let (saved_prefs, saves) = std.sync.Shared.with_mutex(store) { st => (st.prefs.clone(), st.save_count) }
-    std.sync.Shared.release_mutex(move store)
-    assert saves == 2
-    assert saved_prefs == ns.core.ports.TuiPreferences { theme: "light", drawer_open: true }
-}
-
 test "running-state transitions: StartJob -> live LogEvent -> CancelJob, StartJob -> CommandFinished, and UI cancel hints" {
     let state = sample_state()
     assert !state.running
@@ -847,15 +654,221 @@ test "running-state transitions: StartJob -> live LogEvent -> CancelJob, StartJo
     assert state.user_quit
 }
 
-test "build_cli_subcommand_args maps canonical command IDs and appends non-interactive flags" {
+test "build_cli_subcommand_args prepends global flags before subcommand and before -- passthrough" {
     let args1 = ns.tui.app.build_cli_subcommand_args("build|android", ["--release"], .Some("/work/app"))
-    assert args1 == ["build", "android", "--release", "--no-local-cli", "--no-tui", "--no-color", "--path", "/work/app"]
+    assert args1 == ["--no-local-cli", "--no-tui", "--no-color", "--path", "/work/app", "build", "android", "--release"]
 
     let args2 = ns.tui.app.build_cli_subcommand_args("device|log", ["--device", "emu-5554"], .None)
-    assert args2 == ["device", "log", "--device", "emu-5554", "--no-local-cli", "--no-tui", "--no-color"]
+    assert args2 == ["--no-local-cli", "--no-tui", "--no-color", "device", "log", "--device", "emu-5554"]
 
     let args3 = ns.tui.app.build_cli_subcommand_args("run|*all", [], .Some("/work/app"))
-    assert args3 == ["run", "all", "--no-local-cli", "--no-tui", "--no-color", "--path", "/work/app"]
+    assert args3 == ["--no-local-cli", "--no-tui", "--no-color", "--path", "/work/app", "run", "all"]
+
+    // Regression: global flags (--path, --no-hooks, etc.) must precede subcommand AND `--` passthrough
+    let args_dd = ns.tui.app.build_cli_args_with_globals(
+        ["--no-hooks"],
+        "build|android",
+        ["--release", "--", "--gradle-arg", "--path", "/ignored"],
+        .Some("/work/app"),
+    )
+    assert args_dd == [
+        "--no-local-cli",
+        "--no-tui",
+        "--no-color",
+        "--no-hooks",
+        "--path",
+        "/work/app",
+        "build",
+        "android",
+        "--release",
+        "--",
+        "--gradle-arg",
+        "--path",
+        "/ignored",
+    ]
+
+    // Async refresh argv also prepends global flags (--json, --profile-dir, --path) before subcommand
+    let dev_args = ns.tui.app.build_refresh_cli_args(.Devices, .Some("/work/app"), .Some("/prof"))
+    assert dev_args == [
+        "--no-local-cli",
+        "--no-tui",
+        "--no-color",
+        "--json",
+        "--profile-dir",
+        "/prof",
+        "--path",
+        "/work/app",
+        "device",
+        "list",
+        "--available-devices",
+    ]
+    let doc_args = ns.tui.app.build_refresh_cli_args(.Doctor { bypass_cache: true }, .Some("/work/app"), .None)
+    assert doc_args == [
+        "--no-local-cli",
+        "--no-tui",
+        "--no-color",
+        "--json",
+        "--path",
+        "/work/app",
+        "doctor",
+        "all",
+        "--force",
+    ]
+}
+
+test "flush_stream_bytes_to_state bounds partial lines without newline at MAX_STREAM_LINE_BYTES and preserves UTF-8" {
+    let state = ns.tui.state.TuiState.new(.None, .Runner)
+    let _ = ns.tui.update.update(mut state, .ClearLogs)
+
+    // 4095 'a' bytes + 2-byte UTF-8 'é' straddling the 4096-byte cap + 4100 'b' bytes, NO newline
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..4095u64 {
+        buf.push_byte('a')
+    }
+    buf.push_str("é")
+    for _ in 0..4100u64 {
+        buf.push_byte('b')
+    }
+
+    let pushed = ns.tui.app.flush_stream_bytes_to_state(mut buf, mut state, "stream", .Info, false)
+    assert pushed == 2
+    assert state.logs.len() == 2
+    assert state.logs[0].text.len() == 4095
+    assert state.logs[1].text.starts_with("é")
+    assert state.logs[1].text.len() <= ns.tui.app.MAX_STREAM_LINE_BYTES
+    assert buf.len() < ns.tui.app.MAX_STREAM_LINE_BYTES
+
+    let tail_pushed = ns.tui.app.flush_stream_bytes_to_state(mut buf, mut state, "stream", .Info, true)
+    assert tail_pushed == 1
+    assert buf.len() == 0
+    assert state.logs.len() == 3
+}
+
+test "Unicode palette cursor movement, character-boundary slicing, and cursor_col rendering" {
+    let state = sample_state()
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'k', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+    assert state.palette_open
+    assert state.palette_cursor == 0
+
+    // Set multi-byte UTF-8 query: 'c','a','f','é'(2B),'中'(3B),'🚀'(4B) -> 6 chars, 12 bytes
+    let _ = ns.tui.update.update(mut state, .PaletteSetQuery("café中🚀"))
+    assert state.palette_query.len() == 12
+    assert ns.tui.state.unicode_char_count(state.palette_query) == 6
+    assert state.palette_cursor == 6
+
+    // Move left 2 Unicode scalars (past '🚀' and '中') -> char col 4 (byte offset 5)
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: terminal.KEY_LEFT, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: terminal.KEY_LEFT, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.palette_cursor == 4
+    assert ns.tui.state.byte_offset_for_char_col(state.palette_query, 4) == 5
+
+    // Insert 'X' on char boundary between 'é' and '中'
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 'X', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.palette_query == "caféX中🚀"
+    assert state.palette_cursor == 5
+
+    // Backspace deletes 'X' cleanly
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: terminal.KEY_BACKSPACE, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.palette_query == "café中🚀"
+    assert state.palette_cursor == 4
+
+    // Delete removes 3-byte '中' cleanly
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: terminal.KEY_DELETE, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.palette_query == "café🚀"
+    assert state.palette_cursor == 4
+
+    // Home -> insert Unicode scalar 'é' (U+00E9) at start, then End -> char col 6
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: terminal.KEY_HOME, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.palette_cursor == 0
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: 0x00E9u32, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.palette_query == "écafé🚀"
+    assert state.palette_cursor == 1
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: terminal.KEY_END, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert state.palette_cursor == 6
+
+    // Rendering palette overlay with Unicode query succeeds cleanly
+    let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 36u16)
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("écafé")
+}
+
+test "output drawer dynamically scales past 10 lines on tall terminals and scrolls full buffer" {
+    let state = sample_state()
+    let _ = ns.tui.update.update(mut state, .ClearLogs)
+    let _ = ns.tui.update.handle_event(mut state, .Resize { cols: 120u32, rows: 60u32, width: 0u32, height: 0u32, inband: false }, b"")
+    assert state.drawer_viewport_h > 10i64
+
+    for i in 0..35u64 {
+        state.push_log("build", .Info, "drawer-entry-$i")
+    }
+
+    let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 60u16)
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    // Verify more than 10 lines are visible in the Output Drawer on a 60-row terminal
+    assert app.contains("drawer-entry-34")
+    assert app.contains("drawer-entry-21")
+
+    // Scroll up through the full buffer from Overview tab using '{'
+    for _ in 0..4u64 {
+        let _ = ns.tui.update.handle_event(mut state, .Key { code: '{', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    }
+    assert !state.follow_tail
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("drawer-entry-0")
+}
+
+test "async refresh JSON decoding, non-blocking refresh abort, and Quit cancels active job" {
+    // 1. Decode Devices JSON envelope matching `ns device --json` output schema
+    let state = sample_state()
+    let dev_json = "{\"ok\":true,\"command\":\"device|*list\",\"data\":${std.json.encode(state.devices)}}"
+    let .Ok(devs) = ns.tui.app.parse_devices_refresh_json(dev_json) else {
+        assert false
+        return
+    }
+    assert devs == state.devices
+
+    // 2. Decode Doctor JSON envelope even when ok=false (failed checks still carry full DoctorReport)
+    let doc_json = "{\"ok\":false,\"command\":\"doctor|*all\",\"data\":{\"host_os\":\"Windows\",\"cli_version\":\"9.0.0\",\"checks\":[{\"id\":\"adb\",\"category\":\"Android\",\"title\":\"ADB\",\"status\":\"Fail\",\"detail\":\"missing\"}],\"cached\":false}}"
+    let .Ok(rep) = ns.tui.app.parse_doctor_refresh_json(doc_json) else {
+        assert false
+        return
+    }
+    assert rep.checks.len() == 1
+    assert rep.checks[0].status == .Fail
+
+    // 3. Quitting while a command is running clears running state and queues CancelJob
+    let _ = ns.tui.update.update(mut state, .StartJob { command_id: "device|log" })
+    assert state.running
+    let quit_act = ns.tui.update.handle_event(mut state, .Key { code: 'q', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert quit_act is .Quit
+    assert state.user_quit
+    assert !state.running
+    assert state.active_command is .None
+    let quit_pending = state.drain_pending_actions()
+    assert quit_pending.len() == 1
+    assert quit_pending[0] is .CancelJob
+
+    // 4. Non-blocking async refresh job poll + SIGTERM/abort cleanup
+    provide { std.sys.SystemProcess } {
+        let sleep_cmd = if std.os.target() is .Windows {
+            let c = std.sys.command("ping")
+            std.sys.arg(mut c, "-n")
+            std.sys.arg(mut c, "30")
+            std.sys.arg(mut c, "127.0.0.1")
+            c
+        } else {
+            let c = std.sys.command("sleep")
+            std.sys.arg(mut c, "30")
+            c
+        }
+        let .Ok(rjob) = try ns.tui.app.spawn_async_refresh_job(sleep_cmd, .Devices, .Some("Devices refreshed")) else {
+            assert false
+            return
+        }
+        let rpoll = ns.tui.app.poll_async_refresh_job(mut rjob, 2_000_000u64)
+        assert rpoll.exited.is_none()
+        ns.tui.app.abort_async_refresh_job(move rjob)
+    }
 }
 
 test "native spawn_io live streaming flushes ANSI-stripped lines and abort_live_job cancels cleanly" {
