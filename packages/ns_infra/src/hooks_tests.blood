@@ -491,3 +491,210 @@ test "HookRunnerLive validates batch hook paths against cmd metacharacters and u
     })
     assert ok
 }
+
+test "Tier 3 parse_hook_directive_json validates size cap, dangerous env keys, NUL bytes, and schema types" {
+    // Valid camelCase directive
+    let camel = ns.infra.hooks.parse_hook_directive_json(
+        "{\"extraWatchPatterns\":[\"shared/**\",\"!tmp/**\"],\"extraEnv\":{\"APP_MODE\":\"staging\"},\"extraArgs\":[\"--stats\"],\"skip\":true,\"notes\":[\"from-camel\"]}",
+    )?
+    assert camel.skip
+    assert camel.extra_watch_patterns == ["shared/**", "!tmp/**"]
+    assert camel.extra_args == ["--stats"]
+    assert camel.notes == ["from-camel"]
+    assert camel.extra_env.get_view("APP_MODE").map { move v => v.to_owned() } == .Some("staging")
+
+    // Valid snake_case directive
+    let snake = ns.infra.hooks.parse_hook_directive_json(
+        "{\"extra_watch_patterns\":[\"lib/**\"],\"extra_env\":{\"FEATURE_X\":\"1\"},\"extra_args\":[\"--profile\"],\"skip\":false}",
+    )?
+    assert !snake.skip
+    assert snake.extra_watch_patterns == ["lib/**"]
+    assert snake.extra_args == ["--profile"]
+    assert snake.extra_env.get_view("FEATURE_X").map { move v => v.to_owned() } == .Some("1")
+
+    // Reject payload > 64 KiB
+    let big = std.bytes.Bytes.new()
+    big.push_str("{\"notes\":[\"")
+    for _ in 0..70_000 {
+        big.push_byte('a')
+    }
+    big.push_str("\"]}")
+    let big_res = try ns.infra.hooks.parse_hook_directive_json(big.to_str() ?? "")
+    assert big_res.is_err()
+    if big_res.err() is .Some(err) {
+        assert err.code == "NS_HOOK_DIRECTIVE_TOO_LARGE"
+    }
+
+    // Reject dangerous env vars (NODE_OPTIONS, LD_PRELOAD, DYLD_INSERT_LIBRARIES, PATH)
+    for bad_json in [
+        "{\"extraEnv\":{\"NODE_OPTIONS\":\"--require=/evil.js\"}}",
+        "{\"extraEnv\":{\"LD_PRELOAD\":\"/tmp/evil.so\"}}",
+        "{\"extraEnv\":{\"DYLD_INSERT_LIBRARIES\":\"/tmp/evil.dylib\"}}",
+        "{\"extraEnv\":{\"PATH\":\"/tmp/bin\"}}",
+        "{\"extraEnv\":{\"123BAD\":\"x\"}}",
+    ] {
+        let r = try ns.infra.hooks.parse_hook_directive_json(bad_json)
+        assert r.is_err()
+        if r.err() is .Some(err) {
+            assert err.kind is .HookFailed
+            assert err.code == "NS_HOOK_UNSAFE_ENV"
+        }
+    }
+
+    // Reject NUL bytes in extraArgs and extraWatchPatterns (escaped via \u0000 in JSON)
+    let nul_arg = try ns.infra.hooks.parse_hook_directive_json("{\"extraArgs\":[\"ok\",\"bad\\u0000arg\"]}")
+    assert nul_arg.is_err()
+    if nul_arg.err() is .Some(err) {
+        assert err.code == "NS_HOOK_INVALID_DIRECTIVE"
+    }
+    let nul_pat = try ns.infra.hooks.parse_hook_directive_json("{\"extraWatchPatterns\":[\"a\\u0000b\"]}")
+    assert nul_pat.is_err()
+    if nul_pat.err() is .Some(err) {
+        assert err.code == "NS_HOOK_INVALID_DIRECTIVE"
+    }
+
+    // Reject invalid types and unknown fields
+    assert (try ns.infra.hooks.parse_hook_directive_json("{\"skip\":\"yes\"}")).is_err()
+    assert (try ns.infra.hooks.parse_hook_directive_json("{\"extraArgs\":\"not-an-array\"}")).is_err()
+    assert (try ns.infra.hooks.parse_hook_directive_json("{\"unknownField\":1}")).is_err()
+    assert (try ns.infra.hooks.parse_hook_directive_json("[1,2,3]")).is_err()
+}
+
+test "Tier 3 HookRunnerLive merges __NS_HOOK_RESULT__ across polyglot hooks in lexicographic order and honors no_hooks + lockfile" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    fake_state.on_cmd(
+        "sh",
+        "01-first.sh",
+        ns.core.ports.ProcessOutput {
+            exit_code: 0,
+            stdout: "regular log line\n__NS_HOOK_RESULT__:{\"extraWatchPatterns\":[\"shared/**\"],\"extraEnv\":{\"SHARED_VAR\":\"first\",\"FROM_SH\":\"yes\"},\"extraArgs\":[\"--from-sh\"],\"skip\":false,\"notes\":[\"sh-note\"]}\n",
+            stderr: "",
+        },
+    )
+    fake_state.on_cmd(
+        "node",
+        "02-second.js",
+        ns.core.ports.ProcessOutput {
+            exit_code: 0,
+            stdout: "__NS_HOOK_RESULT__:{\"extraWatchPatterns\":[\"!ignored/**\"],\"extraEnv\":{\"SHARED_VAR\":\"second\",\"FROM_JS\":\"yes\"},\"extraArgs\":[\"--from-js\"],\"skip\":true,\"notes\":[\"js-note\"]}\n",
+            stderr: "",
+        },
+    )
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(false),
+    } {
+        std.sys.Fs.make_dir_all("/dproj/hooks/before-prepareJSApp")?
+        std.sys.write_text("/dproj/hooks/before-prepareJSApp/01-first.sh", "#!/bin/sh\necho ok\n")?
+        std.sys.write_text("/dproj/hooks/before-prepareJSApp/02-second.js", "module.exports = () => ({});\n")?
+
+        // Lock hooks and verify run_hook_with_result enforces lockfile and merges directives in lexicographic order
+        let locked = ns.core.ports.HookRunner.lock_hooks("/dproj")?
+        assert locked == 2
+
+        let merged = ns.core.ports.HookRunner.run_hook_with_result("/dproj", "before-prepareJSApp", "{}")?
+        assert merged.skip
+        assert merged.extra_watch_patterns == ["shared/**", "!ignored/**"]
+        assert merged.extra_args == ["--from-sh", "--from-js"]
+        assert merged.notes == ["sh-note", "js-note"]
+        assert merged.extra_env.get_view("SHARED_VAR").map { move v => v.to_owned() } == .Some("second")
+        assert merged.extra_env.get_view("FROM_SH").map { move v => v.to_owned() } == .Some("yes")
+        assert merged.extra_env.get_view("FROM_JS").map { move v => v.to_owned() } == .Some("yes")
+
+        // Tamper 02-second.js -> lockfile blocks run_hook_with_result BEFORE running anything
+        std.sys.write_text("/dproj/hooks/before-prepareJSApp/02-second.js", "// tampered\n")?
+        let tamp = try ns.core.ports.HookRunner.run_hook_with_result("/dproj", "before-prepareJSApp", "{}")
+        assert tamp.is_err()
+        if tamp.err() is .Some(err) {
+            assert err.kind is .HookVerifyFailed
+        }
+    }
+
+    // HookRunnerLive(true) returns empty HookDirective {} without running any process
+    let skip_state = ns.infra.process.FakeProcessState.new()
+    let skip_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move skip_state)
+    defer std.sync.Shared.release_mutex(move skip_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(skip_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(true),
+    } {
+        std.sys.Fs.make_dir_all("/skipd/hooks/before-shouldPrepare")?
+        std.sys.write_text("/skipd/hooks/before-shouldPrepare/01.js", "module.exports = () => ({ skip: true });\n")?
+        let d = ns.core.ports.HookRunner.run_hook_with_result("/skipd", "before-shouldPrepare", "{}")?
+        assert !d.skip
+        assert d.extra_args.is_empty()
+        assert d.extra_watch_patterns.is_empty()
+        assert d.extra_env.is_empty()
+    }
+    assert std.sync.Shared.with_mutex(skip_proc, |mut st| st.calls.len()) == 0
+}
+
+test "Tier 3 real Node JS hook_shim emits __NS_HOOK_RESULT__ for sync and async returned directive objects" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.SystemStdio,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerLive,
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(false),
+    } {
+        if ns.core.ports.ProcessRunner.which("node").is_none() {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ns-hooks-directive-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/hooks/before-prepareJSApp")?
+        std.sys.Fs.make_dir_all("$dir/hooks/before-shouldPrepare")?
+        std.sys.write_text("$dir/package.json", "{\"name\":\"dir-app\",\"version\":\"1.0.0\"}")?
+
+        // 01: sync JS hook returning directive object
+        std.sys.write_text(
+            "$dir/hooks/before-prepareJSApp/01-sync.js",
+            "module.exports = () => ({ extraEnv: { HOOK_STEP: 'one', ONLY_ONE: '1' }, extraArgs: ['--banner'], notes: ['sync'] });\n",
+        )?
+        // 02: async JS hook returning directive object
+        std.sys.write_text(
+            "$dir/hooks/before-prepareJSApp/02-async.js",
+            "module.exports = async () => ({ extraEnv: { HOOK_STEP: 'two' }, extraArgs: ['--sourcemap'], extraWatchPatterns: ['assets/**'], notes: ['async'] });\n",
+        )?
+        // 03: non-directive return object must be ignored cleanly (not cause unknown field error)
+        std.sys.write_text(
+            "$dir/hooks/before-prepareJSApp/03-legacy-return.js",
+            "module.exports = () => ({ unrelatedLegacyObject: true });\n",
+        )?
+        // skip: true on before-shouldPrepare
+        std.sys.write_text(
+            "$dir/hooks/before-shouldPrepare/01-skip.js",
+            "module.exports = async () => ({ skip: true, notes: ['cached'] });\n",
+        )?
+
+        let js_dir = ns.core.ports.HookRunner.run_hook_with_result(dir, "before-prepareJSApp", "{\"platform\":\"android\"}")?
+        assert !js_dir.skip
+        assert js_dir.extra_args == ["--banner", "--sourcemap"]
+        assert js_dir.extra_watch_patterns == ["assets/**"]
+        assert js_dir.notes == ["sync", "async"]
+        assert js_dir.extra_env.get_view("HOOK_STEP").map { move v => v.to_owned() } == .Some("two")
+        assert js_dir.extra_env.get_view("ONLY_ONE").map { move v => v.to_owned() } == .Some("1")
+
+        let skip_dir = ns.core.ports.HookRunner.run_hook_with_result(dir, "before-shouldPrepare", "{\"platform\":\"android\"}")?
+        assert skip_dir.skip
+        assert skip_dir.notes == ["cached"]
+    }
+}

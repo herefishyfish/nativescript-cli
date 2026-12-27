@@ -2,6 +2,8 @@ namespace ns.infra.hooks
 
 priv const HOOKS_LOCK_FILE: str = ".ns-hooks.lock.json"
 priv const HOOK_SHIM_ASSET: str = "resources/scripts/hook_shim.js"
+pub const HOOK_RESULT_PREFIX: str = "__NS_HOOK_RESULT__:"
+pub const MAX_HOOK_DIRECTIVE_BYTES: u64 = 65_536u64
 
 priv fn sha256_hook_file(path: str) -> str needs { std.sys.Fs } fails { ns.core.error.CliError } {
     if !ns.fs.is_file(path) {
@@ -279,6 +281,257 @@ priv fn decode_hooks_lock(path: str) -> Map<str, str> needs { std.sys.Fs } fails
     }
 }
 
+priv fn parse_str_list_field(
+    val: std.json.Value,
+    field_name: str,
+    mut out: Vec<str>,
+) fails { ns.core.error.CliError } {
+    match val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = std.buf.get(items, i)
+                match item.as_str() {
+                    .Some(s) => {
+                        ns.core.ports.HookDirective.validate_no_nul(field_name, s)?
+                        out.push(move s)
+                    }
+                    .None => fail ns.core.error.CliError.new(
+                        .HookFailed,
+                        "NS_HOOK_INVALID_DIRECTIVE",
+                        "Hook directive '$field_name' entries must be strings",
+                    )
+                }
+            }
+        }
+        _ => fail ns.core.error.CliError.new(
+            .HookFailed,
+            "NS_HOOK_INVALID_DIRECTIVE",
+            "Hook directive '$field_name' must be a JSON array of strings",
+        )
+    }
+}
+
+priv fn parse_env_map_field(
+    val: std.json.Value,
+    mut out: Map<str, str>,
+) fails { ns.core.error.CliError } {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = std.buf.get(keys, i)
+                let v = std.buf.get(values, i)
+                ns.core.ports.HookDirective.validate_env_key(k)?
+                match v.as_str() {
+                    .Some(s) => {
+                        ns.core.ports.HookDirective.validate_no_nul("extraEnv", s)?
+                        out.insert(k.clone(), move s)
+                    }
+                    .None => fail ns.core.error.CliError.new(
+                        .HookFailed,
+                        "NS_HOOK_INVALID_DIRECTIVE",
+                        "Hook directive 'extraEnv.$k' value must be a string",
+                    )
+                }
+            }
+        }
+        _ => fail ns.core.error.CliError.new(
+            .HookFailed,
+            "NS_HOOK_INVALID_DIRECTIVE",
+            "Hook directive 'extraEnv' must be a JSON object of string values",
+        )
+    }
+}
+
+/// Strictly parses and validates a single `__NS_HOOK_RESULT__:` JSON payload (<= 64 KiB).
+pub fn parse_hook_directive_json(raw_json: str) -> ns.core.ports.HookDirective fails { ns.core.error.CliError } {
+    let trimmed = raw_json.trim()
+    if trimmed.len() > MAX_HOOK_DIRECTIVE_BYTES {
+        fail ns.core.error.CliError.new(
+            .HookFailed,
+            "NS_HOOK_DIRECTIVE_TOO_LARGE",
+            "Hook directive JSON payload exceeds $MAX_HOOK_DIRECTIVE_BYTES bytes",
+        )
+    }
+    let parsed = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => fail ns.core.error.CliError.new(
+            .HookFailed,
+            "NS_HOOK_INVALID_DIRECTIVE",
+            "Hook directive JSON payload is malformed",
+        )
+    }
+    let directive = ns.core.ports.HookDirective {}
+    match parsed {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = std.buf.get(keys, i)
+                let v = std.buf.get(values, i)
+                match k {
+                    "extraWatchPatterns" | "extra_watch_patterns" => {
+                        parse_str_list_field(v, "extraWatchPatterns", mut directive.extra_watch_patterns)?
+                    }
+                    "extraEnv" | "extra_env" => {
+                        parse_env_map_field(v, mut directive.extra_env)?
+                    }
+                    "extraArgs" | "extra_args" => {
+                        parse_str_list_field(v, "extraArgs", mut directive.extra_args)?
+                    }
+                    "notes" => {
+                        parse_str_list_field(v, "notes", mut directive.notes)?
+                    }
+                    "skip" => match v.as_bool() {
+                        .Some(b) => directive.skip = directive.skip || b
+                        .None => fail ns.core.error.CliError.new(
+                            .HookFailed,
+                            "NS_HOOK_INVALID_DIRECTIVE",
+                            "Hook directive 'skip' must be a boolean",
+                        )
+                    }
+                    _ => fail ns.core.error.CliError.new(
+                        .HookFailed,
+                        "NS_HOOK_INVALID_DIRECTIVE",
+                        "Unknown hook directive field '$k'",
+                    )
+                }
+            }
+            directive
+        }
+        _ => fail ns.core.error.CliError.new(
+            .HookFailed,
+            "NS_HOOK_INVALID_DIRECTIVE",
+            "Hook directive payload must be a JSON object",
+        )
+    }
+}
+
+/// Extracts and merges all `__NS_HOOK_RESULT__:<json>` sentinel lines from hook stdout
+/// and emits non-sentinel stdout/stderr lines to `ProgressSink`.
+pub fn parse_hook_directives_from_stdout(stdout: str) -> ns.core.ports.HookDirective fails { ns.core.error.CliError } {
+    let merged = ns.core.ports.HookDirective {}
+    for raw_line in stdout.lines() {
+        let trimmed = raw_line.trim()
+        if trimmed.starts_with(HOOK_RESULT_PREFIX) {
+            let payload_v: view str = trimmed[HOOK_RESULT_PREFIX.len()..]
+            let parsed = parse_hook_directive_json(payload_v.to_owned())?
+            ns.core.ports.HookDirective.merge(mut merged, parsed)
+        }
+    }
+    merged
+}
+
+priv fn emit_hook_stream_output(
+    hook_type: str,
+    stdout: str,
+    stderr: str,
+) needs { ns.core.progress.ProgressSink } {
+    let source = "hook:$hook_type"
+    for raw_line in stdout.lines() {
+        if raw_line.trim().starts_with(HOOK_RESULT_PREFIX) {
+            continue
+        }
+        ns.core.progress.ProgressSink.emit(.LogLine {
+            source: source.clone(),
+            level: .Info,
+            text: raw_line.clone(),
+        })
+    }
+    for raw_line in stderr.lines() {
+        ns.core.progress.ProgressSink.emit(.LogLine {
+            source: source.clone(),
+            level: .Warn,
+            text: raw_line.clone(),
+        })
+    }
+}
+
+priv fn execute_hooks_with_result(
+    no_hooks: bool,
+    project_dir: str,
+    hook_name: str,
+    hook_args_json: str,
+) -> ns.core.ports.HookDirective needs {
+    std.sys.Fs,
+    ns.core.ports.ProcessRunner,
+    ns.core.ports.ConfigLoader,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    if no_hooks {
+        ns.core.progress.ProgressSink.emit(.LogLine {
+            source: "hooks",
+            level: .Debug,
+            text: "Skipping hook '$hook_name' (--no-hooks)",
+        })
+        return ns.core.ports.HookDirective {}
+    }
+    let all = discover_all_hooks(project_dir)?
+    let matching: Vec<ns.core.ports.DiscoveredHook> = []
+    for hook in all {
+        if hook.hook_type == hook_name {
+            matching.push(hook.clone())
+        }
+    }
+    if matching.is_empty() {
+        return ns.core.ports.HookDirective {}
+    }
+
+    // Verify ALL matching hooks against `.ns-hooks.lock.json` before executing ANY hook.
+    let lock_path = ns.fs.join_path(project_dir, HOOKS_LOCK_FILE)
+    if ns.fs.is_file(lock_path) {
+        let locked_map = decode_hooks_lock(lock_path)?
+        for hook in matching {
+            let rel = relative_hook_key(project_dir, hook.full_path)
+            match locked_map.get_view(rel) {
+                .None => fail ns.core.error.CliError.new(
+                    .HookVerifyFailed,
+                    "NS_HOOK_UNLOCKED",
+                    "Hook '$rel' is not recorded in $HOOKS_LOCK_FILE",
+                ).with_hint("Run 'ns hooks lock' after auditing project hooks.")
+                .Some(expected) => {
+                    if expected.to_owned() != hook.sha256 {
+                        fail ns.core.error.CliError.new(
+                            .HookVerifyFailed,
+                            "NS_HOOK_TAMPERED",
+                            "Hook '$rel' SHA-256 mismatch against $HOOKS_LOCK_FILE",
+                        ).with_hint("Inspect the hook for tampering or run 'ns hooks lock'.")
+                    }
+                }
+            }
+        }
+    }
+
+    let merged = ns.core.ports.HookDirective {}
+    for hook in matching {
+        ns.core.progress.ProgressSink.emit(.StageStart {
+            stage: "hook:$hook_name",
+            detail: hook.name.clone(),
+        })
+        let spec = build_hook_spec(project_dir, hook, hook_args_json)?
+        let out = ns.core.ports.ProcessRunner.run_status(spec)?
+        emit_hook_stream_output(hook.hook_type, out.stdout, out.stderr)
+        if out.exit_code != 0 {
+            ns.core.progress.ProgressSink.emit(.StageDone {
+                stage: "hook:$hook_name",
+                elapsed_ms: 0,
+                ok: false,
+            })
+            fail ns.core.error.CliError.new(
+                .HookFailed,
+                "NS_HOOK_FAILED",
+                "Hook '${hook.name}' ($hook_name) exited with status ${out.exit_code}",
+            )
+        }
+        let hook_dir = parse_hook_directives_from_stdout(out.stdout)?
+        ns.core.ports.HookDirective.merge(mut merged, hook_dir)
+        ns.core.progress.ProgressSink.emit(.StageDone {
+            stage: "hook:$hook_name",
+            elapsed_ms: 0,
+            ok: true,
+        })
+    }
+    merged
+}
+
 pub layer HookRunnerLive(no_hooks: bool): ns.core.ports.HookRunner needs {
     std.sys.Fs,
     ns.core.ports.ProcessRunner,
@@ -290,75 +543,15 @@ pub layer HookRunnerLive(no_hooks: bool): ns.core.ports.HookRunner needs {
     }
 
     fn run_hook(project_dir: str, hook_name: str, hook_args_json: str) fails { ns.core.error.CliError } {
-        if no_hooks {
-            ns.core.progress.ProgressSink.emit(.LogLine {
-                source: "hooks",
-                level: .Debug,
-                text: "Skipping hook '$hook_name' (--no-hooks)",
-            })
-            return
-        }
-        let all = discover_all_hooks(project_dir)?
-        let matching: Vec<ns.core.ports.DiscoveredHook> = []
-        for hook in all {
-            if hook.hook_type == hook_name {
-                matching.push(hook.clone())
-            }
-        }
-        if matching.is_empty() {
-            return
-        }
+        let _ = execute_hooks_with_result(no_hooks, project_dir, hook_name, hook_args_json)?
+    }
 
-        // Verify ALL matching hooks against `.ns-hooks.lock.json` before executing ANY hook.
-        let lock_path = ns.fs.join_path(project_dir, HOOKS_LOCK_FILE)
-        if ns.fs.is_file(lock_path) {
-            let locked_map = decode_hooks_lock(lock_path)?
-            for hook in matching {
-                let rel = relative_hook_key(project_dir, hook.full_path)
-                match locked_map.get_view(rel) {
-                    .None => fail ns.core.error.CliError.new(
-                        .HookVerifyFailed,
-                        "NS_HOOK_UNLOCKED",
-                        "Hook '$rel' is not recorded in $HOOKS_LOCK_FILE",
-                    ).with_hint("Run 'ns hooks lock' after auditing project hooks.")
-                    .Some(expected) => {
-                        if expected.to_owned() != hook.sha256 {
-                            fail ns.core.error.CliError.new(
-                                .HookVerifyFailed,
-                                "NS_HOOK_TAMPERED",
-                                "Hook '$rel' SHA-256 mismatch against $HOOKS_LOCK_FILE",
-                            ).with_hint("Inspect the hook for tampering or run 'ns hooks lock'.")
-                        }
-                    }
-                }
-            }
-        }
-
-        for hook in matching {
-            ns.core.progress.ProgressSink.emit(.StageStart {
-                stage: "hook:$hook_name",
-                detail: hook.name.clone(),
-            })
-            let spec = build_hook_spec(project_dir, hook, hook_args_json)?
-            let code = ns.core.ports.ProcessRunner.run_streaming(spec)?
-            if code != 0 {
-                ns.core.progress.ProgressSink.emit(.StageDone {
-                    stage: "hook:$hook_name",
-                    elapsed_ms: 0,
-                    ok: false,
-                })
-                fail ns.core.error.CliError.new(
-                    .HookFailed,
-                    "NS_HOOK_FAILED",
-                    "Hook '${hook.name}' ($hook_name) exited with status $code",
-                )
-            }
-            ns.core.progress.ProgressSink.emit(.StageDone {
-                stage: "hook:$hook_name",
-                elapsed_ms: 0,
-                ok: true,
-            })
-        }
+    fn run_hook_with_result(
+        project_dir: str,
+        hook_name: str,
+        hook_args_json: str,
+    ) -> ns.core.ports.HookDirective fails { ns.core.error.CliError } {
+        execute_hooks_with_result(no_hooks, project_dir, hook_name, hook_args_json)?
     }
 
     fn install_plugin_hooks(project_dir: str) fails { ns.core.error.CliError } {

@@ -281,6 +281,9 @@ pub fn build_webpack_process_spec(
             args.push("$k=${v.to_owned()}")
         }
     }
+    for extra in req.extra_args {
+        args.push(extra.clone())
+    }
 
     ns.core.ports.ProcessSpec {
         program,
@@ -306,6 +309,9 @@ pub fn build_rspack_process_spec(
     if resolve_config_path(req.config_path, cfg.bundler_config_path, .None) is .Some(cfg_path) {
         args.push("--config")
         args.push(cfg_path)
+    }
+    for extra in req.extra_args {
+        args.push(extra.clone())
     }
 
     ns.core.ports.ProcessSpec {
@@ -347,6 +353,9 @@ pub fn build_vite_process_spec(
     args.push(staging_dir.clone())
     args.push("--mode")
     args.push(if req.release { "production" } else { "development" })
+    for extra in req.extra_args {
+        args.push(extra.clone())
+    }
 
     ns.core.ports.ProcessSpec {
         program,
@@ -376,6 +385,9 @@ priv fn build_custom_process_spec(
     args.push(req.platform.canonical_name())
     if req.release {
         args.push("--release")
+    }
+    for extra in req.extra_args {
+        args.push(extra.clone())
     }
 
     ns.core.ports.ProcessSpec {
@@ -561,4 +573,44 @@ pub layer Bundler.Live: ns.core.ports.Bundler
             ns.platforms.run_session.run_watch_loop(req)?
         }
     }
+}
+
+/// Idiomatic Blood `..` forwarding decorator firing `before-prepareJSApp` / `after-prepareJSApp`
+/// around `compile`, safely merging returned `extra_env` and `extra_args` into `BundleRequest`.
+pub layer Bundler.WithHooks: ns.core.ports.Bundler
+    needs {
+        ns.core.ports.Bundler,
+        ns.core.ports.HookRunner,
+    }
+{
+    fn compile(req: ns.core.ports.BundleRequest) -> ns.core.ports.BundleResult fails { ns.core.error.CliError } {
+        let before_json = std.json.encode(req)
+        let directive = ns.core.ports.HookRunner.run_hook_with_result(
+            req.project_dir,
+            "before-prepareJSApp",
+            before_json,
+        )?
+        let next_req = req.clone()
+        let env_keys: Vec<str> = []
+        directive.extra_env.for_each { k, _v => env_keys.push(k.clone()) }
+        env_keys.sort()
+        for k in env_keys {
+            ns.core.ports.HookDirective.validate_env_key(k)?
+            if directive.extra_env.get_view(k) is .Some(v) {
+                let val = v.to_owned()
+                ns.core.ports.HookDirective.validate_no_nul("extraEnv", val)?
+                next_req.env_vars.insert(k.clone(), move val)
+            }
+        }
+        for arg in directive.extra_args {
+            ns.core.ports.HookDirective.validate_no_nul("extraArgs", arg)?
+            next_req.extra_args.push(arg.clone())
+        }
+        let res = ns.core.ports.Bundler.compile(next_req)?
+        let after_json = std.json.encode(next_req)
+        ns.core.ports.HookRunner.run_hook(req.project_dir, "after-prepareJSApp", after_json)?
+        res
+    }
+
+    ..
 }

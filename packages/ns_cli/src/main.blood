@@ -414,14 +414,18 @@ priv fn run_with_live_layers(
         ns.infra.extensions.ExtensionHostLive,
         ns.infra.scanner.ProjectScannerLive,
         ns.platforms.bundler.Bundler.Live,
+        ns.platforms.bundler.Bundler.WithHooks,
         ns.platforms.driver.PlatformDriver.Live,
         ns.platforms.driver.PlatformDriver.WithHooks,
-        ns.platforms.devices.DeviceBridge.LiveIn(path_override),
+        ns.platforms.devices.DeviceBridge.LiveIn(path_override.clone()),
+        ns.platforms.devices.DeviceBridge.WithHooks(path_override),
         ns.platforms.doctor.DoctorService.Live,
         ns.platforms.scaffold.ScaffoldService.Live,
+        ns.platforms.scaffold.ScaffoldService.WithHooks,
         ns.platforms.appstore.AppStoreService.Live,
         ns.platforms.livesync_engine.LiveSyncEngine.Live,
         ns.cli.dispatch.CommandExecutor.Styled(colors.stdout),
+        ns.cli.dispatch.CommandExecutor.WithHooks,
     } {
         dispatch_wired(raw_args, pre, is_tty, colors)
     }

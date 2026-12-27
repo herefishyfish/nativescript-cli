@@ -1,0 +1,352 @@
+namespace ns.platforms.hooks_lifecycle_tests
+
+priv struct LifecycleLog {
+    pub events: Vec<str> = []
+    pub payloads: Vec<str> = []
+    pub last_bundle_req: Option<ns.core.ports.BundleRequest> = .None
+    pub directives: Map<str, ns.core.ports.HookDirective> = Map.new()
+}
+
+priv layer LifecycleHookMock(state: std.sync.Shared<std.sync.Mutex<LifecycleLog>>): ns.core.ports.HookRunner {
+    fn list_hooks(_project_dir: str) -> Vec<ns.core.ports.DiscoveredHook> fails { ns.core.error.CliError } { [] }
+    fn run_hook(project_dir: str, hook_name: str, hook_args_json: str) fails { ns.core.error.CliError } {
+        state.with_mutex { mut s =>
+            s.events.push("hook:$hook_name@$project_dir")
+            s.payloads.push(hook_args_json.clone())
+        }
+    }
+    fn run_hook_with_result(
+        project_dir: str,
+        hook_name: str,
+        hook_args_json: str,
+    ) -> ns.core.ports.HookDirective fails { ns.core.error.CliError } {
+        state.with_mutex { mut s =>
+            s.events.push("hook:$hook_name@$project_dir")
+            s.payloads.push(hook_args_json.clone())
+            match s.directives.get_view(hook_name) {
+                .Some(d) => d.to_owned()
+                .None => ns.core.ports.HookDirective {}
+            }
+        }
+    }
+    fn install_plugin_hooks(_project_dir: str) fails { ns.core.error.CliError } {}
+    fn lock_hooks(_project_dir: str) -> u64 fails { ns.core.error.CliError } { 0u64 }
+    fn verify_hooks(_project_dir: str) -> ns.core.ports.HookVerifyResult fails { ns.core.error.CliError } {
+        ns.core.ports.HookVerifyResult { ok: true, matched: 0u64 }
+    }
+}
+
+priv layer RecordingDriver(state: std.sync.Shared<std.sync.Mutex<LifecycleLog>>): ns.core.ports.PlatformDriver {
+    fn list_platforms(_project_dir: str) -> Vec<ns.core.ports.InstalledPlatformSummary> fails { ns.core.error.CliError } { [] }
+    fn add_platform(_project_dir: str, platform: ns.core.model.PlatformKind, _version: Option<str>, _fw: Option<str>) fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("inner:add_platform:${platform.canonical_name()}") }
+    }
+    fn remove_platform(_project_dir: str, _platform: ns.core.model.PlatformKind) fails { ns.core.error.CliError } {}
+    fn update_platform(_project_dir: str, _platform: ns.core.model.PlatformKind, _version: Option<str>, _fw: Option<str>) fails { ns.core.error.CliError } {}
+    fn clean_platform(_project_dir: str, platform: ns.core.model.PlatformKind, _fw: Option<str>) fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("inner:clean_platform:${platform.canonical_name()}") }
+    }
+    fn prepare(req: ns.core.ports.PrepareRequest) -> str fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("inner:prepare:${req.platform.canonical_name()}") }
+        "${req.project_dir}/platforms/${req.platform.canonical_name()}"
+    }
+    fn build(req: ns.core.ports.BuildRequest) -> ns.core.ports.BuildResult fails { ns.core.error.CliError } {
+        ns.core.ports.BuildResult { platform: req.platform.clone(), artifact_path: "a.apk", build_mode: .Debug }
+    }
+    fn open_ide(_project_dir: str, _platform: ns.core.model.PlatformKind) fails { ns.core.error.CliError } {}
+    fn build_plugin_aar(_plugin_dir: str, _gp: Option<str>, _ga: Option<str>) -> str fails { ns.core.error.CliError } { "" }
+    fn generate_typings(_project_dir: str, _p: ns.core.model.PlatformKind, _f: ns.core.ports.TypingsFormat, _j: Vec<str>, _a: Vec<str>, _c: Option<str>, _fl: Option<str>) -> str fails { ns.core.error.CliError } { "" }
+    fn embed(_project_dir: str, _p: ns.core.model.PlatformKind, _hp: str, _hm: str) fails { ns.core.error.CliError } {}
+}
+
+priv layer RecordingBundler(state: std.sync.Shared<std.sync.Mutex<LifecycleLog>>): ns.core.ports.Bundler {
+    fn detect_bundler(_project_dir: str, _cfg: ns.core.config.NativeScriptConfig) -> ns.core.model.BundlerKind fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("inner:detect_bundler") }
+        .Webpack
+    }
+    fn compile(req: ns.core.ports.BundleRequest) -> ns.core.ports.BundleResult fails { ns.core.error.CliError } {
+        state.with_mutex { mut s =>
+            s.events.push("inner:compile:${req.platform.canonical_name()}")
+            s.last_bundle_req = .Some(req.clone())
+        }
+        ns.core.ports.BundleResult { bundler: req.bundler.clone(), output_dir: "${req.project_dir}/out" }
+    }
+    fn start_watch_session(_req: ns.core.ports.WatchSessionRequest) -> ns.core.ports.WatchSessionReport fails { ns.core.error.CliError } {
+        ns.core.ports.WatchSessionReport {}
+    }
+}
+
+priv layer RecordingDeviceBridge(state: std.sync.Shared<std.sync.Mutex<LifecycleLog>>): ns.core.ports.DeviceBridge {
+    fn list_devices(_pf: Option<ns.core.model.PlatformKind>, _inc: bool) -> Vec<ns.core.ports.DeviceInfo> fails { ns.core.error.CliError } { [] }
+    fn install_app(device_id: str, _platform: ns.core.model.PlatformKind, _artifact_path: str) fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("inner:install_app:$device_id") }
+    }
+    fn run_app(device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str, _jl: bool) fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("inner:run_app:$device_id") }
+    }
+    fn stop_app(_d: str, _p: ns.core.model.PlatformKind, _a: str) fails { ns.core.error.CliError } {}
+    fn uninstall_app(_d: str, _p: ns.core.model.PlatformKind, _a: str) fails { ns.core.error.CliError } {}
+    fn list_applications(_d: str, _p: ns.core.model.PlatformKind) -> Vec<str> fails { ns.core.error.CliError } { [] }
+    fn list_files(_d: str, _p: ns.core.model.PlatformKind, _a: str, _r: str) -> Vec<str> fails { ns.core.error.CliError } { [] }
+    fn get_file(_d: str, _p: ns.core.model.PlatformKind, _a: str, _r: str, _l: str) fails { ns.core.error.CliError } {}
+    fn put_file(_d: str, _p: ns.core.model.PlatformKind, _a: str, _l: str, _r: str) fails { ns.core.error.CliError } {}
+    fn stream_logs(_d: str, _p: ns.core.model.PlatformKind, _a: Option<str>) fails { ns.core.error.CliError } {}
+    fn start_debug(device_id: str, _p: ns.core.model.PlatformKind, _a: str, port: u16, _b: bool, _i: bool) -> str fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("inner:start_debug:$device_id") }
+        "ws://localhost:$port"
+    }
+}
+
+priv layer RecordingScaffold(state: std.sync.Shared<std.sync.Mutex<LifecycleLog>>): ns.core.ports.ScaffoldService {
+    fn create_project(req: ns.core.ports.CreateProjectRequest) -> str fails { ns.core.error.CliError } {
+        let dir = "${req.target_dir}/${req.name}"
+        state.with_mutex { mut s => s.events.push("inner:create_project:$dir") }
+        dir
+    }
+    fn create_plugin(name: str, target_dir: str, _t: Option<str>) -> str fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("inner:create_plugin:$name") }
+        "$target_dir/$name"
+    }
+    fn add_native_file(_p: str, _l: ns.core.ports.NativeLanguage, _c: str) -> Vec<str> fails { ns.core.error.CliError } { [] }
+    fn add_ios_widget(_p: str, _a: Vec<str>) -> str fails { ns.core.error.CliError } { "" }
+    fn generate_resources(_p: str, _k: ns.core.ports.ResourceKind, _s: str, _b: Option<str>) -> Vec<str> fails { ns.core.error.CliError } { [] }
+    fn update_android_resources(_p: str) -> Vec<str> fails { ns.core.error.CliError } { [] }
+    fn init_tests(_p: str, _f: ns.core.ports.TestFramework, _d: bool) -> Vec<str> fails { ns.core.error.CliError } { [] }
+}
+
+priv layer StaticProjectScanner(root: Option<str>): ns.core.ports.ProjectScanner {
+    fn find_project_root(_start_dir: str) -> Option<str> fails { ns.core.error.CliError } { root.clone() }
+    fn inspect_project(project_dir: str, _c: Option<str>) -> ns.core.ports.ProjectSnapshot fails { ns.core.error.CliError } {
+        ns.core.ports.ProjectSnapshot {
+            project_dir: project_dir.clone(),
+            name: "demo",
+            version: "1.0.0",
+            framework: .TypeScript,
+            config: ns.core.config.NativeScriptConfig {},
+        }
+    }
+    fn scan_fonts(_p: str, _a: str) -> Vec<ns.core.ports.FontEntry> fails { ns.core.error.CliError } { [] }
+    fn scan_plugins(_p: str, _c: ns.core.config.NativeScriptConfig) -> ns.core.plugins.PluginScanReport fails { ns.core.error.CliError } {
+        ns.core.plugins.PluginScanReport {}
+    }
+    fn clean_targets(_p: str, _c: ns.core.config.NativeScriptConfig) -> Vec<str> fails { ns.core.error.CliError } { [] }
+}
+
+test "Tier 1 PlatformDriver.WithHooks fires platformAdd, cleanApp, and honors before-shouldPrepare skip" {
+    let log = std.sync.Shared.new_mutex(LifecycleLog {})
+    defer std.sync.Shared.release_mutex(move log)
+
+    provide {
+        LifecycleHookMock(log),
+        RecordingDriver(log),
+        ns.platforms.driver.PlatformDriver.WithHooks,
+    } {
+        ns.core.ports.PlatformDriver.add_platform("/proj", .Android, .Some("9.0.0"), .None)?
+        ns.core.ports.PlatformDriver.clean_platform("/proj", .Android, .None)?
+
+        // Enable skip: true on before-shouldPrepare -> MUST short-circuit prepare cleanly!
+        log.with_mutex { mut s =>
+            s.directives.insert("before-shouldPrepare", ns.core.ports.HookDirective { skip: true })
+        }
+        let skipped_dir = ns.core.ports.PlatformDriver.prepare(ns.core.ports.PrepareRequest {
+            project_dir: "/proj",
+            platform: .Android,
+        })?
+        assert ns.fs.normalize_slashes(skipped_dir) == "/proj/platforms/android"
+    }
+
+    let events = log.with_mutex { mut s => s.events.clone() }
+    assert events == [
+        "hook:before-platformAdd@/proj",
+        "inner:add_platform:android",
+        "hook:after-platformAdd@/proj",
+        "hook:before-cleanApp@/proj",
+        "inner:clean_platform:android",
+        "hook:after-cleanApp@/proj",
+        "hook:before-shouldPrepare@/proj",
+    ]
+}
+
+test "Tier 1 Bundler.WithHooks fires prepareJSApp hooks, merges extra_env/extra_args, and blocks dangerous env overrides" {
+    let init_log = LifecycleLog {}
+    let hook_env: Map<str, str> = Map.new()
+    hook_env.insert("API_ENV", "staging")
+    init_log.directives.insert(
+        "before-prepareJSApp",
+        ns.core.ports.HookDirective {
+            extra_env: hook_env,
+            extra_args: ["--stats", "errors-only"],
+        },
+    )
+    let log = std.sync.Shared.new_mutex(move init_log)
+    defer std.sync.Shared.release_mutex(move log)
+
+    provide {
+        LifecycleHookMock(log),
+        RecordingBundler(log),
+        ns.platforms.bundler.Bundler.WithHooks,
+    } {
+        let _ = ns.core.ports.Bundler.detect_bundler("/proj", ns.core.config.NativeScriptConfig {})?
+        let _ = ns.core.ports.Bundler.compile(ns.core.ports.BundleRequest {
+            project_dir: "/proj",
+            platform: .Android,
+            bundler: .Webpack,
+        })?
+    }
+
+    let events = log.with_mutex { mut s => s.events.clone() }
+    assert events == [
+        "inner:detect_bundler",
+        "hook:before-prepareJSApp@/proj",
+        "inner:compile:android",
+        "hook:after-prepareJSApp@/proj",
+    ]
+    let req_opt = log.with_mutex { mut s => s.last_bundle_req.clone() }
+    assert req_opt.is_some()
+    if req_opt is .Some(breq) {
+        assert breq.env_vars.get_view("API_ENV").map { move v => v.to_owned() } == .Some("staging")
+        assert breq.extra_args == ["--stats", "errors-only"]
+        // Also verify extra_args flows into build_webpack_process_spec
+        provide { std.sys.Fs = std.sys.MemFs, std.sys.Env.Empty } {
+            let spec = ns.platforms.bundler.build_webpack_process_spec(breq, ns.core.config.NativeScriptConfig {})
+            assert spec.args.contains("--stats")
+            assert spec.args.contains("errors-only")
+            assert spec.args.contains("API_ENV=staging")
+        }
+    }
+
+    // Defense-in-depth: even if a custom HookRunner returns NODE_OPTIONS, Bundler.WithHooks rejects it
+    let bad_log = LifecycleLog {}
+    let bad_env: Map<str, str> = Map.new()
+    bad_env.insert("NODE_OPTIONS", "--require=/evil.js")
+    bad_log.directives.insert("before-prepareJSApp", ns.core.ports.HookDirective { extra_env: bad_env })
+    let bad_state = std.sync.Shared.new_mutex(move bad_log)
+    defer std.sync.Shared.release_mutex(move bad_state)
+
+    provide {
+        LifecycleHookMock(bad_state),
+        RecordingBundler(bad_state),
+        ns.platforms.bundler.Bundler.WithHooks,
+    } {
+        let res = try ns.core.ports.Bundler.compile(ns.core.ports.BundleRequest {
+            project_dir: "/proj",
+            platform: .Android,
+            bundler: .Webpack,
+        })
+        assert res.is_err()
+        if res.err() is .Some(err) {
+            assert err.code == "NS_HOOK_UNSAFE_ENV"
+        }
+    }
+}
+
+test "Tier 1 DeviceBridge.WithHooks fires deploy and debug hooks when in project and skips when outside" {
+    let log = std.sync.Shared.new_mutex(LifecycleLog {})
+    defer std.sync.Shared.release_mutex(move log)
+
+    // Inside project -> before/after-deploy and before/after-debug fire
+    provide {
+        std.sys.Env.Empty,
+        StaticProjectScanner(.Some("/proj")),
+        LifecycleHookMock(log),
+        RecordingDeviceBridge(log),
+        ns.platforms.devices.DeviceBridge.WithHooks(.Some("/proj")),
+    } {
+        ns.core.ports.DeviceBridge.install_app("emulator-5554", .Android, "/proj/platforms/android/app.apk")?
+        let url = ns.core.ports.DeviceBridge.start_debug("emulator-5554", .Android, "org.demo", 40000u16, true, true)?
+        assert url == "ws://localhost:40000"
+        ns.core.ports.DeviceBridge.run_app("emulator-5554", .Android, "org.demo", false)?
+    }
+
+    let in_events = log.with_mutex { mut s => s.events.clone() }
+    assert in_events == [
+        "hook:before-deploy@/proj",
+        "inner:install_app:emulator-5554",
+        "hook:after-deploy@/proj",
+        "hook:before-debug@/proj",
+        "inner:start_debug:emulator-5554",
+        "hook:after-debug@/proj",
+        "inner:run_app:emulator-5554",
+    ]
+
+    // Outside project -> forwards directly with ZERO hook calls
+    let out_log = std.sync.Shared.new_mutex(LifecycleLog {})
+    defer std.sync.Shared.release_mutex(move out_log)
+
+    provide {
+        std.sys.Env.Empty,
+        StaticProjectScanner(.None),
+        LifecycleHookMock(out_log),
+        RecordingDeviceBridge(out_log),
+        ns.platforms.devices.DeviceBridge.WithHooks(.None),
+    } {
+        ns.core.ports.DeviceBridge.install_app("emulator-5554", .Android, "/tmp/app.apk")?
+        let _ = ns.core.ports.DeviceBridge.start_debug("emulator-5554", .Android, "org.demo", 40000u16, false, false)?
+    }
+
+    let out_events = out_log.with_mutex { mut s => s.events.clone() }
+    assert out_events == ["inner:install_app:emulator-5554", "inner:start_debug:emulator-5554"]
+}
+
+test "Tier 1 ScaffoldService.WithHooks fires after-createProject using the newly created project_dir" {
+    let log = std.sync.Shared.new_mutex(LifecycleLog {})
+    defer std.sync.Shared.release_mutex(move log)
+
+    provide {
+        LifecycleHookMock(log),
+        RecordingScaffold(log),
+        ns.platforms.scaffold.ScaffoldService.WithHooks,
+    } {
+        let created = ns.core.ports.ScaffoldService.create_project(ns.core.ports.CreateProjectRequest {
+            name: "my-app",
+            target_dir: "/ws",
+            template: "@nativescript/template-hello-world-ts",
+            app_id: .Some("org.nativescript.myapp"),
+        })?
+        assert created == "/ws/my-app"
+        let _ = ns.core.ports.ScaffoldService.create_plugin("my-plugin", "/ws", .None)?
+    }
+
+    let events = log.with_mutex { mut s => s.events.clone() }
+    let payloads = log.with_mutex { mut s => s.payloads.clone() }
+    assert events == [
+        "inner:create_project:/ws/my-app",
+        "hook:after-createProject@/ws/my-app",
+        "inner:create_plugin:my-plugin",
+    ]
+    assert payloads.len() == 1
+    assert payloads[0].contains("\"/ws/my-app\"")
+    assert payloads[0].contains("\"my-app\"")
+}
+
+test "Tier 1 run_session merges extra_watch_patterns positive roots and negative excludes" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/src")?
+        std.sys.Fs.make_dir_all("/p/generated")?
+        std.sys.Fs.make_dir_all("/p/node_modules/local-kit/dist")?
+        std.sys.Fs.make_dir_all("/shared-lib")?
+        std.sys.write_text("/p/src/main.ts", "v1")?
+        std.sys.write_text("/p/generated/noise.ts", "ignore-me")?
+        std.sys.write_text("/p/node_modules/local-kit/dist/index.js", "kit-v1")?
+        std.sys.write_text("/shared-lib/util.ts", "util-v1")?
+
+        let snap1 = ns.platforms.run_session.snapshot_tree_with_patterns(
+            "/p",
+            ns.platforms.run_session.default_ignore_dirs(),
+            ["node_modules/local-kit/dist/**", "/shared-lib/**", "!generated/**"],
+        )
+        assert snap1.entries.contains("src/main.ts")
+        assert !snap1.entries.contains("generated/noise.ts")
+
+        // Mutate file inside extra-watched node_modules/local-kit/dist -> diff MUST detect it!
+        std.sys.write_text("/p/node_modules/local-kit/dist/index.js", "kit-v2-updated")?
+        let snap2 = ns.platforms.run_session.snapshot_tree_with_patterns(
+            "/p",
+            ns.platforms.run_session.default_ignore_dirs(),
+            ["node_modules/local-kit/dist/**", "/shared-lib/**", "!generated/**"],
+        )
+        let diff = ns.platforms.run_session.diff_snapshots(snap1, snap2, Map.new())
+        assert diff.len() == 1
+        assert diff[0].rel_path.ends_with("index.js")
+    }
+}

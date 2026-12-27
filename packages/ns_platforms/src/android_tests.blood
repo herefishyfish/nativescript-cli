@@ -125,6 +125,7 @@ priv layer MockProjectScanner(
 priv struct HookCallLog {
     pub events: Vec<str> = []
     pub payloads: Vec<str> = []
+    pub skip_prepare: bool = false
 }
 
 priv layer MockHookRunner(log: std.sync.Shared<std.sync.Mutex<HookCallLog>>): ns.core.ports.HookRunner {
@@ -137,6 +138,19 @@ priv layer MockHookRunner(log: std.sync.Shared<std.sync.Mutex<HookCallLog>>): ns
             l.events.push("hook:$hook_name")
             l.payloads.push(hook_args_json.clone())
         }
+    }
+
+    fn run_hook_with_result(
+        _project_dir: str,
+        hook_name: str,
+        hook_args_json: str,
+    ) -> ns.core.ports.HookDirective fails { ns.core.error.CliError } {
+        let should_skip = log.with_mutex { mut l =>
+            l.events.push("hook:$hook_name")
+            l.payloads.push(hook_args_json.clone())
+            hook_name == "before-shouldPrepare" && l.skip_prepare
+        }
+        ns.core.ports.HookDirective { skip: should_skip }
     }
 
     fn install_plugin_hooks(_project_dir: str) fails { ns.core.error.CliError } {}
@@ -165,7 +179,9 @@ priv layer RecordingInnerDriver(log: std.sync.Shared<std.sync.Mutex<HookCallLog>
     }
 
     fn update_platform(_project_dir: str, _platform: ns.core.model.PlatformKind, _version: Option<str>, _framework_path: Option<str>) fails { ns.core.error.CliError } {}
-    fn clean_platform(_project_dir: str, _platform: ns.core.model.PlatformKind, _framework_path: Option<str>) fails { ns.core.error.CliError } {}
+    fn clean_platform(_project_dir: str, _platform: ns.core.model.PlatformKind, _framework_path: Option<str>) fails { ns.core.error.CliError } {
+        log.with_mutex { mut l => l.events.push("inner:clean_platform") }
+    }
 
     fn prepare(req: ns.core.ports.PrepareRequest) -> str fails { ns.core.error.CliError } {
         log.with_mutex { mut l => l.events.push("inner:prepare:${req.platform.canonical_name()}") }
@@ -427,15 +443,16 @@ test "platform_driver_with_hooks_ordering_forwarding_and_secret_redaction" {
 
     let events = log.with_mutex { mut l => l.events.clone() }
     let payloads = log.with_mutex { mut l => l.payloads.clone() }
-    assert events.len() == 8
-    assert events[0] == "hook:before-prepare"
-    assert events[1] == "inner:prepare:android"
-    assert events[2] == "hook:after-prepare"
-    assert events[3] == "hook:before-buildAndroid"
-    assert events[4] == "inner:build:android"
-    assert events[5] == "hook:after-buildAndroid"
-    assert events[6] == "inner:list_platforms"
-    assert events[7] == "inner:remove_platform"
+    assert events.len() == 9
+    assert events[0] == "hook:before-shouldPrepare"
+    assert events[1] == "hook:before-prepare"
+    assert events[2] == "inner:prepare:android"
+    assert events[3] == "hook:after-prepare"
+    assert events[4] == "hook:before-buildAndroid"
+    assert events[5] == "inner:build:android"
+    assert events[6] == "hook:after-buildAndroid"
+    assert events[7] == "inner:list_platforms"
+    assert events[8] == "inner:remove_platform"
 
     // Verify sanitized HookBuildPayload contains ZERO keystore passwords!
     for payload in payloads {

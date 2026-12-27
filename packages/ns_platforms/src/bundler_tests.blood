@@ -45,6 +45,9 @@ priv layer StaticConfigLoader(cfg: ns.core.config.NativeScriptConfig): ns.core.p
 priv layer NoopHookRunner: ns.core.ports.HookRunner {
     fn list_hooks(_project_dir: str) -> Vec<ns.core.ports.DiscoveredHook> fails { ns.core.error.CliError } { [] }
     fn run_hook(_project_dir: str, _hook_name: str, _hook_args_json: str) fails { ns.core.error.CliError } {}
+    fn run_hook_with_result(_project_dir: str, _hook_name: str, _hook_args_json: str) -> ns.core.ports.HookDirective fails { ns.core.error.CliError } {
+        ns.core.ports.HookDirective {}
+    }
     fn install_plugin_hooks(_project_dir: str) fails { ns.core.error.CliError } {}
     fn lock_hooks(_project_dir: str) -> u64 fails { ns.core.error.CliError } { 0u64 }
     fn verify_hooks(_project_dir: str) -> ns.core.ports.HookVerifyResult fails { ns.core.error.CliError } {

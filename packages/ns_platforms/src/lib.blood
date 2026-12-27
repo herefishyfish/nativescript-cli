@@ -2,11 +2,14 @@ namespace ns.platforms
 
 /// Exported production service layers for `ns_cli` composition root:
 /// - `ns.platforms.bundler.Bundler.Live`
+/// - `ns.platforms.bundler.Bundler.WithHooks`
 /// - `ns.platforms.driver.PlatformDriver.Live`
 /// - `ns.platforms.driver.PlatformDriver.WithHooks`
 /// - `ns.platforms.devices.DeviceBridge.Live`
+/// - `ns.platforms.devices.DeviceBridge.WithHooks`
 /// - `ns.platforms.doctor.DoctorService.Live`
 /// - `ns.platforms.scaffold.ScaffoldService.Live`
+/// - `ns.platforms.scaffold.ScaffoldService.WithHooks`
 /// - `ns.platforms.appstore.AppStoreService.Live`
 pub fn platforms_ready() -> bool {
     ns.core.cli_version().len() > 0

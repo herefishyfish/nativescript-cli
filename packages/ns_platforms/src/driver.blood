@@ -155,15 +155,60 @@ pub layer PlatformDriver.Live: ns.core.ports.PlatformDriver
 }
 
 /// Idiomatic Blood `..` forwarding decorator that automatically executes `before-*` and `after-*`
-/// hooks around `prepare` and `build`, transparently forwarding all other `PlatformDriver` operations.
+/// hooks around `add_platform`, `clean_platform`, `prepare` (honoring `before-shouldPrepare` `skip`),
+/// and `build`, transparently forwarding all other `PlatformDriver` operations.
 pub layer PlatformDriver.WithHooks: ns.core.ports.PlatformDriver
     needs {
         ns.core.ports.PlatformDriver,
         ns.core.ports.HookRunner,
     }
 {
+    fn add_platform(
+        project_dir: str,
+        platform: ns.core.model.PlatformKind,
+        version: Option<str>,
+        framework_path: Option<str>,
+    ) fails { ns.core.error.CliError } {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("projectDir", project_dir)
+        w.field_str("platform", platform.canonical_name())
+        if version is .Some(v) { w.field_str("version", v) }
+        if framework_path is .Some(fp) { w.field_str("frameworkPath", fp) }
+        w.end_object()
+        let args_json = w.finish()
+        ns.core.ports.HookRunner.run_hook(project_dir, "before-platformAdd", args_json)?
+        ns.core.ports.PlatformDriver.add_platform(project_dir, platform, version, framework_path)?
+        ns.core.ports.HookRunner.run_hook(project_dir, "after-platformAdd", args_json)?
+    }
+
+    fn clean_platform(
+        project_dir: str,
+        platform: ns.core.model.PlatformKind,
+        framework_path: Option<str>,
+    ) fails { ns.core.error.CliError } {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("projectDir", project_dir)
+        w.field_str("platform", platform.canonical_name())
+        if framework_path is .Some(fp) { w.field_str("frameworkPath", fp) }
+        w.end_object()
+        let args_json = w.finish()
+        ns.core.ports.HookRunner.run_hook(project_dir, "before-cleanApp", args_json)?
+        ns.core.ports.PlatformDriver.clean_platform(project_dir, platform, framework_path)?
+        ns.core.ports.HookRunner.run_hook(project_dir, "after-cleanApp", args_json)?
+    }
+
     fn prepare(req: ns.core.ports.PrepareRequest) -> str fails { ns.core.error.CliError } {
         let args_json = std.json.encode(req)
+        let should_dir = ns.core.ports.HookRunner.run_hook_with_result(
+            req.project_dir,
+            "before-shouldPrepare",
+            args_json,
+        )?
+        if should_dir.skip {
+            return resolve_platform_dir(req.project_dir, "platforms", req.platform.canonical_name())?
+        }
         ns.core.ports.HookRunner.run_hook(req.project_dir, "before-prepare", args_json)?
         let prepared_dir = ns.core.ports.PlatformDriver.prepare(req)?
         ns.core.ports.HookRunner.run_hook(req.project_dir, "after-prepare", args_json)?

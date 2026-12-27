@@ -1,0 +1,205 @@
+namespace ns.cli.hooks_middleware_tests
+
+priv struct MiddlewareTrace {
+    pub events: Vec<str> = []
+    pub payloads: Vec<str> = []
+    pub next_exit_code: u8 = 0u8
+}
+
+priv layer TraceHookRunner(state: std.sync.Shared<std.sync.Mutex<MiddlewareTrace>>): ns.core.ports.HookRunner {
+    fn list_hooks(_project_dir: str) -> Vec<ns.core.ports.DiscoveredHook> fails { ns.core.error.CliError } { [] }
+    fn run_hook(project_dir: str, hook_name: str, hook_args_json: str) fails { ns.core.error.CliError } {
+        state.with_mutex { mut s =>
+            s.events.push("hook:$hook_name@$project_dir")
+            s.payloads.push(hook_args_json.clone())
+        }
+    }
+    fn run_hook_with_result(
+        project_dir: str,
+        hook_name: str,
+        hook_args_json: str,
+    ) -> ns.core.ports.HookDirective fails { ns.core.error.CliError } {
+        state.with_mutex { mut s =>
+            s.events.push("hook:$hook_name@$project_dir")
+            s.payloads.push(hook_args_json.clone())
+        }
+        ns.core.ports.HookDirective {}
+    }
+    fn install_plugin_hooks(_project_dir: str) fails { ns.core.error.CliError } {}
+    fn lock_hooks(_project_dir: str) -> u64 fails { ns.core.error.CliError } { 0u64 }
+    fn verify_hooks(_project_dir: str) -> ns.core.ports.HookVerifyResult fails { ns.core.error.CliError } {
+        ns.core.ports.HookVerifyResult { ok: true, matched: 0u64 }
+    }
+}
+
+priv layer TraceCommandExecutor(state: std.sync.Shared<std.sync.Mutex<MiddlewareTrace>>): ns.core.ports.CommandExecutor {
+    fn execute(req: ns.core.ports.CommandRequest) -> ns.core.ports.CommandOutcome fails { ns.core.error.CliError } {
+        let code = state.with_mutex { mut s =>
+            s.events.push("exec:${req.command_id}")
+            s.next_exit_code
+        }
+        ns.core.ports.CommandOutcome { exit_code: code, summary: "ok:${req.command_id}" }
+    }
+}
+
+priv layer TraceProjectScanner(root: Option<str>): ns.core.ports.ProjectScanner {
+    fn find_project_root(_start_dir: str) -> Option<str> fails { ns.core.error.CliError } { root.clone() }
+    fn inspect_project(project_dir: str, _c: Option<str>) -> ns.core.ports.ProjectSnapshot fails { ns.core.error.CliError } {
+        ns.core.ports.ProjectSnapshot {
+            project_dir: project_dir.clone(),
+            name: "demo",
+            version: "1.0.0",
+            framework: .TypeScript,
+            config: ns.core.config.NativeScriptConfig {},
+        }
+    }
+    fn scan_fonts(_p: str, _a: str) -> Vec<ns.core.ports.FontEntry> fails { ns.core.error.CliError } { [] }
+    fn scan_plugins(_p: str, _c: ns.core.config.NativeScriptConfig) -> ns.core.plugins.PluginScanReport fails { ns.core.error.CliError } {
+        ns.core.plugins.PluginScanReport {}
+    }
+    fn clean_targets(_p: str, _c: ns.core.config.NativeScriptConfig) -> Vec<str> fails { ns.core.error.CliError } { [] }
+}
+
+test "Tier 2 command_hook_slug and is_hooks_command normalize command IDs safely" {
+    assert ns.cli.dispatch.command_hook_slug("plugin|add") == "plugin-add"
+    assert ns.cli.dispatch.command_hook_slug("plugin|*list") == "plugin-list"
+    assert ns.cli.dispatch.command_hook_slug("doctor") == "doctor"
+    assert ns.cli.dispatch.command_hook_slug("resources|generate|icons") == "resources-generate-icons"
+    // Path traversal / unsafe chars are stripped cleanly
+    assert !ns.cli.dispatch.command_hook_slug("../evil/path").contains("..")
+    assert !ns.cli.dispatch.command_hook_slug("../evil/path").contains("/")
+
+    assert ns.cli.dispatch.is_hooks_command("hooks|*list")
+    assert ns.cli.dispatch.is_hooks_command("hooks|install")
+    assert ns.cli.dispatch.is_hooks_command("hooks|lock")
+    assert ns.cli.dispatch.is_hooks_command("hooks|verify")
+    assert ns.cli.dispatch.is_hooks_command("hooks")
+    assert !ns.cli.dispatch.is_hooks_command("plugin|add")
+    assert !ns.cli.dispatch.is_hooks_command("doctor")
+}
+
+test "Tier 2 CommandExecutor.WithHooks fires onion middleware hooks, guards hooks|* recursion, and honors --no-hooks" {
+    let trace = std.sync.Shared.new_mutex(MiddlewareTrace { next_exit_code: 2u8 })
+    defer std.sync.Shared.release_mutex(move trace)
+
+    provide {
+        TraceProjectScanner(.Some("/app")),
+        TraceHookRunner(trace),
+        TraceCommandExecutor(trace),
+        ns.cli.dispatch.CommandExecutor.WithHooks,
+    } {
+        // 1. Normal command inside project -> before-command, before-<slug>, exec, after-<slug>, after-command
+        let out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "plugin|*list",
+            args: ["--json"],
+            global: ns.core.model.GlobalOptions { project_path: .Some("/app") },
+        })?
+        assert out.exit_code == 2u8
+
+        // 2. Recursion guard: hooks|* commands MUST NOT fire any command hooks!
+        for hcmd in ["hooks|*list", "hooks|install", "hooks|lock", "hooks|verify"] {
+            let _ = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+                command_id: hcmd.clone(),
+                global: ns.core.model.GlobalOptions { project_path: .Some("/app") },
+            })?
+        }
+
+        // 3. --no-hooks skips all command hooks
+        let _ = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "doctor",
+            global: ns.core.model.GlobalOptions { project_path: .Some("/app"), no_hooks: true },
+        })?
+    }
+
+    let events = trace.with_mutex { mut s => s.events.clone() }
+    let payloads = trace.with_mutex { mut s => s.payloads.clone() }
+    assert events == [
+        "hook:before-command@/app",
+        "hook:before-plugin-list@/app",
+        "exec:plugin|*list",
+        "hook:after-plugin-list@/app",
+        "hook:after-command@/app",
+        "exec:hooks|*list",
+        "exec:hooks|install",
+        "exec:hooks|lock",
+        "exec:hooks|verify",
+        "exec:doctor",
+    ]
+    assert payloads.len() == 4
+    // Before payload carries commandId + args + exitCode 0
+    assert payloads[0].contains("\"commandId\":\"plugin|*list\"")
+    assert payloads[0].contains("\"--json\"")
+    assert payloads[0].contains("\"exitCode\":0")
+    // After payload carries actual outcome exitCode (2)
+    assert payloads[2].contains("\"commandId\":\"plugin|*list\"")
+    assert payloads[2].contains("\"exitCode\":2")
+    assert payloads[3].contains("\"exitCode\":2")
+
+    // 4. Outside a project (find_project_root == .None) -> forwards directly with ZERO hooks
+    let out_trace = std.sync.Shared.new_mutex(MiddlewareTrace {})
+    defer std.sync.Shared.release_mutex(move out_trace)
+
+    provide {
+        TraceProjectScanner(.None),
+        TraceHookRunner(out_trace),
+        TraceCommandExecutor(out_trace),
+        ns.cli.dispatch.CommandExecutor.WithHooks,
+    } {
+        let _ = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "doctor",
+            global: ns.core.model.GlobalOptions {},
+        })?
+    }
+
+    let out_events = out_trace.with_mutex { mut s => s.events.clone() }
+    assert out_events == ["exec:doctor"]
+}
+
+test "Tier 2 + Tier 3 live HookRunnerLive integration enforces lockfile and --no-hooks through CommandExecutor.WithHooks" {
+    let fake = std.sync.Shared.new_mutex(ns.infra.process.FakeProcessState.new())
+    defer std.sync.Shared.release_mutex(move fake)
+
+    let exec_trace = std.sync.Shared.new_mutex(MiddlewareTrace {})
+    defer std.sync.Shared.release_mutex(move exec_trace)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Empty,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(fake),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.scanner.ProjectScannerLive,
+        ns.infra.hooks.HookRunnerLive(false),
+        TraceCommandExecutor(exec_trace),
+        ns.cli.dispatch.CommandExecutor.WithHooks,
+    } {
+        std.sys.Fs.make_dir_all("/liveproj/hooks/before-doctor")?
+        std.sys.Fs.make_dir_all("/liveproj/hooks/after-command")?
+        std.sys.write_text("/liveproj/package.json", "{\"name\":\"live-demo\",\"version\":\"1.0.0\"}")?
+        std.sys.write_text("/liveproj/nativescript.config.ts", "export default { id: 'org.demo.live' };\n")?
+        std.sys.write_text("/liveproj/hooks/before-doctor/01.js", "module.exports = () => {};\n")?
+        std.sys.write_text("/liveproj/hooks/after-command/01.js", "module.exports = () => {};\n")?
+
+        let _ = ns.core.ports.HookRunner.lock_hooks("/liveproj")?
+        let _ = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "doctor",
+            global: ns.core.model.GlobalOptions { project_path: .Some("/liveproj") },
+        })?
+
+        // Tamper before-doctor hook -> lockfile verification blocks command BEFORE inner executor runs
+        std.sys.write_text("/liveproj/hooks/before-doctor/01.js", "module.exports = () => { /* evil */ };\n")?
+        let blocked = try ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "doctor",
+            global: ns.core.model.GlobalOptions { project_path: .Some("/liveproj") },
+        })
+        assert blocked.is_err()
+        if blocked.err() is .Some(err) {
+            assert err.kind is .HookVerifyFailed
+        }
+    }
+
+    let proc_calls = fake.with_mutex { mut s => s.calls.len() }
+    assert proc_calls == 2
+    let exec_events = exec_trace.with_mutex { mut s => s.events.clone() }
+    assert exec_events == ["exec:doctor"]
+}

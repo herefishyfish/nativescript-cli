@@ -1,0 +1,86 @@
+namespace ns.core.ports_hook_tests
+
+test "HookDirective validates env keys, blocks dangerous loader overrides, rejects NUL bytes, and merges deterministically" {
+    // Safe env keys pass
+    ns.core.ports.HookDirective.validate_env_key("MY_APP_FLAG")?
+    ns.core.ports.HookDirective.validate_env_key("_PRIVATE_123")?
+    ns.core.ports.HookDirective.validate_env_key("apiBaseUrl")?
+
+    // Invalid env key syntax rejected
+    for bad_syntax in ["", "1LEADING_DIGIT", "BAD-DASH", "BAD.DOT", "A B", "KEY=VAL"] {
+        let res = try ns.core.ports.HookDirective.validate_env_key(bad_syntax)
+        assert res.is_err()
+        if res.err() is .Some(err) {
+            assert err.code == "NS_HOOK_UNSAFE_ENV"
+        }
+    }
+
+    // Dangerous loader / shell / runtime env keys blocked case-insensitively
+    for dangerous in [
+        "PATH",
+        "path",
+        "Path",
+        "LD_PRELOAD",
+        "ld_library_path",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "dyld_framework_path",
+        "NODE_OPTIONS",
+        "node_options",
+        "NODE_PATH",
+        "BASH_ENV",
+        "BASH_FUNC_evil",
+        "JAVA_TOOL_OPTIONS",
+        "PYTHONPATH",
+        "GIT_SSH_COMMAND",
+        "NPM_CONFIG_SCRIPT_SHELL",
+    ] {
+        let res = try ns.core.ports.HookDirective.validate_env_key(dangerous)
+        assert res.is_err()
+        if res.err() is .Some(err) {
+            assert err.kind is .HookFailed
+            assert err.code == "NS_HOOK_UNSAFE_ENV"
+        }
+    }
+
+    // NUL byte detection
+    ns.core.ports.HookDirective.validate_no_nul("extraArgs", "--clean-flag")?
+    let with_nul = "bad\x00arg"
+    let nul_res = try ns.core.ports.HookDirective.validate_no_nul("extraArgs", with_nul)
+    assert nul_res.is_err()
+    if nul_res.err() is .Some(err) {
+        assert err.code == "NS_HOOK_INVALID_DIRECTIVE"
+    }
+
+    // Deterministic merge: skip OR-ed, lists appended in order, env merged (later wins)
+    let env1: Map<str, str> = Map.new()
+    env1.insert("SHARED", "v1")
+    env1.insert("ONLY_A", "a")
+    let d1 = ns.core.ports.HookDirective {
+        extra_watch_patterns: ["assets/**"],
+        extra_env: env1,
+        extra_args: ["--first"],
+        skip: false,
+        notes: ["note-1"],
+    }
+
+    let env2: Map<str, str> = Map.new()
+    env2.insert("SHARED", "v2")
+    env2.insert("ONLY_B", "b")
+    let d2 = ns.core.ports.HookDirective {
+        extra_watch_patterns: ["../shared/**"],
+        extra_env: env2,
+        extra_args: ["--second"],
+        skip: true,
+        notes: ["note-2"],
+    }
+
+    ns.core.ports.HookDirective.merge(mut d1, d2)
+    assert d1.skip
+    assert d1.extra_watch_patterns == ["assets/**", "../shared/**"]
+    assert d1.extra_args == ["--first", "--second"]
+    assert d1.notes == ["note-1", "note-2"]
+    assert d1.extra_env.get_view("SHARED").map { move v => v.to_owned() } == .Some("v2")
+    assert d1.extra_env.get_view("ONLY_A").map { move v => v.to_owned() } == .Some("a")
+    assert d1.extra_env.get_view("ONLY_B").map { move v => v.to_owned() } == .Some("b")
+}

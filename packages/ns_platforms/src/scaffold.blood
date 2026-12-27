@@ -421,3 +421,29 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
         copied
     }
 }
+
+/// Idiomatic Blood `..` forwarding decorator firing `after-createProject` right after
+/// `create_project` succeeds, using the newly created `project_dir`.
+pub layer ScaffoldService.WithHooks: ns.core.ports.ScaffoldService
+    needs {
+        ns.core.ports.ScaffoldService,
+        ns.core.ports.HookRunner,
+    }
+{
+    fn create_project(req: ns.core.ports.CreateProjectRequest) -> str fails { ns.core.error.CliError } {
+        let project_dir = ns.core.ports.ScaffoldService.create_project(req)?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("projectDir", project_dir)
+        w.field_str("projectName", req.name)
+        w.field_str("template", req.template)
+        if req.app_id is .Some(aid) {
+            w.field_str("appId", aid)
+        }
+        w.end_object()
+        ns.core.ports.HookRunner.run_hook(project_dir, "after-createProject", w.finish())?
+        project_dir
+    }
+
+    ..
+}

@@ -73,13 +73,101 @@ priv fn is_ignored_dir(name: str, ignore_dirs: Vec<str>) -> bool {
     false
 }
 
-/// Walks `root` iteratively and records `(size, mtime_ns)` fingerprints keyed by forward-slash relative path.
-pub fn snapshot_tree(root: str, ignore_dirs: Vec<str>) -> TreeSnapshot needs { std.sys.Fs } {
-    let entries: Map<str, FileFingerprint> = Map.new()
-    if !ns.fs.is_dir(root) {
-        return TreeSnapshot { entries }
+priv fn strip_glob_to_base_path(pattern: str) -> str {
+    let norm = ns.fs.normalize_slashes(pattern.trim())
+    let cut = norm.len()
+    for i in 0..norm.len() {
+        let b = norm.byte(i)
+        if b == '*' || b == '?' || b == '[' {
+            cut = i
+            break
+        }
     }
-    let stack: Vec<(str, str)> = [(root.clone(), "")]
+    let prefix_v: view str = norm[0..cut]
+    let prefix = prefix_v.to_owned()
+    if cut < norm.len() {
+        let last_slash: Option<u64> = .None
+        for i in 0..prefix.len() {
+            if prefix.byte(i) == '/' {
+                last_slash = .Some(i)
+            }
+        }
+        match last_slash {
+            .Some(idx) => {
+                let dv: view str = prefix[0..idx]
+                dv.to_owned()
+            }
+            .None => ""
+        }
+    } else {
+        while prefix.ends_with("/") && prefix.len() > 1 {
+            let dv: view str = prefix[0..(prefix.len() - 1)]
+            prefix = dv.to_owned()
+        }
+        prefix
+    }
+}
+
+priv fn matches_exclude_pattern(rel_path: str, raw_pattern: str) -> bool {
+    let pat = ns.fs.normalize_slashes(raw_pattern.trim())
+    while pat.starts_with("./") {
+        let pv: view str = pat[2..]
+        pat = pv.to_owned()
+    }
+    if pat.is_empty() {
+        return false
+    }
+    let rel = ns.fs.normalize_slashes(rel_path)
+    if pat.ends_with("/**") {
+        let bv: view str = pat[0..(pat.len() - 3)]
+        let base = bv.to_owned()
+        return rel == base || rel.starts_with("$base/")
+    }
+    if pat.starts_with("**/*") {
+        let sv: view str = pat[4..]
+        return rel.ends_with(sv.to_owned())
+    }
+    if pat.starts_with("*") {
+        let sv: view str = pat[1..]
+        return rel.ends_with(sv.to_owned())
+    }
+    if pat.ends_with("/*") {
+        let bv: view str = pat[0..(pat.len() - 2)]
+        let base = bv.to_owned()
+        return rel.starts_with("$base/")
+    }
+    rel == pat || rel.starts_with("$pat/")
+}
+
+priv fn is_excluded_rel(rel_path: str, excludes: Vec<str>) -> bool {
+    for pat in excludes {
+        if matches_exclude_pattern(rel_path, pat) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn walk_tree_into(
+    root: str,
+    key_prefix: str,
+    ignore_dirs: Vec<str>,
+    excludes: Vec<str>,
+    mut entries: Map<str, FileFingerprint>,
+) needs { std.sys.Fs } {
+    if ns.fs.is_file(root) {
+        if (try std.sys.Fs.stat(root)).ok() is .Some(st) {
+            let key = ns.fs.normalize_slashes(if key_prefix.is_empty() { ns.fs.file_basename(root) } else { key_prefix.clone() })
+            if !is_excluded_rel(key, excludes) {
+                entries.insert(key, FileFingerprint { size: st.len, mtime_ns: st.modified.ns })
+            }
+        }
+        return
+    }
+    if !ns.fs.is_dir(root) {
+        return
+    }
+    let stack: Vec<(str, str)> = [(root.clone(), key_prefix.clone())]
     while (try stack.pop()).ok() is .Some(frame) {
         let cur_dir = frame.0
         let rel_dir = frame.1
@@ -91,19 +179,84 @@ pub fn snapshot_tree(root: str, ignore_dirs: Vec<str>) -> TreeSnapshot needs { s
             } else {
                 "$rel_dir/${entry.name}"
             }
+            let norm_rel = ns.fs.normalize_slashes(rel)
+            if is_excluded_rel(norm_rel, excludes) {
+                continue
+            }
             if entry.kind is .Dir {
                 if !is_ignored_dir(entry.name, ignore_dirs) {
-                    stack.push((full, rel))
+                    stack.push((full, norm_rel))
                 }
             } else if entry.kind is .File {
                 if (try std.sys.Fs.stat(full)).ok() is .Some(st) {
                     entries.insert(
-                        ns.fs.normalize_slashes(rel),
+                        norm_rel,
                         FileFingerprint { size: st.len, mtime_ns: st.modified.ns },
                     )
                 }
             }
         }
+    }
+}
+
+/// Walks `root` iteratively and records `(size, mtime_ns)` fingerprints keyed by forward-slash relative path.
+pub fn snapshot_tree(root: str, ignore_dirs: Vec<str>) -> TreeSnapshot needs { std.sys.Fs } {
+    let entries: Map<str, FileFingerprint> = Map.new()
+    walk_tree_into(root, "", ignore_dirs, [], mut entries)
+    TreeSnapshot { entries }
+}
+
+/// Snapshots `project_dir` merged with any `extra_watch_patterns` returned by `before-watchPatterns` hooks.
+/// Supports both positive watch paths/globs (including paths inside default-ignored dirs or sibling dirs)
+/// and `!`-prefixed exclusion patterns.
+pub fn snapshot_tree_with_patterns(
+    project_dir: str,
+    ignore_dirs: Vec<str>,
+    extra_watch_patterns: Vec<str>,
+) -> TreeSnapshot needs { std.sys.Fs } {
+    if extra_watch_patterns.is_empty() {
+        return snapshot_tree(project_dir, ignore_dirs)
+    }
+    let excludes: Vec<str> = []
+    let extra_paths: Vec<str> = []
+    let seen_extra: Set<str> = Set.new()
+    for raw in extra_watch_patterns {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.starts_with("!") {
+            let ev: view str = trimmed[1..]
+            let ex = ev.to_owned().trim()
+            if !ex.is_empty() {
+                excludes.push(ex)
+            }
+            continue
+        }
+        let base = strip_glob_to_base_path(trimmed)
+        if base.is_empty() || base == "." {
+            continue
+        }
+        let resolved = if std.path.is_abs_in(std.path.host_flavor(), base) {
+            base.clone()
+        } else {
+            ns.fs.join_path(project_dir, base)
+        }
+        let norm_key = ns.fs.normalize_slashes(resolved)
+        if !seen_extra.contains(norm_key) {
+            let _ = seen_extra.insert(norm_key)
+            extra_paths.push(resolved)
+        }
+    }
+
+    let entries: Map<str, FileFingerprint> = Map.new()
+    walk_tree_into(project_dir, "", ignore_dirs, excludes, mut entries)
+    let extra_ignore: Vec<str> = [".git"]
+    let idx: u64 = 0u64
+    for extra_root in extra_paths {
+        let prefix = "__watch_extra_${idx}__"
+        walk_tree_into(extra_root, prefix, extra_ignore, excludes, mut entries)
+        idx += 1u64
     }
     TreeSnapshot { entries }
 }
@@ -334,6 +487,16 @@ priv fn execute_watch_sync_cycle(
     ns.core.ports.HookRunner,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
+    let check_payload = build_hook_json(req, src_changes.len() + out_changes.len())
+    let check_dir = ns.core.ports.HookRunner.run_hook_with_result(
+        req.project_dir,
+        "before-checkForChanges",
+        check_payload,
+    )?
+    if check_dir.skip {
+        return (0u64, prev_out.clone())
+    }
+
     let final_out_snap = snapshot_tree(req.output_dir, [])
     let to_sync: Vec<SyncChange> = if !out_changes.is_empty() {
         out_changes
@@ -373,6 +536,7 @@ priv fn execute_watch_sync_cycle(
 priv fn run_watch_loop_inner(
     req: ns.core.ports.WatchSessionRequest,
     cfg: ns.core.config.NativeScriptConfig,
+    extra_watch_patterns: Vec<str>,
     mut report: ns.core.ports.WatchSessionReport,
 ) needs {
     std.sys.Fs,
@@ -389,7 +553,7 @@ priv fn run_watch_loop_inner(
     defer close_termination_signal_watcher(move sig_watcher)
 
     let ignore = default_ignore_dirs()
-    let prev_src = snapshot_tree(req.project_dir, ignore)
+    let prev_src = snapshot_tree_with_patterns(req.project_dir, ignore, extra_watch_patterns)
     let prev_out = snapshot_tree(req.output_dir, [])
     let own_writes: Map<str, i64> = Map.new()
 
@@ -410,7 +574,7 @@ priv fn run_watch_loop_inner(
         }
         report.cycles += 1u64
 
-        let next_src = snapshot_tree(req.project_dir, ignore)
+        let next_src = snapshot_tree_with_patterns(req.project_dir, ignore, extra_watch_patterns)
         let next_out = snapshot_tree(req.output_dir, [])
         let src_changes = diff_snapshots(prev_src, next_src, own_writes)
         let out_changes = diff_snapshots(prev_out, next_out, own_writes)
@@ -418,7 +582,7 @@ priv fn run_watch_loop_inner(
         if !src_changes.is_empty() || !out_changes.is_empty() {
             if req.settle_ms > 0u64 {
                 std.sys.Clock.sleep(std.time.Duration { ns: req.settle_ms.to_i64() * 1_000_000i64 })
-                next_src = snapshot_tree(req.project_dir, ignore)
+                next_src = snapshot_tree_with_patterns(req.project_dir, ignore, extra_watch_patterns)
                 next_out = snapshot_tree(req.output_dir, [])
                 src_changes = diff_snapshots(prev_src, next_src, own_writes)
                 out_changes = diff_snapshots(prev_out, next_out, own_writes)
@@ -498,6 +662,11 @@ pub fn run_watch_loop(
 
     let watch_payload = build_hook_json(req, 0u64)
     ns.core.ports.HookRunner.run_hook(req.project_dir, "before-watch", watch_payload)?
+    let patterns_directive = ns.core.ports.HookRunner.run_hook_with_result(
+        req.project_dir,
+        "before-watchPatterns",
+        watch_payload,
+    )?
 
     ns.core.progress.ProgressSink.emit(.LogLine {
         source: "watch",
@@ -505,7 +674,7 @@ pub fn run_watch_loop(
         text: "Watching ${req.project_dir} for ${req.platform.canonical_name()} LiveSync...",
     })
 
-    run_watch_loop_inner(req, cfg, mut report)
+    run_watch_loop_inner(req, cfg, patterns_directive.extra_watch_patterns, mut report)
 
     let elapsed = ns.fs.now_ms() - start_ms
     ns.core.progress.ProgressSink.emit(.StageDone { stage: "watch", elapsed_ms: elapsed, ok: true })

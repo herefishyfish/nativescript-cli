@@ -7,6 +7,8 @@ priv struct SessionMockState {
     pub fail_before_livesync_once: bool = false
     pub failed_once: bool = false
     pub sleep_ticks: u64 = 0u64
+    pub watch_patterns: Vec<str> = []
+    pub skip_check_for_changes: bool = false
 }
 
 priv layer MutatingWatchClock(state: std.sync.Shared<std.sync.Mutex<SessionMockState>>): std.sys.Clock
@@ -66,6 +68,22 @@ priv layer SessionHookMock(state: std.sync.Shared<std.sync.Mutex<SessionMockStat
         }
         if should_fail {
             fail ns.core.error.CliError.new(.BundlerFailed, "NS_TRANSIENT_ERR", "transient watch cycle failure")
+        }
+    }
+    fn run_hook_with_result(
+        _project_dir: str,
+        hook_name: str,
+        _args: str,
+    ) -> ns.core.ports.HookDirective fails { ns.core.error.CliError } {
+        state.with_mutex { mut s =>
+            s.hooks.push(hook_name.clone())
+            if hook_name == "before-watchPatterns" {
+                ns.core.ports.HookDirective { extra_watch_patterns: s.watch_patterns.clone() }
+            } else if hook_name == "before-checkForChanges" {
+                ns.core.ports.HookDirective { skip: s.skip_check_for_changes }
+            } else {
+                ns.core.ports.HookDirective {}
+            }
         }
     }
     fn install_plugin_hooks(_project_dir: str) fails { ns.core.error.CliError } {}
@@ -274,11 +292,14 @@ test "run_session_watch_loop_uses_resolved_platform_dir_and_recovers_from_transi
     }
 
     let hooks = st.with_mutex { mut s => s.hooks.clone() }
-    assert hooks.len() == 4
+    assert hooks.len() == 7
     assert hooks[0] == "before-watch"
-    assert hooks[1] == "before-liveSync"
-    assert hooks[2] == "before-liveSync"
-    assert hooks[3] == "after-liveSync"
+    assert hooks[1] == "before-watchPatterns"
+    assert hooks[2] == "before-checkForChanges"
+    assert hooks[3] == "before-liveSync"
+    assert hooks[4] == "before-checkForChanges"
+    assert hooks[5] == "before-liveSync"
+    assert hooks[6] == "after-liveSync"
 }
 
 test "run_session_livesync_forward_and_batch_uid" {

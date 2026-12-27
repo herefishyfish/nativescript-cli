@@ -822,7 +822,37 @@ async function runHookMain() {
   }
 
   if (res && typeof res.then === 'function') {
-    await res;
+    res = await res;
+  }
+
+  emitDirectiveIfPresent(res);
+}
+
+const DIRECTIVE_KEYS = [
+  'extraWatchPatterns',
+  'extra_watch_patterns',
+  'extraEnv',
+  'extra_env',
+  'extraArgs',
+  'extra_args',
+  'skip',
+  'notes',
+];
+
+function emitDirectiveIfPresent(val) {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) {
+    return;
+  }
+  const out = {};
+  let hasDirective = false;
+  for (const key of DIRECTIVE_KEYS) {
+    if (hasOwn(val, key) && val[key] !== undefined) {
+      out[key] = val[key];
+      hasDirective = true;
+    }
+  }
+  if (hasDirective) {
+    process.stdout.write(`__NS_HOOK_RESULT__:${JSON.stringify(out)}\n`);
   }
 }
 
@@ -838,6 +868,7 @@ if (!isDirectRun) {
     extractObjectPatternKeys,
     resolveParamValue,
     createInjector,
+    emitDirectiveIfPresent,
   };
 } else {
   runHookMain().catch((e) => {
