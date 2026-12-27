@@ -94,3 +94,44 @@ test "SettingsStoreLive preserves non-string JSON types in user-settings.json on
         assert val.get_view("obsolete").is_none()
     }
 }
+
+test "SettingsStoreLive atomically persists, reloads, and validates TuiPreferences in tui-prefs.json" {
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.infra.settings.SettingsStoreLive(.Some("/tui-prof")),
+    } {
+        // 1. Default preferences when tui-prefs.json does not exist yet
+        let init_prefs = ns.core.ports.SettingsStore.get_tui_prefs()?
+        assert init_prefs.theme == "noir"
+        assert init_prefs.drawer_open
+        assert !ns.fs.path_exists("/tui-prof/tui-prefs.json")
+
+        // 2. Save updated preferences ("blue", false) and verify on-disk file + reload
+        let blue_prefs = ns.core.ports.TuiPreferences {
+            theme: "blue",
+            drawer_open: false,
+        }
+        ns.core.ports.SettingsStore.set_tui_prefs(blue_prefs)?
+        assert ns.fs.is_file("/tui-prof/tui-prefs.json")
+
+        let reloaded_blue = ns.core.ports.SettingsStore.get_tui_prefs()?
+        assert reloaded_blue == blue_prefs
+
+        // 3. Cycle to "light" with drawer_open = true and reload cleanly
+        let light_prefs = ns.core.ports.TuiPreferences {
+            theme: "light",
+            drawer_open: true,
+        }
+        ns.core.ports.SettingsStore.set_tui_prefs(light_prefs)?
+        assert ns.core.ports.SettingsStore.get_tui_prefs()? == light_prefs
+
+        // 4. Corrupt JSON in tui-prefs.json fails with JsonParse
+        std.sys.write_text("/tui-prof/tui-prefs.json", "{not valid json")?
+        let corrupt_res = try ns.core.ports.SettingsStore.get_tui_prefs()
+        assert corrupt_res.is_err()
+        if corrupt_res.err() is .Some(err) {
+            assert err.kind is .JsonParse
+        }
+    }
+}

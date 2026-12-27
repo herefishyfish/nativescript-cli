@@ -198,3 +198,132 @@ test "HookRunnerLive enforces lockfile during run_hook, rejects missing inline h
     let calls = std.sync.Shared.with_mutex(shared_proc, |mut st| st.calls.len())
     assert calls == 1
 }
+
+test "HookRunnerLive runs classic DI, defineHook, and 1-arg JS hooks through real Node with env-only NS_HOOK_ARGS" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.SystemStdio,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerLive,
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(false),
+    } {
+        if ns.core.ports.ProcessRunner.which("node").is_none() {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ns-hooks-node-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/hooks/before-prepare")?
+        std.sys.Fs.make_dir_all("$dir/hooks/after-prepare")?
+        std.sys.Fs.make_dir_all("$dir/hooks/before-fail")?
+        std.sys.write_text(
+            "$dir/package.json",
+            "{\"name\":\"hook-demo-app\",\"version\":\"1.2.3\",\"nativescript\":{\"id\":\"org.nativescript.hookdemo\"}}",
+        )?
+
+        // 1. Classic NativeScript DI-by-parameter-name hook
+        std.sys.write_text(
+            "$dir/hooks/before-prepare/01-classic-di.js",
+            """
+const path = require('path');
+module.exports = async function($$logger, $$projectData, $$options, $$errors, $$fs, $$injector, hookArgs) {
+  $$logger.info('classic-di-ran');
+  const outPath = path.join($$projectData.projectDir, 'classic-di-out.json');
+  $$fs.writeJson(outPath, {
+    projectName: $$projectData.projectName,
+    projectId: $$projectData.projectId,
+    platform: hookArgs.platform,
+    optionPlatform: $$options.platform,
+    injectorLoggerOk: $$injector.resolve('$$logger') === $$logger,
+    injectorProjectOk: $$injector.resolve('$$projectData') === $$projectData,
+    errorsFailOk: typeof $$errors.fail === 'function' && typeof $$errors.failWithHelp === 'function',
+    argvLen: process.argv.length,
+    envOnlyArgs: process.argv[2] === undefined
+  });
+};
+""",
+        )?
+
+        // 2. Modern defineHook({ name, run(ctx) }) object export
+        std.sys.write_text(
+            "$dir/hooks/before-prepare/02-define-hook.js",
+            """
+const fs = require('fs');
+const path = require('path');
+const { defineHook } = require('nativescript');
+module.exports = defineHook({
+  name: 'modern-hook',
+  async run(ctx) {
+    ctx.logger.info('define-hook-ran');
+    const wrapped = ctx.wrap(() => 42);
+    const outPath = path.join(ctx.projectDir, 'define-hook-out.json');
+    fs.writeFileSync(outPath, JSON.stringify({
+      platform: ctx.hookArgs.platform,
+      projectDirMatches: path.resolve(ctx.projectDir) === path.resolve(process.env.NS_PROJECT_DIR),
+      wrappedResult: wrapped(),
+      argvLen: process.argv.length
+    }));
+  }
+});
+""",
+        )?
+
+        // 3. Simple 1-arg (hookArgs) => ... hook
+        std.sys.write_text(
+            "$dir/hooks/after-prepare/01-simple.js",
+            """
+const fs = require('fs');
+const path = require('path');
+module.exports = (hookArgs) => {
+  fs.writeFileSync(path.join(process.env.NS_PROJECT_DIR, 'simple-out.json'), JSON.stringify({
+    release: hookArgs.release === true,
+    platform: hookArgs.platform
+  }));
+};
+""",
+        )?
+
+        // 4. Classic DI hook calling $errors.failWithHelp must exit non-zero -> HookFailed
+        std.sys.write_text(
+            "$dir/hooks/before-fail/01-fail.js",
+            """
+module.exports = function($$errors) {
+  $$errors.failWithHelp('intentional hook error');
+};
+""",
+        )?
+
+        ns.core.ports.HookRunner.run_hook(dir, "before-prepare", "{\"platform\":\"android\"}")?
+
+        let classic_val = ns.fs.read_json_value("$dir/classic-di-out.json")?
+        assert match classic_val.get_view("projectName") { .Some(v) => v.to_owned().as_str() == .Some("hook-demo-app"), .None => false }
+        assert match classic_val.get_view("projectId") { .Some(v) => v.to_owned().as_str() == .Some("org.nativescript.hookdemo"), .None => false }
+        assert match classic_val.get_view("platform") { .Some(v) => v.to_owned().as_str() == .Some("android"), .None => false }
+        assert match classic_val.get_view("optionPlatform") { .Some(v) => v.to_owned().as_str() == .Some("android"), .None => false }
+        assert match classic_val.get_view("injectorLoggerOk") { .Some(v) => v.to_owned() is .Bool { value: true }, .None => false }
+        assert match classic_val.get_view("injectorProjectOk") { .Some(v) => v.to_owned() is .Bool { value: true }, .None => false }
+        assert match classic_val.get_view("errorsFailOk") { .Some(v) => v.to_owned() is .Bool { value: true }, .None => false }
+        assert match classic_val.get_view("envOnlyArgs") { .Some(v) => v.to_owned() is .Bool { value: true }, .None => false }
+
+        let modern_val = ns.fs.read_json_value("$dir/define-hook-out.json")?
+        assert match modern_val.get_view("platform") { .Some(v) => v.to_owned().as_str() == .Some("android"), .None => false }
+        assert match modern_val.get_view("projectDirMatches") { .Some(v) => v.to_owned() is .Bool { value: true }, .None => false }
+        assert match modern_val.get_view("wrappedResult") { .Some(v) => v.to_owned().as_i64() == .Some(42), .None => false }
+
+        ns.core.ports.HookRunner.run_hook(dir, "after-prepare", "{\"platform\":\"ios\",\"release\":true}")?
+        let simple_val = ns.fs.read_json_value("$dir/simple-out.json")?
+        assert match simple_val.get_view("platform") { .Some(v) => v.to_owned().as_str() == .Some("ios"), .None => false }
+        assert match simple_val.get_view("release") { .Some(v) => v.to_owned() is .Bool { value: true }, .None => false }
+
+        let fail_res = try ns.core.ports.HookRunner.run_hook(dir, "before-fail", "{}")
+        assert fail_res.is_err()
+        if fail_res.err() is .Some(err) {
+            assert err.kind is .HookFailed
+        }
+    }
+}

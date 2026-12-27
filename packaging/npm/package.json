@@ -1,0 +1,31 @@
+{
+  "name": "@nativescript/cli-blood",
+  "version": "9.2.2-blood.0",
+  "description": "Thin npm wrapper that downloads and runs the native Blood NativeScript CLI binary.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/NativeScript/nativescript-cli.git",
+    "directory": "packaging/npm"
+  },
+  "bin": {
+    "ns": "./bin/ns.js",
+    "tns": "./bin/ns.js",
+    "nativescript": "./bin/ns.js",
+    "nsc": "./bin/ns.js"
+  },
+  "files": [
+    "bin/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "nativescript",
+    "cli",
+    "blood",
+    "android",
+    "ios"
+  ]
+}

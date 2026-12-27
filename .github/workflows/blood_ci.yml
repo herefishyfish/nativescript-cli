@@ -1,0 +1,128 @@
+name: Blood CLI CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'blood*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: '0.0.23'
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-latest
+            blood_archive: blood-0.0.23-linux-x86_64.tar.gz
+          - target: macos-arm64
+            os: macos-latest
+            blood_archive: blood-0.0.23-macos-arm64.tar.gz
+          - target: windows-x86_64
+            os: windows-latest
+            blood_archive: blood-0.0.23-windows-x86_64.zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js for dynamic config and hook tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          INSTALL_ROOT="${HOME}/.blood"
+          mkdir -p "${INSTALL_ROOT}"
+          URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${{ matrix.blood_archive }}"
+          TMP_ARCHIVE="$(mktemp -t blood-XXXXXX.tar.gz)"
+          trap 'rm -f "${TMP_ARCHIVE}"' EXIT
+          curl -fsSL "${URL}" -o "${TMP_ARCHIVE}"
+          tar -xzf "${TMP_ARCHIVE}" -C "${INSTALL_ROOT}"
+          BLOOD_BIN="$(find "${INSTALL_ROOT}" -type f -name blood -perm -u+x | head -n 1)"
+          if [ -z "${BLOOD_BIN}" ]; then
+            BLOOD_BIN="$(find "${INSTALL_ROOT}" -type f -name blood | head -n 1)"
+            chmod +x "${BLOOD_BIN}"
+          fi
+          BLOOD_DIR="$(dirname "${BLOOD_BIN}")"
+          echo "${BLOOD_DIR}" >> "${GITHUB_PATH}"
+          "${BLOOD_BIN}" --version
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installRoot = Join-Path $env:LOCALAPPDATA 'Programs\Blood'
+          $binDir = Join-Path $installRoot 'bin'
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $url = "https://github.com/anomalyco/blood/releases/download/v$($env:BLOOD_VERSION)/${{ matrix.blood_archive }}"
+          $tmpZip = Join-Path $env:RUNNER_TEMP 'blood.zip'
+          $tmpExtract = Join-Path $env:RUNNER_TEMP 'blood-extract'
+          Invoke-WebRequest -Uri $url -OutFile $tmpZip -UseBasicParsing
+          if (Test-Path $tmpExtract) { Remove-Item -Recurse -Force $tmpExtract }
+          Expand-Archive -Path $tmpZip -DestinationPath $tmpExtract -Force
+          $bloodExe = Get-ChildItem -Path $tmpExtract -Recurse -Filter 'blood.exe' | Select-Object -First 1
+          if (-not $bloodExe) {
+            throw "blood.exe not found inside $url"
+          }
+          $srcDir = Split-Path -Parent $bloodExe.FullName
+          Copy-Item -Path (Join-Path $srcDir '*') -Destination $binDir -Recurse -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $binDir
+          & .\scripts\blood.ps1 --version
+
+      - name: Check, lint, test, and release build (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check
+          blood lint
+          blood test --engine vm -k ns.core
+          blood test
+          mkdir -p target
+          blood build ns.cli.main --release -o target/ns
+          ./target/ns --version
+          ./target/ns --help > /dev/null
+
+      - name: Check, lint, test, and release build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\scripts\blood.ps1 check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\scripts\blood.ps1 lint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\scripts\blood.ps1 test --engine vm -k ns.core
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\scripts\blood.ps1 test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path target | Out-Null
+          & .\scripts\blood.ps1 build ns.cli.main --release -o target\ns.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\target\ns.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\target\ns.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
