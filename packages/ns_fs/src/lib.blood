@@ -504,8 +504,43 @@ priv fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
     .None
 }
 
+/// Resolves the NativeScript CLI profile directory from an explicit override, `NATIVESCRIPT_PROFILE_DIR`,
+/// or the OS-conventional per-user profile path (`APPDATA`/`USERPROFILE` on Windows, `$HOME/.local/share` on Unix).
+pub fn resolve_profile_dir(override_dir: Option<str>) -> str needs { std.sys.Env } fails { ns.core.error.CliError } {
+    if override_dir is .Some(d) {
+        let trimmed = d.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    if non_empty_env("NATIVESCRIPT_PROFILE_DIR") is .Some(d) {
+        return d
+    }
+    if std.os.target() is .Windows {
+        if non_empty_env("APPDATA") is .Some(appdata) {
+            return join_path(appdata, ".nativescript-cli")
+        }
+        if non_empty_env("AppData") is .Some(appdata) {
+            return join_path(appdata, ".nativescript-cli")
+        }
+        if non_empty_env("USERPROFILE") is .Some(home) {
+            return join_path(join_path3(home, "AppData", "Roaming"), ".nativescript-cli")
+        }
+        if non_empty_env("UserProfile") is .Some(home) {
+            return join_path(join_path3(home, "AppData", "Roaming"), ".nativescript-cli")
+        }
+        fail ns.core.error.io_err("profile_dir", "APPDATA / USERPROFILE environment variable is not set")
+    }
+    if non_empty_env("HOME") is .Some(home) {
+        return join_path(join_path3(home, ".local", "share"), ".nativescript-cli")
+    }
+    fail ns.core.error.io_err("profile_dir", "HOME environment variable is not set")
+}
+
 /// Returns the per-user cache root for materialized embedded runtime assets.
-pub fn embedded_assets_cache_root() -> str needs { std.sys.Env } {
+/// Fails closed if no per-user home/cache directory (`LOCALAPPDATA`, `XDG_CACHE_HOME`, `HOME`, `USERPROFILE`) is available
+/// (never falls back to world-writable `/tmp` or relative CWD directories).
+pub fn resolve_embedded_assets_cache_root() -> str needs { std.sys.Env } fails { ns.core.error.CliError } {
     if non_empty_env("LOCALAPPDATA") is .Some(base) {
         return join_path3(base, "nativescript-cli", "assets")
     }
@@ -515,20 +550,23 @@ pub fn embedded_assets_cache_root() -> str needs { std.sys.Env } {
     if non_empty_env("HOME") is .Some(home) {
         return join_path(join_path3(home, ".cache", "nativescript-cli"), "assets")
     }
-    if non_empty_env("TMPDIR") is .Some(tmp) {
-        return join_path3(tmp, "nativescript-cli", "assets")
+    if non_empty_env("USERPROFILE") is .Some(home) {
+        return join_path(join_path3(home, "AppData", "Local"), join_path("nativescript-cli", "assets"))
     }
-    if non_empty_env("TEMP") is .Some(tmp) {
-        return join_path3(tmp, "nativescript-cli", "assets")
+    if non_empty_env("UserProfile") is .Some(home) {
+        return join_path(join_path3(home, "AppData", "Local"), join_path("nativescript-cli", "assets"))
     }
-    if non_empty_env("TMP") is .Some(tmp) {
-        return join_path3(tmp, "nativescript-cli", "assets")
-    }
-    if std.os.target() is .Windows {
-        "nativescript-cli-assets"
-    } else {
-        "/tmp/nativescript-cli/assets"
-    }
+    fail ns.core.error.CliError.new(
+        .Io,
+        "NS_CACHE_DIR_MISSING",
+        "Unable to determine per-user cache directory for NativeScript CLI assets (none of XDG_CACHE_HOME, HOME, LOCALAPPDATA, or USERPROFILE is set)",
+    ).with_hint("Set XDG_CACHE_HOME, HOME, LOCALAPPDATA, or USERPROFILE.")
+}
+
+/// Transitional compatibility wrapper over `resolve_embedded_assets_cache_root()`;
+/// returns `""` (never world-writable `/tmp`) when no per-user cache directory is configured.
+pub fn embedded_assets_cache_root() -> str needs { std.sys.Env } {
+    (try resolve_embedded_assets_cache_root()).ok() ?? ""
 }
 
 priv fn resolve_disk_asset_path(
@@ -562,6 +600,32 @@ pub fn read_asset_bytes(rel_path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.En
         .Some(bytes) => bytes
         .None => fail missing_asset_error(rel_path)
     }
+}
+
+/// Reads a preserved runtime asset directly from the compiled-in embedded archive FIRST,
+/// falling back only to an explicit `NS_CLI_ASSETS_DIR` override (never reading untrusted files from CWD).
+pub fn read_embedded_asset_bytes(rel_path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { ns.core.error.CliError } {
+    if lookup_embedded_file(rel_path)? is .Some(bytes) {
+        return bytes
+    }
+    if non_empty_env("NS_CLI_ASSETS_DIR") is .Some(override_dir) {
+        let candidate = resolve_contained_descendant(override_dir, rel_path)?
+        if is_file(candidate) {
+            return read_bytes_cli(candidate)?
+        }
+    }
+    fail missing_asset_error(rel_path)
+}
+
+/// Reads a UTF-8 preserved runtime asset from embedded assets first (never hijackable by untrusted files in CWD).
+pub fn resolve_embedded_asset_text(rel_path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { ns.core.error.CliError } {
+    let bytes = read_embedded_asset_bytes(rel_path)?
+    let text = try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail ns.core.error.io_err(rel_path, "invalid UTF-8")
+    }
+    ns.core.strip_utf8_bom(text)
 }
 
 /// Reads a UTF-8 preserved runtime asset directly into memory (stripping any UTF-8 BOM).
@@ -621,7 +685,8 @@ pub fn resolve_asset_path(rel_path: str) -> str needs { std.sys.Fs, std.sys.Env,
     if !embedded_asset_exists(rel_path)? {
         fail missing_asset_error(rel_path)
     }
-    let extracted_root = materialize_embedded_assets(embedded_assets_cache_root())?
+    let cache_root = resolve_embedded_assets_cache_root()?
+    let extracted_root = materialize_embedded_assets(cache_root)?
     let candidate = resolve_contained_descendant(extracted_root, rel_path)?
     if path_exists(candidate) {
         return candidate

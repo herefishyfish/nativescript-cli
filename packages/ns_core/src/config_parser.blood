@@ -1,46 +1,12 @@
 namespace ns.core.config
 
 // =========================================================================
-// Pure TS/JS/JSON Static Evaluator & Patcher (`caps: []`)
+// Arrow/Statement Evaluator & Public Static Config Parser Entry Points
 // =========================================================================
-
-priv enum JsVal {
-    Null
-    Undefined
-    Bool(bool)
-    Num(str)
-    Str(str)
-    Arr(Vec<JsVal>)
-    Obj(std.OrderedMap<str, JsVal>)
-    EnvParam
-    ProcessObj
-    ProcessEnvObj
-}
 
 priv enum TranscodeResult {
     Json(str)
     Dynamic(str)
-}
-
-priv enum RootObjectLocate {
-    Found {
-        open_pos: u64
-        wrapped_in_define_config: bool
-    }
-    Dynamic(str)
-}
-
-priv enum EvalStep {
-    Ok { val: JsVal, pos: u64 }
-    Dynamic(str)
-    SyntaxErr(str)
-}
-
-priv struct EvalCtx {
-    src: str
-    len: u64
-    strict_literal: bool
-    runtime_imports: Set<str>
 }
 
 priv struct ArrowHeader {
@@ -50,1121 +16,24 @@ priv struct ArrowHeader {
     body_start: u64
 }
 
-priv const MAX_EVAL_DEPTH: u64 = 64
-
-priv fn is_ws(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\r' || b == '\n'
-}
-
-priv fn is_ident_start(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
-}
-
-priv fn is_ident_cont(b: u8) -> bool {
-    is_ident_start(b) || (b >= '0' && b <= '9')
-}
-
-priv fn is_digit(b: u8) -> bool {
-    b >= '0' && b <= '9'
-}
-
-priv fn is_hex_digit(b: u8) -> bool {
-    is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
-}
-
-priv fn hex_val(b: u8) -> u32 {
-    if b >= '0' && b <= '9' {
-        (b - '0').to_u32()
-    } else if b >= 'a' && b <= 'f' {
-        (b - 'a').to_u32() + 10u32
-    } else {
-        (b - 'A').to_u32() + 10u32
-    }
-}
-
-priv fn skip_ws_and_comments(src: str, start: u64) -> u64 {
-    let n = src.len()
-    let i = start
-    while i < n {
-        let c = src.byte(i)
-        if is_ws(c) {
-            i += 1
-        } else if c == '/' && i + 1 < n && src.byte(i + 1) == '/' {
-            i += 2
-            while i < n && src.byte(i) != '\n' {
-                i += 1
-            }
-        } else if c == '/' && i + 1 < n && src.byte(i + 1) == '*' {
-            i += 2
-            let closed = false
-            while i + 1 < n {
-                if src.byte(i) == '*' && src.byte(i + 1) == '/' {
-                    i += 2
-                    closed = true
-                    break
-                }
-                i += 1
-            }
-            if !closed {
-                i = n
-            }
-        } else {
-            break
-        }
-    }
-    i
-}
-
-priv fn match_word(src: str, pos: u64, word: str) -> bool {
-    let wlen = word.len()
-    if pos + wlen > src.len() { return false }
-    for j in 0..wlen {
-        if src.byte(pos + j) != word.byte(j) { return false }
-    }
-    if pos + wlen < src.len() && is_ident_cont(src.byte(pos + wlen)) {
-        return false
-    }
-    true
-}
-
-priv fn read_ident(src: str, start: u64) -> (str, u64) {
-    let n = src.len()
-    let j = start
-    if j < n && is_ident_start(src.byte(j)) {
-        j += 1
-        while j < n && is_ident_cont(src.byte(j)) {
-            j += 1
-        }
-    }
-    let v: view str = src[start..j]
-    (v.to_owned(), j)
-}
-
-priv fn skip_quoted_raw(src: str, start: u64) -> u64 {
-    let n = src.len()
-    if start >= n { return start }
-    let quote = src.byte(start)
-    let i = start + 1
-    if quote == '`' {
-        let brace_depth: u64 = 0
-        while i < n {
-            let c = src.byte(i)
-            if c == '\\' && i + 1 < n {
-                i += 2
-            } else if brace_depth == 0 && c == '`' {
-                return i + 1
-            } else if c == '$' && i + 1 < n && src.byte(i + 1) == '{' {
-                brace_depth += 1
-                i += 2
-            } else if brace_depth > 0 {
-                if c == '\'' || c == '"' || c == '`' {
-                    i = skip_quoted_raw(src, i)
-                } else if c == '/' && i + 1 < n && (src.byte(i + 1) == '/' || src.byte(i + 1) == '*') {
-                    i = skip_ws_and_comments(src, i)
-                } else if c == '{' {
-                    brace_depth += 1
-                    i += 1
-                } else if c == '}' {
-                    brace_depth -= 1
-                    i += 1
-                } else {
-                    i += 1
-                }
-            } else {
-                i += 1
-            }
-        }
-        return n
-    }
-    while i < n {
-        let c = src.byte(i)
-        if c == '\\' && i + 1 < n {
-            i += 2
-        } else if c == quote {
-            return i + 1
-        } else {
-            i += 1
-        }
-    }
-    n
-}
-
-priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) -> bool {
-    if cp <= 0x7Fu32 {
-        out.push_byte(cp.to_u8())
-        true
-    } else if cp <= 0x7FFu32 {
-        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-        true
-    } else if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
-        false
-    } else if cp <= 0xFFFFu32 {
-        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-        true
-    } else if cp <= 0x10FFFFu32 {
-        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-        true
-    } else {
-        false
-    }
-}
-
-priv fn parse_hex4(src: str, pos: u64) -> Option<u32> {
-    if pos + 4 > src.len() { return .None }
-    if !is_hex_digit(src.byte(pos))
-        || !is_hex_digit(src.byte(pos + 1))
-        || !is_hex_digit(src.byte(pos + 2))
-        || !is_hex_digit(src.byte(pos + 3))
-    {
-        return .None
-    }
-    let v = (hex_val(src.byte(pos)) << 12)
-        | (hex_val(src.byte(pos + 1)) << 8)
-        | (hex_val(src.byte(pos + 2)) << 4)
-        | hex_val(src.byte(pos + 3))
-    .Some(v)
-}
-
-priv fn decode_js_escape(src: str, slash_pos: u64, mut out: std.bytes.Bytes) -> Result<u64, str> {
-    let n = src.len()
-    if slash_pos + 1 >= n {
-        return .Err("unterminated escape sequence")
-    }
-    let nxt = src.byte(slash_pos + 1)
-    if nxt == '\'' || nxt == '"' || nxt == '`' || nxt == '\\' || nxt == '/' || nxt == '$' {
-        out.push_byte(nxt)
-        .Ok(slash_pos + 2)
-    } else if nxt == 'n' {
-        out.push_byte('\n')
-        .Ok(slash_pos + 2)
-    } else if nxt == 'r' {
-        out.push_byte('\r')
-        .Ok(slash_pos + 2)
-    } else if nxt == 't' {
-        out.push_byte('\t')
-        .Ok(slash_pos + 2)
-    } else if nxt == 'b' {
-        out.push_byte(8u8)
-        .Ok(slash_pos + 2)
-    } else if nxt == 'f' {
-        out.push_byte(12u8)
-        .Ok(slash_pos + 2)
-    } else if nxt == 'v' {
-        out.push_byte(11u8)
-        .Ok(slash_pos + 2)
-    } else if nxt == '0' && (slash_pos + 2 >= n || !is_digit(src.byte(slash_pos + 2))) {
-        out.push_byte(0u8)
-        .Ok(slash_pos + 2)
-    } else if nxt == '\n' {
-        .Ok(slash_pos + 2)
-    } else if nxt == '\r' && slash_pos + 2 < n && src.byte(slash_pos + 2) == '\n' {
-        .Ok(slash_pos + 3)
-    } else if nxt == 'x' {
-        if slash_pos + 3 < n && is_hex_digit(src.byte(slash_pos + 2)) && is_hex_digit(src.byte(slash_pos + 3)) {
-            let cp = (hex_val(src.byte(slash_pos + 2)) << 4) | hex_val(src.byte(slash_pos + 3))
-            if !push_utf8_scalar(mut out, cp) {
-                return .Err("invalid hex escape in string literal")
-            }
-            .Ok(slash_pos + 4)
-        } else {
-            .Err("invalid hex escape in string literal")
-        }
-    } else if nxt == 'u' {
-        if slash_pos + 2 < n && src.byte(slash_pos + 2) == '{' {
-            let j = slash_pos + 3
-            let cp: u32 = 0u32
-            let digits: u64 = 0
-            while j < n && src.byte(j) != '}' {
-                if !is_hex_digit(src.byte(j)) || digits >= 6 {
-                    return .Err("invalid unicode code point escape")
-                }
-                cp = (cp << 4) | hex_val(src.byte(j))
-                digits += 1
-                j += 1
-            }
-            if j >= n || digits == 0 || !push_utf8_scalar(mut out, cp) {
-                return .Err("invalid unicode code point escape")
-            }
-            .Ok(j + 1)
-        } else {
-            let .Some(u1) = parse_hex4(src, slash_pos + 2) else {
-                return .Err("invalid unicode escape in string literal")
-            }
-            if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
-                if slash_pos + 7 < n && src.byte(slash_pos + 6) == '\\' && src.byte(slash_pos + 7) == 'u' {
-                    if parse_hex4(src, slash_pos + 8) is .Some(u2) {
-                        if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
-                            let cp = 0x10000u32 + ((u1 - 0xD800u32) << 10) + (u2 - 0xDC00u32)
-                            if push_utf8_scalar(mut out, cp) {
-                                return .Ok(slash_pos + 12)
-                            }
-                        }
-                    }
-                }
-                return .Err("lone surrogate escape in string literal")
-            }
-            if !push_utf8_scalar(mut out, u1) {
-                return .Err("invalid unicode escape in string literal")
-            }
-            .Ok(slash_pos + 6)
-        }
-    } else {
-        out.push_byte(nxt)
-        .Ok(slash_pos + 2)
-    }
-}
-
-priv fn decode_quoted_string(src: str, start: u64) -> Result<(str, u64), str> {
-    let n = src.len()
-    let quote = src.byte(start)
-    let out = std.bytes.Bytes.new()
-    let i = start + 1
-    while i < n {
-        let c = src.byte(i)
-        if c == '\\' {
-            match decode_js_escape(src, i, mut out) {
-                .Ok(np) => i = np
-                .Err(e) => return .Err(e)
-            }
-        } else if c == quote {
-            let s = out.to_str() ?? ""
-            return .Ok((s, i + 1))
-        } else {
-            out.push_byte(c)
-            i += 1
-        }
-    }
-    .Err("unterminated string literal")
-}
-
-priv fn scan_strict_number(src: str, start: u64) -> Result<(str, u64), (bool, str)> {
-    let n = src.len()
-    let j = start
-    if j < n && src.byte(j) == '-' {
-        j += 1
-    }
-    if j >= n || !is_digit(src.byte(j)) {
-        return .Err((true, "unary minus on non-literal expression"))
-    }
-    if src.byte(j) == '0' && j + 1 < n {
-        let p2 = src.byte(j + 1)
-        if p2 == 'x' || p2 == 'X' || p2 == 'b' || p2 == 'B' || p2 == 'o' || p2 == 'O' || is_digit(p2) || p2 == '_' {
-            return .Err((true, "non-JSON JS numeric literal"))
-        }
-    }
-    while j < n && is_digit(src.byte(j)) { j += 1 }
-    if j < n && src.byte(j) == '_' {
-        return .Err((true, "JS numeric separator literal"))
-    }
-    if j < n && src.byte(j) == '.' {
-        j += 1
-        if j >= n || !is_digit(src.byte(j)) {
-            return .Err((true, "non-JSON JS numeric literal"))
-        }
-        while j < n && is_digit(src.byte(j)) { j += 1 }
-        if j < n && src.byte(j) == '_' {
-            return .Err((true, "JS numeric separator literal"))
-        }
-    }
-    if j < n && (src.byte(j) == 'e' || src.byte(j) == 'E') {
-        j += 1
-        if j < n && (src.byte(j) == '+' || src.byte(j) == '-') { j += 1 }
-        if j >= n || !is_digit(src.byte(j)) {
-            return .Err((false, "invalid exponent in number literal"))
-        }
-        while j < n && is_digit(src.byte(j)) { j += 1 }
-        if j < n && src.byte(j) == '_' {
-            return .Err((true, "JS numeric separator literal"))
-        }
-    }
-    if j < n && is_ident_cont(src.byte(j)) {
-        return .Err((true, "JS numeric suffix (e.g. BigInt)"))
-    }
-    let num_view: view str = src[start..j]
-    let num_str = num_view.to_owned()
-    if !ns.core.is_strict_json_number(num_str) {
-        return .Err((true, "non-JSON numeric literal"))
-    }
-    .Ok((num_str, j))
-}
-
-priv fn skip_balanced_delims(src: str, start: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
-    let n = src.len()
-    if start >= n || src.byte(start) != open_ch { return .None }
-    let depth: u64 = 1
-    let i = start + 1
-    while i < n {
-        let c = src.byte(i)
-        if c == '\'' || c == '"' || c == '`' {
-            i = skip_quoted_raw(src, i)
-        } else if c == '/' && i + 1 < n && (src.byte(i + 1) == '/' || src.byte(i + 1) == '*') {
-            i = skip_ws_and_comments(src, i)
-        } else if c == open_ch {
-            depth += 1
-            i += 1
-        } else if c == close_ch {
-            depth -= 1
-            if depth == 0 {
-                return .Some(i + 1)
-            }
-            i += 1
-        } else {
-            i += 1
-        }
-    }
-    .None
-}
-
-/// Skips a TS type expression after `as`, `satisfies`, or `:`.
-priv fn skip_ts_type_annotation(src: str, start: u64) -> Option<u64> {
-    let n = src.len()
-    let i = skip_ws_and_comments(src, start)
-    if i >= n { return .None }
-    let first = src.byte(i)
-    if !is_ident_start(first) && first != '{' && first != '[' && first != '(' && first != '\'' && first != '"' && first != '-' && !is_digit(first) && first != '|' && first != '&' {
-        return .None
-    }
-    let angle_depth: u64 = 0
-    let paren_depth: u64 = 0
-    let brace_depth: u64 = 0
-    let bracket_depth: u64 = 0
-    let expect_atom = true
-    while i < n {
-        let c = src.byte(i)
-        let in_nested = angle_depth > 0 || paren_depth > 0 || brace_depth > 0 || bracket_depth > 0
-        if is_ws(c) || (c == '/' && i + 1 < n && (src.byte(i + 1) == '/' || src.byte(i + 1) == '*')) {
-            let saw_nl = false
-            let k = i
-            while k < n && is_ws(src.byte(k)) {
-                if src.byte(k) == '\n' { saw_nl = true }
-                k += 1
-            }
-            let next_i = skip_ws_and_comments(src, i)
-            if in_nested {
-                i = next_i
-                continue
-            }
-            if next_i >= n {
-                i = next_i
-                break
-            }
-            let nc = src.byte(next_i)
-            if nc == '|' || nc == '&' || nc == '<' || nc == '.' || nc == '[' {
-                i = next_i
-                continue
-            }
-            if expect_atom {
-                i = next_i
-                continue
-            }
-            if saw_nl || (!match_word(src, next_i, "extends") && !match_word(src, next_i, "is") && !match_word(src, next_i, "keyof")) {
-                i = next_i
-                break
-            }
-            i = next_i
-            expect_atom = true
-            continue
-        }
-        if c == '\'' || c == '"' || c == '`' {
-            i = skip_quoted_raw(src, i)
-            expect_atom = false
-        } else if c == '<' {
-            angle_depth += 1
-            i += 1
-            expect_atom = true
-        } else if c == '>' {
-            if angle_depth == 0 { break }
-            angle_depth -= 1
-            i += 1
-            expect_atom = false
-        } else if c == '(' {
-            paren_depth += 1
-            i += 1
-            expect_atom = true
-        } else if c == ')' {
-            if paren_depth == 0 { break }
-            paren_depth -= 1
-            i += 1
-            expect_atom = false
-        } else if c == '{' {
-            brace_depth += 1
-            i += 1
-            expect_atom = true
-        } else if c == '}' {
-            if brace_depth == 0 { break }
-            brace_depth -= 1
-            i += 1
-            expect_atom = false
-        } else if c == '[' {
-            bracket_depth += 1
-            i += 1
-            expect_atom = false
-        } else if c == ']' {
-            if bracket_depth == 0 { break }
-            bracket_depth -= 1
-            i += 1
-            expect_atom = false
-        } else if c == '|' || c == '&' {
-            i += 1
-            expect_atom = true
-        } else if c == '=' && i + 1 < n && src.byte(i + 1) == '>' && in_nested {
-            i += 2
-            expect_atom = true
-        } else if c == '=' || c == ';' || c == ',' || c == '?' || c == ':' {
-            if !in_nested { break }
-            i += 1
-            expect_atom = true
-        } else if is_ident_start(c) {
-            let (kw, next_i) = read_ident(src, i)
-            expect_atom = kw == "keyof" || kw == "typeof" || kw == "readonly" || kw == "infer" || kw == "extends" || kw == "is" || kw == "unique"
-            i = next_i
-        } else if is_digit(c) || c == '.' {
-            i += 1
-            expect_atom = false
-        } else if c == '-' && expect_atom {
-            i += 1
-        } else {
-            if !in_nested { break }
-            i += 1
-        }
-    }
-    if angle_depth != 0 || paren_depth != 0 || brace_depth != 0 || bracket_depth != 0 {
-        return .None
-    }
-    .Some(i)
-}
-
-priv fn is_builtin_ns_module(mod_name: str) -> bool {
-    mod_name == "nativescript" || mod_name == "@nativescript/core" || mod_name == "@nativescript/core/config"
-}
-
-/// Parses a single leading `import ...;` statement.
-/// Pure `type` imports and built-in NativeScript config imports are ignored.
-/// Non-type value imports from other modules are recorded in `runtime_imports`.
-priv fn process_import_stmt(src: str, start: u64, mut runtime_imports: Set<str>) -> Result<u64, str> {
-    let n = src.len()
-    let i = skip_ws_and_comments(src, start + 6)
-    if i >= n { return .Err("incomplete import statement") }
-    if src.byte(i) == '(' || src.byte(i) == '.' {
-        return .Err("dynamic import expression")
-    }
-
-    let is_type_only = false
-    if match_word(src, i, "type") {
-        let after_t = skip_ws_and_comments(src, i + 4)
-        if after_t < n && !match_word(src, after_t, "from") && src.byte(after_t) != ',' {
-            is_type_only = true
-            i = after_t
-        }
-    }
-
-    let stmt_end = i
-    let saw_quote = false
-    let brace_depth: u64 = 0
-    while stmt_end < n {
-        let c = src.byte(stmt_end)
-        if c == '\'' || c == '"' {
-            stmt_end = skip_quoted_raw(src, stmt_end)
-            saw_quote = true
-        } else if c == '/' && stmt_end + 1 < n && (src.byte(stmt_end + 1) == '/' || src.byte(stmt_end + 1) == '*') {
-            stmt_end = skip_ws_and_comments(src, stmt_end)
-        } else if c == '{' {
-            brace_depth += 1
-            stmt_end += 1
-        } else if c == '}' {
-            if brace_depth > 0 { brace_depth -= 1 }
-            stmt_end += 1
-        } else if brace_depth == 0 && c == ';' {
-            stmt_end += 1
-            break
-        } else if brace_depth == 0 && c == '\n' && saw_quote {
-            stmt_end += 1
-            break
-        } else {
-            stmt_end += 1
-        }
-    }
-
-    if is_type_only {
-        return .Ok(stmt_end)
-    }
-
-    // Side-effect import: `import './setup';`
-    let first_c = src.byte(i)
-    if first_c == '\'' || first_c == '"' {
-        return .Err("side-effect import statement")
-    }
-
-    // Extract default / namespace / named bindings and `from '<mod>'`
-    let names: Vec<str> = []
-    let p = i
-    let found_from = false
-    while p < stmt_end {
-        p = skip_ws_and_comments(src, p)
-        if p >= stmt_end { break }
-        let c = src.byte(p)
-        if c == ';' { break }
-        if match_word(src, p, "from") {
-            p = skip_ws_and_comments(src, p + 4)
-            found_from = true
-            break
-        }
-        if c == ',' {
-            p += 1
-        } else if c == '*' {
-            p = skip_ws_and_comments(src, p + 1)
-            if match_word(src, p, "as") {
-                p = skip_ws_and_comments(src, p + 2)
-                let (alias, np) = read_ident(src, p)
-                if !alias.is_empty() { names.push(move alias) }
-                p = np
-            }
-        } else if c == '{' {
-            p = skip_ws_and_comments(src, p + 1)
-            while p < stmt_end && src.byte(p) != '}' {
-                p = skip_ws_and_comments(src, p)
-                if p >= stmt_end || src.byte(p) == '}' { break }
-                let spec_is_type = false
-                if match_word(src, p, "type") {
-                    let after_tp = skip_ws_and_comments(src, p + 4)
-                    if after_tp < stmt_end && is_ident_start(src.byte(after_tp)) && !match_word(src, after_tp, "as") {
-                        spec_is_type = true
-                        p = after_tp
-                    }
-                }
-                let (orig, np) = read_ident(src, p)
-                p = skip_ws_and_comments(src, np)
-                let local_name = orig
-                if match_word(src, p, "as") {
-                    p = skip_ws_and_comments(src, p + 2)
-                    let (alias, ap) = read_ident(src, p)
-                    if !alias.is_empty() { local_name = alias }
-                    p = skip_ws_and_comments(src, ap)
-                }
-                if !spec_is_type && !local_name.is_empty() {
-                    names.push(move local_name)
-                }
-                if p < stmt_end && src.byte(p) == ',' {
-                    p += 1
-                }
-            }
-            if p < stmt_end && src.byte(p) == '}' {
-                p += 1
-            }
-        } else if is_ident_start(c) {
-            let (nm, np) = read_ident(src, p)
-            if !nm.is_empty() { names.push(move nm) }
-            p = np
-        } else {
-            p += 1
-        }
-    }
-
-    if !found_from || p >= stmt_end || (src.byte(p) != '\'' && src.byte(p) != '"') {
-        return .Err("complex import statement")
-    }
-    let Ok((mod_name, _)) = decode_quoted_string(src, p) else {
-        return .Err("invalid import module specifier")
-    }
-    if !is_builtin_ns_module(mod_name) {
-        for nm in names {
-            let _ = runtime_imports.insert(nm.clone())
-        }
-    }
-    .Ok(stmt_end)
-}
-
-/// Skips leading TS/JS `import ...;` statements (used by `locate_root_object` for strict `config set`).
-priv fn skip_imports(src: str, start: u64) -> u64 {
-    let n = src.len()
-    let i = skip_ws_and_comments(src, start)
-    while i < n && match_word(src, i, "import") {
-        let scratch: Set<str> = Set.new()
-        match process_import_stmt(src, i, mut scratch) {
-            .Ok(np) => i = skip_ws_and_comments(src, np)
-            .Err(_) => {
-                // Keep strict locator conservative on malformed/dynamic imports
-                return i
-            }
-        }
-    }
-    i
-}
-
-priv fn skip_interface_decl(src: str, start: u64) -> Option<u64> {
-    let n = src.len()
-    let i = skip_ws_and_comments(src, start + 9)
-    while i < n && src.byte(i) != '{' {
-        let c = src.byte(i)
-        if c == '\'' || c == '"' || c == '`' {
-            i = skip_quoted_raw(src, i)
-        } else if c == '/' && i + 1 < n && (src.byte(i + 1) == '/' || src.byte(i + 1) == '*') {
-            i = skip_ws_and_comments(src, i)
-        } else if c == ';' {
-            return .None
-        } else {
-            i += 1
-        }
-    }
-    let .Some(after_body) = skip_balanced_delims(src, i, '{', '}') else {
-        return .None
-    }
-    let tail = skip_ws_and_comments(src, after_body)
-    if tail < n && src.byte(tail) == ';' {
-        .Some(tail + 1)
-    } else {
-        .Some(after_body)
-    }
-}
-
-priv fn skip_type_alias_decl(src: str, start: u64) -> Option<u64> {
-    let n = src.len()
-    let i = skip_ws_and_comments(src, start + 4)
-    if i >= n || !is_ident_start(src.byte(i)) { return .None }
-    let (_, after_name) = read_ident(src, i)
-    i = skip_ws_and_comments(src, after_name)
-    if i < n && src.byte(i) == '<' {
-        let .Some(after_gen) = skip_balanced_delims(src, i, '<', '>') else {
-            return .None
-        }
-        i = skip_ws_and_comments(src, after_gen)
-    }
-    if i >= n || src.byte(i) != '=' {
-        return .None
-    }
-    let .Some(after_rhs) = skip_ts_type_annotation(src, i + 1) else {
-        return .None
-    }
-    let tail = skip_ws_and_comments(src, after_rhs)
-    if tail < n && src.byte(tail) == ';' {
-        .Some(tail + 1)
-    } else {
-        .Some(after_rhs)
-    }
-}
-
-// =========================================================================
-// JsVal Operations
-// =========================================================================
-
-priv fn clone_js_val(v: JsVal) -> JsVal {
-    match v {
-        .Null => .Null
-        .Undefined => .Undefined
-        .Bool(b) => .Bool(b)
-        .Num(s) => .Num(s.clone())
-        .Str(s) => .Str(s.clone())
-        .Arr(items) => {
-            let out: Vec<JsVal> = []
-            for item in items {
-                out.push(clone_js_val(item))
-            }
-            .Arr(move out)
-        }
-        .Obj(m) => {
-            let out: std.OrderedMap<str, JsVal> = std.OrderedMap.new()
-            for i in 0..m.len() {
-                if m.key_view_at(i) is .Some(kv) && m.value_view_at(i) is .Some(vv) {
-                    out.insert(kv.to_owned(), clone_js_val(vv))
-                }
-            }
-            .Obj(move out)
-        }
-        .EnvParam => .EnvParam
-        .ProcessObj => .ProcessObj
-        .ProcessEnvObj => .ProcessEnvObj
-    }
-}
-
-priv fn opt_str_to_js(opt: Option<str>) -> JsVal {
-    match opt {
-        .Some(s) => .Str(s.clone())
-        .None => .Undefined
-    }
-}
-
-priv fn env_map_to_js_obj(env: ConfigEnv) -> JsVal {
-    let out: std.OrderedMap<str, JsVal> = std.OrderedMap.new()
-    env.env.for_each { k, v =>
-        out.insert(k.clone(), .Str(v.clone()))
-    }
-    .Obj(move out)
-}
-
-priv fn env_to_js_obj(env: ConfigEnv) -> std.OrderedMap<str, JsVal> {
-    let out: std.OrderedMap<str, JsVal> = std.OrderedMap.new()
-    if env.command is .Some(cmd) {
-        out.insert("command", .Str(cmd.clone()))
-    }
-    if env.platform is .Some(plat) {
-        out.insert("platform", .Str(plat.clone()))
-    }
-    out.insert("release", .Bool(env.release))
-    out.insert("test", .Bool(env.is_test))
-    out.insert("env", env_map_to_js_obj(env))
-    out.insert("project_dir", .Str(env.project_dir.clone()))
-    out
-}
-
-priv fn env_prop(env: ConfigEnv, key: str) -> JsVal {
-    match key {
-        "command" => opt_str_to_js(env.command)
-        "platform" => opt_str_to_js(env.platform)
-        "release" => .Bool(env.release)
-        "test" => .Bool(env.is_test)
-        "env" => env_map_to_js_obj(env)
-        "project_dir" => .Str(env.project_dir.clone())
-        _ => .Undefined
-    }
-}
-
-priv fn js_is_truthy(v: JsVal) -> bool {
-    match v {
-        .Null | .Undefined => false
-        .Bool(b) => b
-        .Str(s) => !s.is_empty()
-        .Num(s) => match (try std.num.parse_f64(s)).ok() {
-            .Some(x) => x != 0.0 && !std.f64.is_nan(x)
-            .None => false
-        }
-        .Arr(_) | .Obj(_) | .EnvParam | .ProcessObj | .ProcessEnvObj => true
-    }
-}
-
-priv fn js_to_str(v: JsVal) -> Option<str> {
-    match v {
-        .Null => .Some("null")
-        .Undefined => .Some("undefined")
-        .Bool(b) => .Some(if b { "true" } else { "false" })
-        .Num(s) => .Some(if s == "-0" { "0" } else { s.clone() })
-        .Str(s) => .Some(s.clone())
-        _ => .None
-    }
-}
-
-priv fn format_js_f64(val: f64) -> Option<str> {
-    if !std.f64.is_finite(val) { return .None }
-    if val == 0.0 { return .Some("0") }
-    let raw = "$val"
-    if raw.ends_with(".0") {
-        let trimmed: view str = raw[0..(raw.len() - 2)]
-        let owned = trimmed.to_owned()
-        if ns.core.is_strict_json_number(owned) {
-            return .Some(owned)
-        }
-    }
-    if ns.core.is_strict_json_number(raw) {
-        .Some(raw)
-    } else {
-        .None
-    }
-}
-
-priv fn js_eq(a: JsVal, b: JsVal, strict: bool) -> Option<bool> {
-    match a {
-        .Null => match b {
-            .Null => .Some(true)
-            .Undefined => .Some(!strict)
-            .Bool(_) | .Num(_) | .Str(_) | .Arr(_) | .Obj(_) | .EnvParam | .ProcessObj | .ProcessEnvObj => .Some(false)
-        }
-        .Undefined => match b {
-            .Undefined => .Some(true)
-            .Null => .Some(!strict)
-            .Bool(_) | .Num(_) | .Str(_) | .Arr(_) | .Obj(_) | .EnvParam | .ProcessObj | .ProcessEnvObj => .Some(false)
-        }
-        .Bool(x) => match b {
-            .Bool(y) => .Some(x == y)
-            _ => if strict { .Some(false) } else { .None }
-        }
-        .Str(x) => match b {
-            .Str(y) => .Some(x == y)
-            _ => if strict { .Some(false) } else { .None }
-        }
-        .Num(x) => match b {
-            .Num(y) => {
-                let .Some(ax) = (try std.num.parse_f64(x)).ok() else { return .None }
-                let .Some(ay) = (try std.num.parse_f64(y)).ok() else { return .None }
-                .Some(ax == ay)
-            }
-            _ => if strict { .Some(false) } else { .None }
-        }
-        .EnvParam => match b {
-            .EnvParam => .Some(true)
-            _ => if strict { .Some(false) } else { .None }
-        }
-        .ProcessObj => match b {
-            .ProcessObj => .Some(true)
-            _ => if strict { .Some(false) } else { .None }
-        }
-        .ProcessEnvObj => match b {
-            .ProcessEnvObj => .Some(true)
-            _ => if strict { .Some(false) } else { .None }
-        }
-        .Arr(_) | .Obj(_) => if strict { .Some(false) } else { .None }
-    }
-}
-
-priv fn js_add(a: JsVal, b: JsVal) -> Option<JsVal> {
-    if (a is .Str(_)) || (b is .Str(_)) {
-        let .Some(sa) = js_to_str(a) else { return .None }
-        let .Some(sb) = js_to_str(b) else { return .None }
-        return .Some(.Str("$sa$sb"))
-    }
-    match a {
-        .Num(xa) => match b {
-            .Num(xb) => {
-                if (try std.num.parse_i64(xa)).ok() is .Some(ia) {
-                    if (try std.num.parse_i64(xb)).ok() is .Some(ib) {
-                        if (try ia.checked_add(ib)).ok() is .Some(sum) {
-                            return .Some(.Num("$sum"))
-                        }
-                    }
-                }
-                let .Some(fa) = (try std.num.parse_f64(xa)).ok() else { return .None }
-                let .Some(fb) = (try std.num.parse_f64(xb)).ok() else { return .None }
-                match format_js_f64(fa + fb) {
-                    .Some(s) => .Some(.Num(s))
-                    .None => .None
-                }
-            }
-            _ => .None
-        }
-        _ => .None
-    }
-}
-
-priv fn js_sub(a: JsVal, b: JsVal) -> Option<JsVal> {
-    match a {
-        .Num(xa) => match b {
-            .Num(xb) => {
-                if (try std.num.parse_i64(xa)).ok() is .Some(ia) {
-                    if (try std.num.parse_i64(xb)).ok() is .Some(ib) {
-                        if (try ia.checked_sub(ib)).ok() is .Some(diff) {
-                            return .Some(.Num("$diff"))
-                        }
-                    }
-                }
-                let .Some(fa) = (try std.num.parse_f64(xa)).ok() else { return .None }
-                let .Some(fb) = (try std.num.parse_f64(xb)).ok() else { return .None }
-                match format_js_f64(fa - fb) {
-                    .Some(s) => .Some(.Num(s))
-                    .None => .None
-                }
-            }
-            _ => .None
-        }
-        _ => .None
-    }
-}
-
-priv fn js_negate(a: JsVal) -> Option<JsVal> {
-    match a {
-        .Num(s) => {
-            if s.starts_with("-") {
-                let tail: view str = s[1..s.len()]
-                let owned = tail.to_owned()
-                if ns.core.is_strict_json_number(owned) {
-                    .Some(.Num(owned))
-                } else {
-                    .None
-                }
-            } else {
-                let neg = "-$s"
-                if ns.core.is_strict_json_number(neg) {
-                    .Some(.Num(neg))
-                } else {
-                    .None
-                }
-            }
-        }
-        _ => .None
-    }
-}
-
-priv fn merge_js_vals(base: JsVal, over: JsVal) -> JsVal {
-    match base {
-        .Obj(bm) => match over {
-            .Obj(om) => {
-                let out: std.OrderedMap<str, JsVal> = std.OrderedMap.new()
-                for i in 0..bm.len() {
-                    if bm.key_view_at(i) is .Some(kv) && bm.value_view_at(i) is .Some(bv) {
-                        let k = kv.to_owned()
-                        match om.get_view(k) {
-                            .Some(ov) => out.insert(move k, merge_js_vals(bv, ov))
-                            .None => out.insert(move k, clone_js_val(bv))
-                        }
-                    }
-                }
-                for j in 0..om.len() {
-                    if om.key_view_at(j) is .Some(kv) && om.value_view_at(j) is .Some(ov) {
-                        let k = kv.to_owned()
-                        if !out.contains(k) {
-                            out.insert(move k, clone_js_val(ov))
-                        }
-                    }
-                }
-                .Obj(move out)
-            }
-            _ => clone_js_val(over)
-        }
-        .Arr(bi) => match over {
-            .Arr(oi) => {
-                let out: Vec<JsVal> = []
-                for x in bi { out.push(clone_js_val(x)) }
-                for y in oi { out.push(clone_js_val(y)) }
-                .Arr(move out)
-            }
-            _ => clone_js_val(over)
-        }
-        _ => clone_js_val(over)
-    }
-}
-
-priv fn lookup_binding(bindings: Vec<(str, JsVal)>, name: str) -> Option<JsVal> {
-    let i = bindings.len()
-    while i > 0 {
-        i -= 1
-        if bindings[i].0 == name {
-            return .Some(clone_js_val(bindings[i].1))
-        }
-    }
-    .None
-}
-
-priv fn lookup_prop(target: JsVal, key: str, optional: bool, env: ConfigEnv, process_env: Map<str, str>) -> Result<JsVal, str> {
-    match target {
-        .Null | .Undefined => {
-            if optional {
-                .Ok(.Undefined)
-            } else {
-                .Err("property access on null or undefined")
-            }
-        }
-        .EnvParam => .Ok(env_prop(env, key)),
-        .ProcessObj => {
-            if key == "env" {
-                .Ok(.ProcessEnvObj)
-            } else {
-                .Err("unsupported process property '$key'")
-            }
-        }
-        .ProcessEnvObj => match process_env.get_view(key) {
-            .Some(v) => .Ok(.Str(v.to_owned()))
-            .None => .Ok(.Undefined)
-        }
-        .Obj(m) => match m.get_view(key) {
-            .Some(v) => .Ok(clone_js_val(v))
-            .None => .Ok(.Undefined)
-        }
-        .Arr(items) => {
-            if key == "length" {
-                .Ok(.Num("${items.len()}"))
-            } else if (try std.num.parse_u64(key)).ok() is .Some(idx) {
-                if idx < items.len() {
-                    .Ok(clone_js_val(items[idx]))
-                } else {
-                    .Ok(.Undefined)
-                }
-            } else {
-                .Err("unsupported array property '$key'")
-            }
-        }
-        _ => .Err("unsupported member access on primitive")
-    }
-}
-
-priv fn encode_js_val(v: JsVal, mut out: std.bytes.Bytes) -> Result<(), str> {
-    match v {
-        .Null | .Undefined => {
-            out.push_str("null")
-            .Ok(())
-        }
-        .Bool(b) => {
-            out.push_str(if b { "true" } else { "false" })
-            .Ok(())
-        }
-        .Num(s) => {
-            if s == "-0" {
-                out.push_byte('0')
-            } else {
-                out.push_str(s)
-            }
-            .Ok(())
-        }
-        .Str(s) => {
-            out.push_str(std.json.encode(s))
-            .Ok(())
-        }
-        .Arr(items) => {
-            out.push_byte('[')
-            let first = true
-            for item in items {
-                if !first { out.push_byte(',') }
-                first = false
-                match encode_js_val(item, mut out) {
-                    .Ok(()) => {}
-                    .Err(e) => return .Err(e)
-                }
-            }
-            out.push_byte(']')
-            .Ok(())
-        }
-        .Obj(m) => {
-            out.push_byte('{')
-            let first = true
-            for i in 0..m.len() {
-                if m.key_view_at(i) is .Some(kv) && m.value_view_at(i) is .Some(vv) {
-                    if vv is .Undefined { continue }
-                    if !first { out.push_byte(',') }
-                    first = false
-                    out.push_str(std.json.encode(kv.to_owned()))
-                    out.push_byte(':')
-                    match encode_js_val(vv, mut out) {
-                        .Ok(()) => {}
-                        .Err(e) => return .Err(e)
-                    }
-                }
-            }
-            out.push_byte('}')
-            .Ok(())
-        }
-        .EnvParam | .ProcessObj | .ProcessEnvObj => .Err("unserialized environment reference")
-    }
-}
-
-// =========================================================================
-// Recursive-Descent Expression & Arrow Evaluator
-// =========================================================================
-
 priv fn try_match_arrow_header(src: str, start: u64) -> Option<ArrowHeader> {
     let n = src.len()
     let i = skip_ws_and_comments(src, start)
     if i >= n { return .None }
     if src.byte(i) == '(' {
-        let .Some(after_parens) = skip_balanced_delims(src, i, '(', ')') else {
-            return .None
-        }
+        let .Some(after_parens) = skip_balanced_delims(src, i, '(', ')') else { return .None }
         let close_pos = after_parens - 1
         let k = skip_ws_and_comments(src, after_parens)
         if k < n && src.byte(k) == ':' {
-            let .Some(after_ret) = skip_ts_type_annotation(src, k + 1) else {
-                return .None
-            }
+            let .Some(after_ret) = skip_ts_type_annotation(src, k + 1) else { return .None }
             k = skip_ws_and_comments(src, after_ret)
         }
         if k + 1 < n && src.byte(k) == '=' && src.byte(k + 1) == '>' {
-            let body_start = skip_ws_and_comments(src, k + 2)
             return .Some(ArrowHeader {
                 params_start: i + 1,
                 params_end: close_pos,
                 single_ident: .None,
-                body_start,
+                body_start: skip_ws_and_comments(src, k + 2),
             })
         }
         return .None
@@ -1176,12 +45,11 @@ priv fn try_match_arrow_header(src: str, start: u64) -> Option<ArrowHeader> {
         }
         let k = skip_ws_and_comments(src, np)
         if k + 1 < n && src.byte(k) == '=' && src.byte(k + 1) == '>' {
-            let body_start = skip_ws_and_comments(src, k + 2)
             return .Some(ArrowHeader {
                 params_start: i,
                 params_end: np,
                 single_ident: .Some(nm),
-                body_start,
+                body_start: skip_ws_and_comments(src, k + 2),
             })
         }
     }
@@ -1194,8 +62,6 @@ priv fn bind_object_destructure(
     pat_end: u64,
     val: JsVal,
     depth: u64,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
     mut bindings: Vec<(str, JsVal)>,
 ) -> Result<(), str> {
     let src = ctx.src
@@ -1210,27 +76,8 @@ priv fn bind_object_destructure(
             if rest_name.is_empty() { return .Err("complex rest destructuring") }
             let rest_map: std.OrderedMap<str, JsVal> = std.OrderedMap.new()
             match val {
-                .EnvParam => {
-                    let full = env_to_js_obj(env)
-                    for idx in 0..full.len() {
-                        if full.key_view_at(idx) is .Some(kv) && full.value_view_at(idx) is .Some(vv) {
-                            let k = kv.to_owned()
-                            if !used_keys.contains(k) {
-                                rest_map.insert(move k, clone_js_val(vv))
-                            }
-                        }
-                    }
-                }
-                .Obj(m) => {
-                    for idx in 0..m.len() {
-                        if m.key_view_at(idx) is .Some(kv) && m.value_view_at(idx) is .Some(vv) {
-                            let k = kv.to_owned()
-                            if !used_keys.contains(k) {
-                                rest_map.insert(move k, clone_js_val(vv))
-                            }
-                        }
-                    }
-                }
+                .EnvParam => copy_ordered_map_entries(env_to_js_obj(ctx.env), mut rest_map, .Some(used_keys.clone()))
+                .Obj(m) => copy_ordered_map_entries(m, mut rest_map, .Some(used_keys.clone()))
                 _ => return .Err("unsupported rest destructuring target")
             }
             bindings.push((move rest_name, .Obj(move rest_map)))
@@ -1241,10 +88,7 @@ priv fn bind_object_destructure(
         let prop_key = ""
         if src.byte(i) == '\'' || src.byte(i) == '"' {
             match decode_quoted_string(src, i) {
-                .Ok((ks, np)) => {
-                    prop_key = ks
-                    i = skip_ws_and_comments(src, np)
-                }
+                .Ok((ks, np)) => { prop_key = ks; i = skip_ws_and_comments(src, np) }
                 .Err(e) => return .Err(e)
             }
         } else if is_ident_start(src.byte(i)) {
@@ -1255,7 +99,7 @@ priv fn bind_object_destructure(
             return .Err("complex destructuring pattern")
         }
         let _ = used_keys.insert(prop_key.clone())
-        let prop_val = match lookup_prop(val, prop_key, false, env, process_env) {
+        let prop_val = match lookup_prop(val, prop_key, false, ctx.env, ctx.process_env) {
             .Ok(pv) => pv
             .Err(e) => return .Err(e)
         }
@@ -1267,14 +111,12 @@ priv fn bind_object_destructure(
                 let .Some(after_sub) = skip_balanced_delims(src, i, '{', '}') else {
                     return .Err("unterminated nested destructuring")
                 }
-                match bind_object_destructure(ctx, i + 1, after_sub - 1, prop_val, depth + 1, env, process_env, mut bindings) {
+                match bind_object_destructure(ctx, i + 1, after_sub - 1, prop_val, depth + 1, mut bindings) {
                     .Ok(()) => {}
                     .Err(e) => return .Err(e)
                 }
                 i = skip_ws_and_comments(src, after_sub)
-                if i < pat_end && src.byte(i) == '=' {
-                    return .Err("default value on nested destructuring")
-                }
+                if i < pat_end && src.byte(i) == '=' { return .Err("default value on nested destructuring") }
                 if i < pat_end && src.byte(i) == ',' { i += 1 }
                 continue
             }
@@ -1285,11 +127,9 @@ priv fn bind_object_destructure(
         }
         let final_val = prop_val
         if i < pat_end && src.byte(i) == '=' {
-            match eval_expr(ctx, i + 1, depth + 1, true, env, process_env, mut bindings) {
+            match eval_expr(ctx, i + 1, depth + 1, true, mut bindings) {
                 .Ok { val: def_v, pos: np } => {
-                    if final_val is .Undefined {
-                        final_val = def_v
-                    }
+                    if final_val is .Undefined { final_val = def_v }
                     i = skip_ws_and_comments(src, np)
                 }
                 .Dynamic(r) => return .Err(r)
@@ -1297,9 +137,7 @@ priv fn bind_object_destructure(
             }
         }
         bindings.push((move target_name, move final_val))
-        if i < pat_end && src.byte(i) == ',' {
-            i += 1
-        }
+        if i < pat_end && src.byte(i) == ',' { i += 1 }
     }
     .Ok(())
 }
@@ -1309,8 +147,6 @@ priv fn bind_arrow_params(
     hdr: ArrowHeader,
     arg_val: JsVal,
     depth: u64,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
     mut bindings: Vec<(str, JsVal)>,
 ) -> Result<(), str> {
     if hdr.single_ident is .Some(nm) {
@@ -1319,14 +155,12 @@ priv fn bind_arrow_params(
     }
     let src = ctx.src
     let i = skip_ws_and_comments(src, hdr.params_start)
-    if i >= hdr.params_end {
-        return .Ok(())
-    }
+    if i >= hdr.params_end { return .Ok(()) }
     if src.byte(i) == '{' {
         let .Some(after_obj) = skip_balanced_delims(src, i, '{', '}') else {
             return .Err("unterminated destructured arrow param")
         }
-        match bind_object_destructure(ctx, i + 1, after_obj - 1, arg_val, depth + 1, env, process_env, mut bindings) {
+        match bind_object_destructure(ctx, i + 1, after_obj - 1, arg_val, depth + 1, mut bindings) {
             .Ok(()) => {}
             .Err(e) => return .Err(e)
         }
@@ -1334,9 +168,7 @@ priv fn bind_arrow_params(
     } else if is_ident_start(src.byte(i)) {
         let (nm, np) = read_ident(src, i)
         i = skip_ws_and_comments(src, np)
-        if i < hdr.params_end && src.byte(i) == '?' {
-            i = skip_ws_and_comments(src, i + 1)
-        }
+        if i < hdr.params_end && src.byte(i) == '?' { i = skip_ws_and_comments(src, i + 1) }
         bindings.push((move nm, clone_js_val(arg_val)))
     } else {
         return .Err("unsupported arrow parameter pattern")
@@ -1348,9 +180,8 @@ priv fn bind_arrow_params(
         i = skip_ws_and_comments(src, after_type)
     }
     if i < hdr.params_end && src.byte(i) == '=' {
-        // Default on env param only applies if env is undefined; env is always provided.
         let dummy_len = bindings.len()
-        match eval_expr(ctx, i + 1, depth + 1, false, env, process_env, mut bindings) {
+        match eval_expr(ctx, i + 1, depth + 1, false, mut bindings) {
             .Ok { pos: np, .. } => {
                 bindings.truncate(dummy_len)
                 i = skip_ws_and_comments(src, np)
@@ -1360,8 +191,7 @@ priv fn bind_arrow_params(
         }
     }
     if i < hdr.params_end && src.byte(i) == ',' {
-        let after_comma = skip_ws_and_comments(src, i + 1)
-        if after_comma < hdr.params_end {
+        if skip_ws_and_comments(src, i + 1) < hdr.params_end {
             return .Err("multiple arrow parameters")
         }
     } else if i < hdr.params_end {
@@ -1370,14 +200,7 @@ priv fn bind_arrow_params(
     .Ok(())
 }
 
-priv fn eval_const_stmt(
-    ctx: EvalCtx,
-    start: u64,
-    depth: u64,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
-    mut bindings: Vec<(str, JsVal)>,
-) -> Result<u64, str> {
+priv fn eval_const_stmt(ctx: EvalCtx, start: u64, depth: u64, mut bindings: Vec<(str, JsVal)>) -> Result<u64, str> {
     let src = ctx.src
     let n = ctx.len
     let i = skip_ws_and_comments(src, start + 5)
@@ -1407,23 +230,16 @@ priv fn eval_const_stmt(
         }
         i = skip_ws_and_comments(src, after_ty)
     }
-    if i >= n || src.byte(i) != '=' {
-        return .Err("expected '=' in const declaration")
-    }
+    if i >= n || src.byte(i) != '=' { return .Err("expected '=' in const declaration") }
     let val: JsVal = .Undefined
-    match eval_expr(ctx, i + 1, depth + 1, true, env, process_env, mut bindings) {
-        .Ok { val: v, pos: np } => {
-            val = v
-            i = skip_ws_and_comments(src, np)
-        }
+    match eval_expr(ctx, i + 1, depth + 1, true, mut bindings) {
+        .Ok { val: v, pos: np } => { val = v; i = skip_ws_and_comments(src, np) }
         .Dynamic(r) => return .Err(r)
         .SyntaxErr(e) => return .Err(e)
     }
-    if i < n && src.byte(i) == ';' {
-        i += 1
-    }
+    if i < n && src.byte(i) == ';' { i += 1 }
     if is_destructure {
-        match bind_object_destructure(ctx, pat_start, pat_end, val, depth + 1, env, process_env, mut bindings) {
+        match bind_object_destructure(ctx, pat_start, pat_end, val, depth + 1, mut bindings) {
             .Ok(()) => .Ok(i)
             .Err(e) => .Err(e)
         }
@@ -1433,67 +249,44 @@ priv fn eval_const_stmt(
     }
 }
 
-priv fn eval_arrow_body(
-    ctx: EvalCtx,
-    body_start: u64,
-    depth: u64,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
-    mut bindings: Vec<(str, JsVal)>,
-) -> EvalStep {
-    if depth > MAX_EVAL_DEPTH {
-        return .Dynamic("nesting depth exceeded")
-    }
+priv fn eval_arrow_body(ctx: EvalCtx, body_start: u64, depth: u64, mut bindings: Vec<(str, JsVal)>) -> EvalStep {
+    if depth > MAX_EVAL_DEPTH { return .Dynamic("nesting depth exceeded") }
     let src = ctx.src
     let n = ctx.len
     let i = skip_ws_and_comments(src, body_start)
     if i >= n { return .Dynamic("unexpected end of arrow body") }
     if src.byte(i) != '{' {
-        return eval_expr(ctx, i, depth + 1, true, env, process_env, mut bindings)
+        return eval_expr(ctx, i, depth + 1, true, mut bindings)
     }
     i = skip_ws_and_comments(src, i + 1)
     let ret_val: Option<JsVal> = .None
     while i < n {
         let c = src.byte(i)
-        if c == ';' {
-            i = skip_ws_and_comments(src, i + 1)
-            continue
-        }
+        if c == ';' { i = skip_ws_and_comments(src, i + 1); continue }
         if c == '}' {
-            let .Some(rv) = ret_val else {
-                return .Dynamic("arrow block body missing return statement")
-            }
+            let .Some(rv) = ret_val else { return .Dynamic("arrow block body missing return statement") }
             return .Ok { val: rv, pos: i + 1 }
         }
         if match_word(src, i, "const") {
-            match eval_const_stmt(ctx, i, depth + 1, env, process_env, mut bindings) {
+            match eval_const_stmt(ctx, i, depth + 1, mut bindings) {
                 .Ok(np) => i = skip_ws_and_comments(src, np)
                 .Err(r) => return .Dynamic(r)
             }
         } else if match_word(src, i, "type") {
-            let .Some(np) = skip_type_alias_decl(src, i) else {
-                return .Dynamic("complex type alias in arrow body")
-            }
+            let .Some(np) = skip_type_alias_decl(src, i) else { return .Dynamic("complex type alias in arrow body") }
             i = skip_ws_and_comments(src, np)
         } else if match_word(src, i, "interface") {
-            let .Some(np) = skip_interface_decl(src, i) else {
-                return .Dynamic("complex interface in arrow body")
-            }
+            let .Some(np) = skip_interface_decl(src, i) else { return .Dynamic("complex interface in arrow body") }
             i = skip_ws_and_comments(src, np)
         } else if match_word(src, i, "return") {
-            match eval_expr(ctx, i + 6, depth + 1, true, env, process_env, mut bindings) {
-                .Ok { val: rv, pos: np } => {
-                    ret_val = .Some(rv)
-                    i = skip_ws_and_comments(src, np)
-                    if i < n && src.byte(i) == ';' {
-                        i = skip_ws_and_comments(src, i + 1)
-                    }
-                    if i >= n || src.byte(i) != '}' {
-                        return .Dynamic("statements after return in arrow body")
-                    }
-                }
+            let (rv, np) = match move eval_expr(ctx, i + 6, depth + 1, true, mut bindings) {
+                .Ok { val, pos } => (val, pos)
                 other => return other
             }
+            ret_val = .Some(rv)
+            i = skip_ws_and_comments(src, np)
+            if i < n && src.byte(i) == ';' { i = skip_ws_and_comments(src, i + 1) }
+            if i >= n || src.byte(i) != '}' { return .Dynamic("statements after return in arrow body") }
         } else {
             return .Dynamic("unsupported statement in arrow body")
         }
@@ -1501,971 +294,42 @@ priv fn eval_arrow_body(
     .Dynamic("unterminated arrow block body")
 }
 
-priv fn eval_expr(
-    ctx: EvalCtx,
-    start: u64,
-    depth: u64,
-    active: bool,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
-    mut bindings: Vec<(str, JsVal)>,
-) -> EvalStep {
-    if depth > MAX_EVAL_DEPTH {
-        return if ctx.strict_literal { .SyntaxErr("nesting depth exceeded") } else { .Dynamic("nesting depth exceeded") }
-    }
-    eval_ternary(ctx, start, depth, active, env, process_env, mut bindings)
-}
-
-priv fn eval_ternary(
-    ctx: EvalCtx,
-    start: u64,
-    depth: u64,
-    active: bool,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
-    mut bindings: Vec<(str, JsVal)>,
-) -> EvalStep {
-    let (cond_val, pos) = match move eval_nullish_or_log_or(ctx, start, depth, active, env, process_env, mut bindings) {
-        .Ok { val, pos } => (val, pos)
-        .Dynamic(r) => return .Dynamic(r)
-        .SyntaxErr(e) => return .SyntaxErr(e)
-    }
-    let i = skip_ws_and_comments(ctx.src, pos)
-    let n = ctx.len
-    if i < n && ctx.src.byte(i) == '?' {
-        // Distinguish `?` ternary from `?.` and `??`
-        let nx: u8 = if i + 1 < n { ctx.src.byte(i + 1) } else { 0u8 }
-        if nx != '.' && nx != '?' {
-            if ctx.strict_literal {
-                return .Dynamic("ternary expression")
-            }
-            let take_then = active && js_is_truthy(cond_val)
-            let (then_val, tp) = match move eval_ternary(ctx, i + 1, depth + 1, take_then, env, process_env, mut bindings) {
-                .Ok { val, pos } => (val, pos)
-                .Dynamic(r) => return .Dynamic(r)
-                .SyntaxErr(e) => return .SyntaxErr(e)
-            }
-            let colon_pos = skip_ws_and_comments(ctx.src, tp)
-            if colon_pos >= n || ctx.src.byte(colon_pos) != ':' {
-                return .Dynamic("malformed ternary expression")
-            }
-            let take_else = active && !take_then
-            let (else_val, ep) = match move eval_ternary(ctx, colon_pos + 1, depth + 1, take_else, env, process_env, mut bindings) {
-                .Ok { val, pos } => (val, pos)
-                .Dynamic(r) => return .Dynamic(r)
-                .SyntaxErr(e) => return .SyntaxErr(e)
-            }
-            let chosen: JsVal = if !active {
-                .Undefined
-            } else if take_then {
-                move then_val
-            } else {
-                move else_val
-            }
-            return .Ok { val: move chosen, pos: ep }
-        }
-    }
-    .Ok { val: move cond_val, pos }
-}
-
-priv fn eval_nullish_or_log_or(
-    ctx: EvalCtx,
-    start: u64,
-    depth: u64,
-    active: bool,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
-    mut bindings: Vec<(str, JsVal)>,
-) -> EvalStep {
-    let (cur, pos) = match move eval_log_and(ctx, start, depth, active, env, process_env, mut bindings) {
-        .Ok { val, pos } => (val, pos)
-        .Dynamic(r) => return .Dynamic(r)
-        .SyntaxErr(e) => return .SyntaxErr(e)
-    }
-    let src = ctx.src
-    let n = ctx.len
-    let mode: u8 = 0u8 // 0=none, 1=nullish, 2=or
-    while true {
-        let i = skip_ws_and_comments(src, pos)
-        if i + 1 < n && src.byte(i) == '?' && src.byte(i + 1) == '?' {
-            if ctx.strict_literal { return .Dynamic("nullish coalescing expression") }
-            if mode == 2u8 { return .Dynamic("mixed ?? and || expression") }
-            mode = 1u8
-            let is_nullish = (cur is .Null) || (cur is .Undefined)
-            let eval_rhs = active && is_nullish
-            let (rhs, np) = match move eval_log_and(ctx, i + 2, depth + 1, eval_rhs, env, process_env, mut bindings) {
-                .Ok { val, pos } => (val, pos)
-                .Dynamic(r) => return .Dynamic(r)
-                .SyntaxErr(e) => return .SyntaxErr(e)
-            }
-            if eval_rhs { cur = move rhs }
-            pos = np
-        } else if i + 1 < n && src.byte(i) == '|' && src.byte(i + 1) == '|' {
-            if ctx.strict_literal { return .Dynamic("logical OR expression") }
-            if mode == 1u8 { return .Dynamic("mixed ?? and || expression") }
-            mode = 2u8
-            let eval_rhs = active && !js_is_truthy(cur)
-            let (rhs, np) = match move eval_log_and(ctx, i + 2, depth + 1, eval_rhs, env, process_env, mut bindings) {
-                .Ok { val, pos } => (val, pos)
-                .Dynamic(r) => return .Dynamic(r)
-                .SyntaxErr(e) => return .SyntaxErr(e)
-            }
-            if eval_rhs { cur = move rhs }
-            pos = np
-        } else {
-            break
-        }
-    }
-    .Ok { val: move cur, pos }
-}
-
-priv fn eval_log_and(
-    ctx: EvalCtx,
-    start: u64,
-    depth: u64,
-    active: bool,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
-    mut bindings: Vec<(str, JsVal)>,
-) -> EvalStep {
-    let (cur, pos) = match move eval_equality(ctx, start, depth, active, env, process_env, mut bindings) {
-        .Ok { val, pos } => (val, pos)
-        .Dynamic(r) => return .Dynamic(r)
-        .SyntaxErr(e) => return .SyntaxErr(e)
-    }
-    let src = ctx.src
-    let n = ctx.len
-    while true {
-        let i = skip_ws_and_comments(src, pos)
-        if i + 1 < n && src.byte(i) == '&' && src.byte(i + 1) == '&' {
-            if ctx.strict_literal { return .Dynamic("logical AND expression") }
-            let eval_rhs = active && js_is_truthy(cur)
-            let (rhs, np) = match move eval_equality(ctx, i + 2, depth + 1, eval_rhs, env, process_env, mut bindings) {
-                .Ok { val, pos } => (val, pos)
-                .Dynamic(r) => return .Dynamic(r)
-                .SyntaxErr(e) => return .SyntaxErr(e)
-            }
-            if eval_rhs { cur = move rhs }
-            pos = np
-        } else {
-            break
-        }
-    }
-    .Ok { val: move cur, pos }
-}
-
-priv fn eval_equality(
-    ctx: EvalCtx,
-    start: u64,
-    depth: u64,
-    active: bool,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
-    mut bindings: Vec<(str, JsVal)>,
-) -> EvalStep {
-    let (cur, pos) = match move eval_additive(ctx, start, depth, active, env, process_env, mut bindings) {
-        .Ok { val, pos } => (val, pos)
-        .Dynamic(r) => return .Dynamic(r)
-        .SyntaxErr(e) => return .SyntaxErr(e)
-    }
-    let src = ctx.src
-    let n = ctx.len
-    while true {
-        let i = skip_ws_and_comments(src, pos)
-        let op: u8 = 0u8 // 1===, 2!==, 3==, 4!=
-        let op_len: u64 = 0
-        if i + 2 < n && src.byte(i) == '=' && src.byte(i + 1) == '=' && src.byte(i + 2) == '=' {
-            op = 1u8
-            op_len = 3
-        } else if i + 2 < n && src.byte(i) == '!' && src.byte(i + 1) == '=' && src.byte(i + 2) == '=' {
-            op = 2u8
-            op_len = 3
-        } else if i + 1 < n && src.byte(i) == '=' && src.byte(i + 1) == '=' {
-            op = 3u8
-            op_len = 2
-        } else if i + 1 < n && src.byte(i) == '!' && src.byte(i + 1) == '=' {
-            op = 4u8
-            op_len = 2
-        } else {
-            break
-        }
-        if ctx.strict_literal { return .Dynamic("equality expression") }
-        let (rhs, np) = match move eval_additive(ctx, i + op_len, depth + 1, active, env, process_env, mut bindings) {
-            .Ok { val, pos } => (val, pos)
-            .Dynamic(r) => return .Dynamic(r)
-            .SyntaxErr(e) => return .SyntaxErr(e)
-        }
-        if active {
-            let strict = op == 1u8 || op == 2u8
-            let negated = op == 2u8 || op == 4u8
-            let .Some(eq) = js_eq(cur, rhs, strict) else {
-                return .Dynamic("unsupported equality coercion")
-            }
-            cur = .Bool(if negated { !eq } else { eq })
-        }
-        pos = np
-    }
-    .Ok { val: move cur, pos }
-}
-
-priv fn eval_additive(
-    ctx: EvalCtx,
-    start: u64,
-    depth: u64,
-    active: bool,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
-    mut bindings: Vec<(str, JsVal)>,
-) -> EvalStep {
-    let (cur, pos) = match move eval_unary(ctx, start, depth, active, env, process_env, mut bindings) {
-        .Ok { val, pos } => (val, pos)
-        .Dynamic(r) => return .Dynamic(r)
-        .SyntaxErr(e) => return .SyntaxErr(e)
-    }
-    let src = ctx.src
-    let n = ctx.len
-    while true {
-        let i = skip_ws_and_comments(src, pos)
-        if i >= n { break }
-        let c = src.byte(i)
-        if (c == '+' || c == '-') && (i + 1 >= n || (src.byte(i + 1) != c && src.byte(i + 1) != '=')) {
-            if ctx.strict_literal { return .Dynamic("binary arithmetic expression") }
-            let (rhs, np) = match move eval_unary(ctx, i + 1, depth + 1, active, env, process_env, mut bindings) {
-                .Ok { val, pos } => (val, pos)
-                .Dynamic(r) => return .Dynamic(r)
-                .SyntaxErr(e) => return .SyntaxErr(e)
-            }
-            if active {
-                let res_opt = if c == '+' { js_add(cur, rhs) } else { js_sub(cur, rhs) }
-                let .Some(nv) = res_opt else {
-                    return .Dynamic("unsupported additive operand types")
-                }
-                cur = move nv
-            }
-            pos = np
-        } else {
-            break
-        }
-    }
-    .Ok { val: move cur, pos }
-}
-
-priv fn eval_unary(
-    ctx: EvalCtx,
-    start: u64,
-    depth: u64,
-    active: bool,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
-    mut bindings: Vec<(str, JsVal)>,
-) -> EvalStep {
-    let src = ctx.src
-    let n = ctx.len
-    let i = skip_ws_and_comments(src, start)
-    if i >= n {
-        return if ctx.strict_literal { .SyntaxErr("unexpected end of input while parsing value") } else { .Dynamic("unexpected end of expression") }
-    }
-    let c = src.byte(i)
-    if c == '!' {
-        if ctx.strict_literal { return .Dynamic("unary NOT expression") }
-        let (val, pos) = match move eval_unary(ctx, i + 1, depth + 1, active, env, process_env, mut bindings) {
-            .Ok { val, pos } => (val, pos)
-            .Dynamic(r) => return .Dynamic(r)
-            .SyntaxErr(e) => return .SyntaxErr(e)
-        }
-        let next_v: JsVal = if active { .Bool(!js_is_truthy(val)) } else { .Undefined }
-        return .Ok { val: move next_v, pos }
-    }
-    if c == '-' {
-        let after_minus = i + 1
-        if after_minus < n && is_digit(src.byte(after_minus)) {
-            match scan_strict_number(src, i) {
-                .Ok((num_s, np)) => return eval_postfix(ctx, .Num(num_s), np, depth, active, env, process_env, mut bindings)
-                .Err((is_dyn, msg)) => {
-                    if is_dyn || !ctx.strict_literal { return .Dynamic(msg) }
-                    return .SyntaxErr(msg)
-                }
-            }
-        }
-        if ctx.strict_literal { return .Dynamic("unary minus on non-literal expression") }
-        let (val, pos) = match move eval_unary(ctx, after_minus, depth + 1, active, env, process_env, mut bindings) {
-            .Ok { val, pos } => (val, pos)
-            .Dynamic(r) => return .Dynamic(r)
-            .SyntaxErr(e) => return .SyntaxErr(e)
-        }
-        if !active { return .Ok { val: .Undefined, pos } }
-        let .Some(neg_v) = js_negate(val) else {
-            return .Dynamic("unary minus on non-numeric value")
-        }
-        return .Ok { val: move neg_v, pos }
-    }
-    if c == '+' {
-        if ctx.strict_literal { return .Dynamic("unary plus expression") }
-        let (val, pos) = match move eval_unary(ctx, i + 1, depth + 1, active, env, process_env, mut bindings) {
-            .Ok { val, pos } => (val, pos)
-            .Dynamic(r) => return .Dynamic(r)
-            .SyntaxErr(e) => return .SyntaxErr(e)
-        }
-        if !active { return .Ok { val: .Undefined, pos } }
-        match move val {
-            .Num(num_s) => return .Ok { val: .Num(num_s.clone()), pos }
-            .Str(s) if ns.core.is_strict_json_number(s.trim()) => return .Ok { val: .Num(s.trim()), pos }
-            _ => return .Dynamic("unary plus on non-numeric value")
-        }
-    }
-    let (val, pos) = match move eval_primary(ctx, i, depth, active, env, process_env, mut bindings) {
-        .Ok { val, pos } => (val, pos)
-        .Dynamic(r) => return .Dynamic(r)
-        .SyntaxErr(e) => return .SyntaxErr(e)
-    }
-    eval_postfix(ctx, move val, pos, depth, active, env, process_env, mut bindings)
-}
-
-priv fn skip_call_args_inactive(
-    ctx: EvalCtx,
-    open_paren: u64,
-    depth: u64,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
-    mut bindings: Vec<(str, JsVal)>,
-) -> EvalStep {
-    let src = ctx.src
-    let n = ctx.len
-    let i = skip_ws_and_comments(src, open_paren + 1)
-    while i < n {
-        if src.byte(i) == ')' {
-            return .Ok { val: .Undefined, pos: i + 1 }
-        }
-        if src.byte(i) == '.' && i + 2 < n && src.byte(i + 1) == '.' && src.byte(i + 2) == '.' {
-            i = skip_ws_and_comments(src, i + 3)
-        }
-        let step = eval_expr(ctx, i, depth + 1, false, env, process_env, mut bindings)
-        let .Ok { pos: np, .. } = step else { return step }
-        i = skip_ws_and_comments(src, np)
-        if i < n && src.byte(i) == ',' {
-            i = skip_ws_and_comments(src, i + 1)
-        } else if i < n && src.byte(i) == ')' {
-            // next iteration closes
-        } else {
-            return .Dynamic("unsupported call argument list")
-        }
-    }
-    .Dynamic("unterminated call argument list")
-}
-
-priv fn is_postfix_expr_operator(b: u8) -> bool {
-    b == '+' || b == '-' || b == '*' || b == '/' || b == '%'
-        || b == '?' || b == '|' || b == '&' || b == '^'
-        || b == '=' || b == '!' || b == '<' || b == '>'
-        || b == '.' || b == '(' || b == '['
-}
-
-priv fn eval_postfix(
-    ctx: EvalCtx,
-    move initial: JsVal,
-    start_pos: u64,
-    depth: u64,
-    active: bool,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
-    mut bindings: Vec<(str, JsVal)>,
-) -> EvalStep {
-    let src = ctx.src
-    let n = ctx.len
-    let cur = move initial
-    let pos = start_pos
-    while true {
-        let i = skip_ws_and_comments(src, pos)
-        if i >= n { break }
-        if ctx.strict_literal {
-            if is_postfix_expr_operator(src.byte(i)) {
-                return .Dynamic("binary, ternary, or member expression after literal")
-            }
-            if match_word(src, i, "in") || match_word(src, i, "instanceof") || match_word(src, i, "as") || match_word(src, i, "satisfies") {
-                return .Dynamic("operator or assertion expression after literal")
-            }
-            break
-        }
-        let c = src.byte(i)
-        if c == '.' && !(i + 2 < n && src.byte(i + 1) == '.' && src.byte(i + 2) == '.') {
-            let p = skip_ws_and_comments(src, i + 1)
-            if p >= n || !is_ident_start(src.byte(p)) {
-                return .Dynamic("invalid member access")
-            }
-            let (prop, np) = read_ident(src, p)
-            if active {
-                match lookup_prop(cur, prop, false, env, process_env) {
-                    .Ok(next_v) => cur = next_v
-                    .Err(r) => {
-                        // Allow short-circuited/inactive calls only; active member call hits '(' below.
-                        return .Dynamic(r)
-                    }
-                }
-            }
-            pos = np
-        } else if c == '?' && i + 1 < n && src.byte(i + 1) == '.' {
-            let p = skip_ws_and_comments(src, i + 2)
-            if p < n && src.byte(p) == '[' {
-                let key_step = eval_expr(ctx, p + 1, depth + 1, active, env, process_env, mut bindings)
-                let .Ok { val: key_v, pos: kp } = key_step else { return key_step }
-                let close_b = skip_ws_and_comments(src, kp)
-                if close_b >= n || src.byte(close_b) != ']' {
-                    return .Dynamic("unterminated optional bracket access")
-                }
-                if active {
-                    if (cur is .Null) || (cur is .Undefined) {
-                        cur = .Undefined
-                    } else {
-                        let .Some(ks) = js_to_str(key_v) else { return .Dynamic("non-string bracket key") }
-                        match lookup_prop(cur, ks, true, env, process_env) {
-                            .Ok(next_v) => cur = next_v
-                            .Err(r) => return .Dynamic(r)
-                        }
-                    }
-                }
-                pos = close_b + 1
-            } else if p < n && is_ident_start(src.byte(p)) {
-                let (prop, np) = read_ident(src, p)
-                if active {
-                    match lookup_prop(cur, prop, true, env, process_env) {
-                        .Ok(next_v) => cur = next_v
-                        .Err(r) => return .Dynamic(r)
-                    }
-                }
-                pos = np
-            } else {
-                return .Dynamic("optional call or invalid optional chaining")
-            }
-        } else if c == '[' {
-            let key_step = eval_expr(ctx, i + 1, depth + 1, active, env, process_env, mut bindings)
-            let .Ok { val: key_v, pos: kp } = key_step else { return key_step }
-            let close_b = skip_ws_and_comments(src, kp)
-            if close_b >= n || src.byte(close_b) != ']' {
-                return .Dynamic("unterminated bracket access")
-            }
-            if active {
-                let .Some(ks) = js_to_str(key_v) else { return .Dynamic("non-string bracket key") }
-                match lookup_prop(cur, ks, false, env, process_env) {
-                    .Ok(next_v) => cur = next_v
-                    .Err(r) => return .Dynamic(r)
-                }
-            }
-            pos = close_b + 1
-        } else if match_word(src, i, "as") || match_word(src, i, "satisfies") {
-            let kw_len: u64 = if match_word(src, i, "as") { 2 } else { 9 }
-            let .Some(after_ty) = skip_ts_type_annotation(src, i + kw_len) else {
-                return .Dynamic("complex TypeScript type assertion")
-            }
-            pos = after_ty
-        } else if c == '(' {
-            if active {
-                return .Dynamic("unsupported function or method call")
-            }
-            let skip_step = skip_call_args_inactive(ctx, i, depth, env, process_env, mut bindings)
-            let .Ok { pos: np, .. } = skip_step else { return skip_step }
-            cur = .Undefined
-            pos = np
-        } else if c == '*' || c == '/' || c == '%' || c == '^' || c == '<' || c == '>' || match_word(src, i, "in") || match_word(src, i, "instanceof") {
-            return .Dynamic("unsupported binary operator")
-        } else {
-            break
-        }
-    }
-    .Ok { val: cur, pos }
-}
-
-priv fn eval_template_literal(
-    ctx: EvalCtx,
-    start: u64,
-    depth: u64,
-    active: bool,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
-    mut bindings: Vec<(str, JsVal)>,
-) -> EvalStep {
-    let src = ctx.src
-    let n = ctx.len
-    let out = std.bytes.Bytes.new()
-    let i = start + 1
-    while i < n {
-        let c = src.byte(i)
-        if c == '$' && i + 1 < n && src.byte(i + 1) == '{' {
-            if ctx.strict_literal {
-                return .Dynamic("template string interpolation")
-            }
-            let inner = eval_expr(ctx, i + 2, depth + 1, active, env, process_env, mut bindings)
-            let .Ok { val: iv, pos: ip } = inner else { return inner }
-            let close_pos = skip_ws_and_comments(src, ip)
-            if close_pos >= n || src.byte(close_pos) != '}' {
-                return .Dynamic("unterminated template interpolation")
-            }
-            if active {
-                let .Some(s) = js_to_str(iv) else {
-                    return .Dynamic("non-primitive value in template interpolation")
-                }
-                out.push_str(s)
-            }
-            i = close_pos + 1
-        } else if c == '\\' {
-            match decode_js_escape(src, i, mut out) {
-                .Ok(np) => i = np
-                .Err(e) => return if ctx.strict_literal { .SyntaxErr(e) } else { .Dynamic(e) }
-            }
-        } else if c == '`' {
-            let s = out.to_str() ?? ""
-            return .Ok { val: .Str(s), pos: i + 1 }
-        } else {
-            out.push_byte(c)
-            i += 1
-        }
-    }
-    if ctx.strict_literal { .SyntaxErr("unterminated template literal") } else { .Dynamic("unterminated template literal") }
-}
-
-priv fn eval_array(
-    ctx: EvalCtx,
-    start: u64,
-    depth: u64,
-    active: bool,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
-    mut bindings: Vec<(str, JsVal)>,
-) -> EvalStep {
-    let src = ctx.src
-    let n = ctx.len
-    let items: Vec<JsVal> = []
-    let i = skip_ws_and_comments(src, start + 1)
-    while i < n {
-        if src.byte(i) == ']' {
-            return .Ok { val: .Arr(move items), pos: i + 1 }
-        }
-        if src.byte(i) == ',' {
-            return .Dynamic("sparse array elision")
-        }
-        let is_spread = src.byte(i) == '.' && i + 2 < n && src.byte(i + 1) == '.' && src.byte(i + 2) == '.'
-        if is_spread {
-            if ctx.strict_literal { return .Dynamic("array spread expression") }
-            i = skip_ws_and_comments(src, i + 3)
-        }
-        let (ev, np) = match move eval_expr(ctx, i, depth + 1, active, env, process_env, mut bindings) {
-            .Ok { val, pos } => (val, pos)
-            .Dynamic(r) => return .Dynamic(r)
-            .SyntaxErr(e) => return .SyntaxErr(e)
-        }
-        if active {
-            if is_spread {
-                match ev {
-                    .Arr(spread_items) => {
-                        for sx in spread_items {
-                            items.push(clone_js_val(sx))
-                        }
-                    }
-                    _ => return .Dynamic("spread of non-array value")
-                }
-            } else {
-                items.push(move ev)
-            }
-        }
-        i = skip_ws_and_comments(src, np)
-        if i < n && src.byte(i) == ',' {
-            i = skip_ws_and_comments(src, i + 1)
-        } else if i < n && src.byte(i) == ']' {
-            // next iteration closes
-        } else {
-            return if ctx.strict_literal { .SyntaxErr("expected ',' or ']' in array") } else { .Dynamic("expected ',' or ']' in array") }
-        }
-    }
-    if ctx.strict_literal { .SyntaxErr("unterminated array") } else { .Dynamic("unterminated array") }
-}
-
-priv fn eval_object(
-    ctx: EvalCtx,
-    start: u64,
-    depth: u64,
-    active: bool,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
-    mut bindings: Vec<(str, JsVal)>,
-) -> EvalStep {
-    let src = ctx.src
-    let n = ctx.len
-    let out: std.OrderedMap<str, JsVal> = std.OrderedMap.new()
-    let i = skip_ws_and_comments(src, start + 1)
-    while i < n {
-        if src.byte(i) == '}' {
-            return .Ok { val: .Obj(move out), pos: i + 1 }
-        }
-        if src.byte(i) == '.' && i + 2 < n && src.byte(i + 1) == '.' && src.byte(i + 2) == '.' {
-            if ctx.strict_literal { return .Dynamic("object spread expression") }
-            let sp_step = eval_expr(ctx, i + 3, depth + 1, active, env, process_env, mut bindings)
-            let .Ok { val: sv, pos: np } = sp_step else { return sp_step }
-            if active {
-                match sv {
-                    .Null | .Undefined => {}
-                    .Obj(sm) => {
-                        for idx in 0..sm.len() {
-                            if sm.key_view_at(idx) is .Some(kv) && sm.value_view_at(idx) is .Some(vv) {
-                                out.insert(kv.to_owned(), clone_js_val(vv))
-                            }
-                        }
-                    }
-                    .EnvParam => {
-                        let em = env_to_js_obj(env)
-                        for idx in 0..em.len() {
-                            if em.key_view_at(idx) is .Some(kv) && em.value_view_at(idx) is .Some(vv) {
-                                out.insert(kv.to_owned(), clone_js_val(vv))
-                            }
-                        }
-                    }
-                    _ => return .Dynamic("spread of non-object value")
-                }
-            }
-            i = skip_ws_and_comments(src, np)
-            if i < n && src.byte(i) == ',' {
-                i = skip_ws_and_comments(src, i + 1)
-            } else if i < n && src.byte(i) == '}' {
-                // next iteration closes
-            } else {
-                return .Dynamic("expected ',' or '}' after object spread")
-            }
-            continue
-        }
-
-        let c = src.byte(i)
-        let key_str = ""
-        let key_is_ident = false
-        if c == '[' {
-            if ctx.strict_literal { return .Dynamic("computed property key") }
-            let k_step = eval_expr(ctx, i + 1, depth + 1, active, env, process_env, mut bindings)
-            let .Ok { val: kv, pos: kp } = k_step else { return k_step }
-            let close_b = skip_ws_and_comments(src, kp)
-            if close_b >= n || src.byte(close_b) != ']' {
-                return .Dynamic("unterminated computed property key")
-            }
-            if active {
-                let .Some(ks) = js_to_str(kv) else { return .Dynamic("non-string computed property key") }
-                key_str = ks
-            }
-            i = skip_ws_and_comments(src, close_b + 1)
-        } else if c == '\'' || c == '"' {
-            match decode_quoted_string(src, i) {
-                .Ok((ks, np)) => {
-                    key_str = ks
-                    i = skip_ws_and_comments(src, np)
-                }
-                .Err(e) => return if ctx.strict_literal { .SyntaxErr(e) } else { .Dynamic(e) }
-            }
-        } else if c == '`' {
-            let tpl = eval_template_literal(ctx, i, depth + 1, active, env, process_env, mut bindings)
-            let .Ok { val: kv, pos: np } = tpl else { return tpl }
-            if active {
-                let .Some(ks) = js_to_str(kv) else { return .Dynamic("non-string template key") }
-                key_str = ks
-            }
-            i = skip_ws_and_comments(src, np)
-        } else if is_ident_start(c) {
-            let (ks, np) = read_ident(src, i)
-            key_str = ks
-            key_is_ident = true
-            i = skip_ws_and_comments(src, np)
-        } else if is_digit(c) {
-            let j = i + 1
-            while j < n && is_digit(src.byte(j)) { j += 1 }
-            let kv: view str = src[i..j]
-            key_str = kv.to_owned()
-            i = skip_ws_and_comments(src, j)
-        } else {
-            return if ctx.strict_literal { .SyntaxErr("expected property key in object literal at byte $i") } else { .Dynamic("unexpected token in object literal") }
-        }
-
-        if i >= n || src.byte(i) != ':' {
-            if ctx.strict_literal || !key_is_ident || (i < n && src.byte(i) != ',' && src.byte(i) != '}') {
-                return .Dynamic("shorthand property or method in object literal")
-            }
-            if active {
-                let sv: JsVal = match lookup_binding(bindings, key_str) {
-                    .Some(bv) => bv
-                    .None => {
-                        if key_str == "process" && !ctx.runtime_imports.contains("process") {
-                            .ProcessObj
-                        } else {
-                            return .Dynamic("unknown shorthand identifier '$key_str'")
-                        }
-                    }
-                }
-                out.insert(move key_str, move sv)
-            }
-            if i < n && src.byte(i) == ',' {
-                i = skip_ws_and_comments(src, i + 1)
-            }
-            continue
-        }
-
-        let (vv, np) = match move eval_expr(ctx, i + 1, depth + 1, active, env, process_env, mut bindings) {
-            .Ok { val, pos } => (val, pos)
-            .Dynamic(r) => return .Dynamic(r)
-            .SyntaxErr(e) => return .SyntaxErr(e)
-        }
-        if active {
-            out.insert(move key_str, move vv)
-        }
-        i = skip_ws_and_comments(src, np)
-        if i < n && src.byte(i) == ',' {
-            i = skip_ws_and_comments(src, i + 1)
-        } else if i < n && src.byte(i) == '}' {
-            // next iteration closes
-        } else {
-            return if ctx.strict_literal { .SyntaxErr("expected ',' or '}' in object literal") } else { .Dynamic("expected ',' or '}' in object literal") }
-        }
-    }
-    if ctx.strict_literal { .SyntaxErr("unterminated object literal") } else { .Dynamic("unterminated object literal") }
-}
-
-priv fn eval_merge_config_call(
-    ctx: EvalCtx,
-    open_paren: u64,
-    depth: u64,
-    active: bool,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
-    mut bindings: Vec<(str, JsVal)>,
-) -> EvalStep {
-    let src = ctx.src
-    let n = ctx.len
-    let i = skip_ws_and_comments(src, open_paren + 1)
-    let acc: Option<JsVal> = .None
-    while i < n {
-        if src.byte(i) == ')' {
-            if !active { return .Ok { val: .Undefined, pos: i + 1 } }
-            let .Some(final_v) = acc else {
-                return .Dynamic("mergeConfig called with zero arguments")
-            }
-            return .Ok { val: final_v, pos: i + 1 }
-        }
-        let (av, np) = match move eval_expr(ctx, i, depth + 1, active, env, process_env, mut bindings) {
-            .Ok { val, pos } => (val, pos)
-            .Dynamic(r) => return .Dynamic(r)
-            .SyntaxErr(e) => return .SyntaxErr(e)
-        }
-        if active {
-            acc = match move acc {
-                .None => .Some(move av)
-                .Some(prev) => .Some(merge_js_vals(prev, av))
-            }
-        }
-        i = skip_ws_and_comments(src, np)
-        if i < n && src.byte(i) == ',' {
-            i = skip_ws_and_comments(src, i + 1)
-        } else if i < n && src.byte(i) == ')' {
-            // next iteration closes
-        } else {
-            return .Dynamic("expected ',' or ')' in mergeConfig call")
-        }
-    }
-    .Dynamic("unterminated mergeConfig call")
-}
-
-priv fn eval_define_config_call(
-    ctx: EvalCtx,
-    open_paren: u64,
-    depth: u64,
-    active: bool,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
-    mut bindings: Vec<(str, JsVal)>,
-) -> EvalStep {
-    let src = ctx.src
-    let n = ctx.len
-    let inner = skip_ws_and_comments(src, open_paren + 1)
-    if inner >= n { return .Dynamic("unterminated defineConfig call") }
-
-    let res_val: JsVal = .Undefined
-    let after_arg = inner
-    if try_match_arrow_header(src, inner) is .Some(hdr) {
-        if !active {
-            let saved = bindings.len()
-            let skip_step = eval_arrow_body(ctx, hdr.body_start, depth + 1, env, process_env, mut bindings)
-            bindings.truncate(saved)
-            let .Ok { pos: np, .. } = skip_step else { return skip_step }
-            after_arg = skip_ws_and_comments(src, np)
-        } else {
-            let saved = bindings.len()
-            if bind_arrow_params(ctx, hdr, .EnvParam, depth + 1, env, process_env, mut bindings) is .Err(r) {
-                bindings.truncate(saved)
-                return .Dynamic(r)
-            }
-            let (bv, np) = match move eval_arrow_body(ctx, hdr.body_start, depth + 1, env, process_env, mut bindings) {
-                .Ok { val, pos } => {
-                    bindings.truncate(saved)
-                    (val, pos)
-                }
-                .Dynamic(r) => {
-                    bindings.truncate(saved)
-                    return .Dynamic(r)
-                }
-                .SyntaxErr(e) => {
-                    bindings.truncate(saved)
-                    return .SyntaxErr(e)
-                }
-            }
-            res_val = move bv
-            after_arg = skip_ws_and_comments(src, np)
-        }
-    } else {
-        let (av, np) = match move eval_expr(ctx, inner, depth + 1, active, env, process_env, mut bindings) {
-            .Ok { val, pos } => (val, pos)
-            .Dynamic(r) => return .Dynamic(r)
-            .SyntaxErr(e) => return .SyntaxErr(e)
-        }
-        res_val = move av
-        after_arg = skip_ws_and_comments(src, np)
-    }
-
-    if after_arg < n && src.byte(after_arg) == ',' {
-        after_arg = skip_ws_and_comments(src, after_arg + 1)
-    }
-    if after_arg >= n || src.byte(after_arg) != ')' {
-        return .Dynamic("unexpected tokens inside defineConfig(...) call")
-    }
-    .Ok { val: move res_val, pos: after_arg + 1 }
-}
-
-priv fn eval_primary(
-    ctx: EvalCtx,
-    start: u64,
-    depth: u64,
-    active: bool,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
-    mut bindings: Vec<(str, JsVal)>,
-) -> EvalStep {
-    let src = ctx.src
-    let n = ctx.len
-    let i = skip_ws_and_comments(src, start)
-    if i >= n {
-        return if ctx.strict_literal { .SyntaxErr("unexpected end of input while parsing value") } else { .Dynamic("unexpected end of expression") }
-    }
-    let c = src.byte(i)
-    if c == '{' {
-        return eval_object(ctx, i, depth + 1, active, env, process_env, mut bindings)
-    }
-    if c == '[' {
-        return eval_array(ctx, i, depth + 1, active, env, process_env, mut bindings)
-    }
-    if c == '"' || c == '\'' {
-        match decode_quoted_string(src, i) {
-            .Ok((s, np)) => return .Ok { val: .Str(s), pos: np }
-            .Err(e) => return if ctx.strict_literal { .SyntaxErr(e) } else { .Dynamic(e) }
-        }
-    }
-    if c == '`' {
-        return eval_template_literal(ctx, i, depth + 1, active, env, process_env, mut bindings)
-    }
-    if is_digit(c) {
-        match scan_strict_number(src, i) {
-            .Ok((num_s, np)) => return .Ok { val: .Num(num_s), pos: np }
-            .Err((is_dyn, msg)) => {
-                if is_dyn || !ctx.strict_literal { return .Dynamic(msg) }
-                return .SyntaxErr(msg)
-            }
-        }
-    }
-    if c == '(' {
-        if ctx.strict_literal { return .Dynamic("parenthesized expression") }
-        let (val, ip) = match move eval_expr(ctx, i + 1, depth + 1, active, env, process_env, mut bindings) {
-            .Ok { val, pos } => (val, pos)
-            .Dynamic(r) => return .Dynamic(r)
-            .SyntaxErr(e) => return .SyntaxErr(e)
-        }
-        let close_p = skip_ws_and_comments(src, ip)
-        if close_p >= n || src.byte(close_p) != ')' {
-            return .Dynamic("unterminated parenthesized expression")
-        }
-        return .Ok { val: move val, pos: close_p + 1 }
-    }
-    if match_word(src, i, "true") {
-        return .Ok { val: .Bool(true), pos: i + 4 }
-    }
-    if match_word(src, i, "false") {
-        return .Ok { val: .Bool(false), pos: i + 5 }
-    }
-    if match_word(src, i, "null") {
-        return .Ok { val: .Null, pos: i + 4 }
-    }
-    if match_word(src, i, "undefined") {
-        let v: JsVal = if ctx.strict_literal { .Null } else { .Undefined }
-        return .Ok { val: v, pos: i + 9 }
-    }
-    if ctx.strict_literal {
-        return .Dynamic("non-literal JS/TS expression at byte $i")
-    }
-    if is_ident_start(c) {
-        let (ident, np) = read_ident(src, i)
-        if ident == "new" || ident == "async" || ident == "await" || ident == "function" || ident == "class" || ident == "typeof" || ident == "void" || ident == "delete" || ident == "yield" {
-            return .Dynamic("unsupported keyword '$ident'")
-        }
-        let after = skip_ws_and_comments(src, np)
-        if after < n && src.byte(after) == '(' {
-            if !active {
-                return skip_call_args_inactive(ctx, after, depth, env, process_env, mut bindings)
-            }
-            if ident == "defineConfig" && !ctx.runtime_imports.contains("defineConfig") && lookup_binding(bindings, "defineConfig").is_none() {
-                return eval_define_config_call(ctx, after, depth + 1, active, env, process_env, mut bindings)
-            }
-            if ident == "mergeConfig" && !ctx.runtime_imports.contains("mergeConfig") && lookup_binding(bindings, "mergeConfig").is_none() {
-                return eval_merge_config_call(ctx, after, depth + 1, active, env, process_env, mut bindings)
-            }
-            return .Dynamic("unsupported function call '$ident(...)'")
-        }
-        if !active {
-            return .Ok { val: .Undefined, pos: np }
-        }
-        if lookup_binding(bindings, ident) is .Some(bv) {
-            return .Ok { val: bv, pos: np }
-        }
-        if ident == "process" && !ctx.runtime_imports.contains("process") {
-            return .Ok { val: .ProcessObj, pos: np }
-        }
-        return .Dynamic("unknown identifier '$ident'")
-    }
-    .Dynamic("non-literal JS/TS expression at byte $i")
-}
-
-// =========================================================================
-// Top-Level Program Evaluator & Strict Root Locator
-// =========================================================================
-
-priv fn eval_root_export_expr(
-    ctx: EvalCtx,
-    start: u64,
-    env: ConfigEnv,
-    process_env: Map<str, str>,
-    mut bindings: Vec<(str, JsVal)>,
-) -> EvalStep {
+priv fn eval_root_export_expr(ctx: EvalCtx, start: u64, mut bindings: Vec<(str, JsVal)>) -> EvalStep {
     let i = skip_ws_and_comments(ctx.src, start)
     if try_match_arrow_header(ctx.src, i) is .Some(hdr) {
         let saved = bindings.len()
-        if bind_arrow_params(ctx, hdr, .EnvParam, 0, env, process_env, mut bindings) is .Err(r) {
+        if bind_arrow_params(ctx, hdr, .EnvParam, 0, mut bindings) is .Err(r) {
             bindings.truncate(saved)
             return .Dynamic(r)
         }
-        let (val, pos) = match move eval_arrow_body(ctx, hdr.body_start, 1, env, process_env, mut bindings) {
+        let (val, pos) = match move eval_arrow_body(ctx, hdr.body_start, 1, mut bindings) {
             .Ok { val, pos } => {
                 bindings.truncate(saved)
                 (val, pos)
             }
-            .Dynamic(r) => {
+            other => {
                 bindings.truncate(saved)
-                return .Dynamic(r)
-            }
-            .SyntaxErr(e) => {
-                bindings.truncate(saved)
-                return .SyntaxErr(e)
+                return other
             }
         }
-        return eval_postfix(ctx, move val, pos, 0, true, env, process_env, mut bindings)
+        return eval_postfix(ctx, move val, pos, 0, true, mut bindings)
     }
-    eval_expr(ctx, i, 0, true, env, process_env, mut bindings)
+    eval_expr(ctx, i, 0, true, mut bindings)
+}
+
+priv fn finish_root_export(src: str, move step: EvalStep) -> Result<JsVal, Result<str, str>> {
+    match move step {
+        .Ok { val, pos } => {
+            let tail = skip_semis(src, pos)
+            if tail < src.len() {
+                .Err(.Ok("trailing statements or tokens after config object at byte $tail"))
+            } else {
+                .Ok(move val)
+            }
+        }
+        .Dynamic(r) => .Err(.Ok(r))
+        .SyntaxErr(e) => .Err(.Err(e))
+    }
 }
 
 priv fn eval_config_source(
@@ -2473,142 +337,88 @@ priv fn eval_config_source(
     env: ConfigEnv,
     process_env: Map<str, str>,
 ) -> TranscodeResult fails { ns.core.error.CliError } {
-    let n = source.len()
-    let i: u64 = 0
-    if n >= 3 && source.byte(0) == 239u8 && source.byte(1) == 187u8 && source.byte(2) == 191u8 {
-        i = 3
-    }
-    i = skip_ws_and_comments(source, i)
+    let clean = ns.core.strip_utf8_bom(source)
+    let n = clean.len()
+    let i = skip_ws_and_comments(clean, 0)
     if i >= n {
         fail ns.core.error.config_invalid("config", "empty configuration file")
     }
 
-    let runtime_imports: Set<str> = Set.new()
     let bindings: Vec<(str, JsVal)> = []
     let ctx = EvalCtx {
-        src: source.clone(),
+        src: clean.clone(),
         len: n,
         strict_literal: false,
-        runtime_imports,
+        runtime_imports: Set.new(),
+        env: env.clone(),
+        process_env: process_env.clone(),
     }
 
     let root_val: Option<JsVal> = .None
     while i < n {
-        i = skip_ws_and_comments(source, i)
+        i = skip_ws_and_comments(clean, i)
         if i >= n { break }
-        if source.byte(i) == ';' {
-            i += 1
-            continue
-        }
-        if match_word(source, i, "import") {
-            match process_import_stmt(source, i, mut ctx.runtime_imports) {
+        if clean.byte(i) == ';' { i += 1; continue }
+        if match_word(clean, i, "import") {
+            match process_import_stmt(clean, i, mut ctx.runtime_imports) {
                 .Ok(np) => i = np
                 .Err(r) => return .Dynamic(r)
             }
-        } else if match_word(source, i, "type") {
-            let .Some(np) = skip_type_alias_decl(source, i) else {
-                return .Dynamic("complex top-level type alias")
-            }
+        } else if match_word(clean, i, "type") {
+            let .Some(np) = skip_type_alias_decl(clean, i) else { return .Dynamic("complex top-level type alias") }
             i = np
-        } else if match_word(source, i, "interface") {
-            let .Some(np) = skip_interface_decl(source, i) else {
-                return .Dynamic("complex top-level interface")
-            }
+        } else if match_word(clean, i, "interface") {
+            let .Some(np) = skip_interface_decl(clean, i) else { return .Dynamic("complex top-level interface") }
             i = np
-        } else if match_word(source, i, "const") {
-            match eval_const_stmt(ctx, i, 0, env, process_env, mut bindings) {
+        } else if match_word(clean, i, "const") {
+            match eval_const_stmt(ctx, i, 0, mut bindings) {
                 .Ok(np) => i = np
                 .Err(r) => return .Dynamic(r)
             }
-        } else if match_word(source, i, "export") {
-            let after_exp = skip_ws_and_comments(source, i + 6)
-            if match_word(source, after_exp, "type") {
-                let .Some(np) = skip_type_alias_decl(source, after_exp) else {
-                    return .Dynamic("complex exported type alias")
-                }
+        } else if match_word(clean, i, "export") {
+            let after_exp = skip_ws_and_comments(clean, i + 6)
+            if match_word(clean, after_exp, "type") {
+                let .Some(np) = skip_type_alias_decl(clean, after_exp) else { return .Dynamic("complex exported type alias") }
                 i = np
-            } else if match_word(source, after_exp, "interface") {
-                let .Some(np) = skip_interface_decl(source, after_exp) else {
-                    return .Dynamic("complex exported interface")
-                }
+            } else if match_word(clean, after_exp, "interface") {
+                let .Some(np) = skip_interface_decl(clean, after_exp) else { return .Dynamic("complex exported interface") }
                 i = np
-            } else if match_word(source, after_exp, "default") {
-                match move eval_root_export_expr(ctx, after_exp + 7, env, process_env, mut bindings) {
-                    .Ok { val, pos } => {
-                        root_val = .Some(move val)
-                        i = skip_ws_and_comments(source, pos)
-                        while i < n && source.byte(i) == ';' {
-                            i = skip_ws_and_comments(source, i + 1)
-                        }
-                        if i < n {
-                            return .Dynamic("trailing statements or tokens after config object at byte $i")
-                        }
-                        break
-                    }
-                    .Dynamic(r) => return .Dynamic(r)
-                    .SyntaxErr(e) => fail ns.core.error.config_invalid("config", e)
+            } else if match_word(clean, after_exp, "default") {
+                match finish_root_export(clean, move eval_root_export_expr(ctx, after_exp + 7, mut bindings)) {
+                    .Ok(val) => { root_val = .Some(move val); break }
+                    .Err(.Ok(r)) => return .Dynamic(r)
+                    .Err(.Err(e)) => fail ns.core.error.config_invalid("config", e)
                 }
             } else {
                 return .Dynamic("named export instead of default export")
             }
-        } else if match_word(source, i, "module") {
-            let after_mod = skip_ws_and_comments(source, i + 6)
-            if after_mod < n && source.byte(after_mod) == '.' {
-                let after_dot = skip_ws_and_comments(source, after_mod + 1)
-                if match_word(source, after_dot, "exports") {
-                    let after_exp = skip_ws_and_comments(source, after_dot + 7)
-                    if after_exp < n && source.byte(after_exp) == '=' {
-                        match move eval_root_export_expr(ctx, after_exp + 1, env, process_env, mut bindings) {
-                            .Ok { val, pos } => {
-                                root_val = .Some(move val)
-                                i = skip_ws_and_comments(source, pos)
-                                while i < n && source.byte(i) == ';' {
-                                    i = skip_ws_and_comments(source, i + 1)
-                                }
-                                if i < n {
-                                    return .Dynamic("trailing statements or tokens after config object at byte $i")
-                                }
-                                break
-                            }
-                            .Dynamic(r) => return .Dynamic(r)
-                            .SyntaxErr(e) => fail ns.core.error.config_invalid("config", e)
-                        }
-                    }
-                }
+        } else if match_word(clean, i, "module") {
+            let .Some(after_eq) = skip_module_exports_assign(clean, i) else {
+                return .Dynamic("unsupported module statement")
             }
-            return .Dynamic("unsupported module statement")
-        } else if source.byte(i) == '{' {
-            match move eval_object(ctx, i, 0, true, env, process_env, mut bindings) {
-                .Ok { val, pos } => {
-                    let (final_v, fp) = match move eval_postfix(ctx, move val, pos, 0, true, env, process_env, mut bindings) {
-                        .Ok { val: fv, pos: fpos } => (fv, fpos)
-                        .Dynamic(r) => return .Dynamic(r)
-                        .SyntaxErr(e) => fail ns.core.error.config_invalid("config", e)
-                    }
-                    root_val = .Some(move final_v)
-                    i = skip_ws_and_comments(source, fp)
-                    while i < n && source.byte(i) == ';' {
-                        i = skip_ws_and_comments(source, i + 1)
-                    }
-                    if i < n {
-                        return .Dynamic("trailing statements or tokens after config object at byte $i")
-                    }
-                    break
-                }
-                .Dynamic(r) => return .Dynamic(r)
-                .SyntaxErr(e) => fail ns.core.error.config_invalid("config", e)
+            match finish_root_export(clean, move eval_root_export_expr(ctx, after_eq, mut bindings)) {
+                .Ok(val) => { root_val = .Some(move val); break }
+                .Err(.Ok(r)) => return .Dynamic(r)
+                .Err(.Err(e)) => fail ns.core.error.config_invalid("config", e)
+            }
+        } else if clean.byte(i) == '{' {
+            let obj_step = eval_object(ctx, i, 0, true, mut bindings)
+            let post_step = match move obj_step {
+                .Ok { val, pos } => eval_postfix(ctx, move val, pos, 0, true, mut bindings)
+                other => other
+            }
+            match finish_root_export(clean, move post_step) {
+                .Ok(val) => { root_val = .Some(move val); break }
+                .Err(.Ok(r)) => return .Dynamic(r)
+                .Err(.Err(e)) => fail ns.core.error.config_invalid("config", e)
             }
         } else {
             return .Dynamic("unsupported top-level statement at byte $i")
         }
     }
 
-    let .Some(rv) = root_val else {
-        return .Dynamic("config file does not contain a default export")
-    }
-    if !(rv is .Obj(_)) {
-        return .Dynamic("resolved config export is not an object")
-    }
+    let .Some(rv) = root_val else { return .Dynamic("config file does not contain a default export") }
+    if !(rv is .Obj(_)) { return .Dynamic("resolved config export is not an object") }
     let out = std.bytes.Bytes.new()
     match encode_js_val(rv, mut out) {
         .Ok(()) => {
@@ -2620,127 +430,6 @@ priv fn eval_config_source(
             .Json(json_str)
         }
         .Err(r) => .Dynamic(r)
-    }
-}
-
-/// Locates the root exported object literal `{` using the full TS/JS lexer (skipping BOM,
-/// comments, `import ...` statements, `export default` / `module.exports =`, and `defineConfig(`).
-priv fn locate_root_object(source: str) -> RootObjectLocate fails { ns.core.error.CliError } {
-    let n = source.len()
-    let i: u64 = 0
-    if n >= 3 && source.byte(0) == 239u8 && source.byte(1) == 187u8 && source.byte(2) == 191u8 {
-        i = 3
-    }
-
-    i = skip_imports(source, i)
-    if i >= n {
-        fail ns.core.error.config_invalid("config", "empty configuration file")
-    }
-
-    if match_word(source, i, "import") || match_word(source, i, "const") || match_word(source, i, "let") || match_word(source, i, "var") || match_word(source, i, "function") || match_word(source, i, "type") || match_word(source, i, "interface") {
-        return .Dynamic("module-level variable, type, or function declarations")
-    }
-
-    if match_word(source, i, "export") {
-        i = skip_ws_and_comments(source, i + 6)
-        if !match_word(source, i, "default") {
-            return .Dynamic("named export instead of default export")
-        }
-        i = skip_ws_and_comments(source, i + 7)
-    } else if match_word(source, i, "module") {
-        let after_mod = skip_ws_and_comments(source, i + 6)
-        if after_mod < n && source.byte(after_mod) == '.' {
-            let after_dot = skip_ws_and_comments(source, after_mod + 1)
-            if match_word(source, after_dot, "exports") {
-                let after_exp = skip_ws_and_comments(source, after_dot + 7)
-                if after_exp < n && source.byte(after_exp) == '=' {
-                    i = skip_ws_and_comments(source, after_exp + 1)
-                }
-            }
-        }
-    }
-
-    let wrapped_in_define_config = false
-    if match_word(source, i, "defineConfig") {
-        let after_dc = skip_ws_and_comments(source, i + 12)
-        if after_dc < n && source.byte(after_dc) == '(' {
-            let inner = skip_ws_and_comments(source, after_dc + 1)
-            if inner < n && source.byte(inner) == '{' {
-                i = inner
-                wrapped_in_define_config = true
-            } else {
-                return .Dynamic("defineConfig with callback or non-literal argument")
-            }
-        } else {
-            return .Dynamic("non-call defineConfig reference")
-        }
-    }
-
-    if i >= n || source.byte(i) != '{' {
-        return .Dynamic("config export is not a static object literal")
-    }
-
-    .Found { open_pos: i, wrapped_in_define_config }
-}
-
-priv fn validate_trailing_after_root(src: str, end_pos: u64, wrapped_in_define_config: bool) -> Option<str> {
-    let n = src.len()
-    let i = skip_ws_and_comments(src, end_pos)
-
-    if wrapped_in_define_config {
-        if i < n && (match_word(src, i, "as") || match_word(src, i, "satisfies")) {
-            let kw_len: u64 = if match_word(src, i, "as") { 2 } else { 9 }
-            match skip_ts_type_annotation(src, i + kw_len) {
-                .Some(np) => i = skip_ws_and_comments(src, np)
-                .None => return .Some("complex TypeScript assertion inside defineConfig")
-            }
-        }
-        if i >= n || src.byte(i) != ')' {
-            return .Some("unexpected tokens inside defineConfig(...) call")
-        }
-        i = skip_ws_and_comments(src, i + 1)
-    }
-
-    while i < n && (match_word(src, i, "as") || match_word(src, i, "satisfies")) {
-        let kw_len: u64 = if match_word(src, i, "as") { 2 } else { 9 }
-        match skip_ts_type_annotation(src, i + kw_len) {
-            .Some(np) => i = skip_ws_and_comments(src, np)
-            .None => return .Some("complex TypeScript assertion after config object")
-        }
-    }
-
-    while i < n && src.byte(i) == ';' {
-        i = skip_ws_and_comments(src, i + 1)
-    }
-
-    if i < n {
-        return .Some("trailing statements or tokens after config object at byte $i")
-    }
-    .None
-}
-
-priv fn validate_strict_patchable_literal(source: str) -> TranscodeResult fails { ns.core.error.CliError } {
-    let (open_pos, wrapped_in_define_config) = match locate_root_object(source)? {
-        .Found { open_pos, wrapped_in_define_config } => (open_pos, wrapped_in_define_config)
-        .Dynamic(reason) => return .Dynamic(reason)
-    }
-    let ctx = EvalCtx {
-        src: source.clone(),
-        len: source.len(),
-        strict_literal: true,
-        runtime_imports: Set.new(),
-    }
-    let empty_bindings: Vec<(str, JsVal)> = []
-    let empty_penv: Map<str, str> = Map.new()
-    match eval_object(ctx, open_pos, 0, true, ConfigEnv {}, empty_penv, mut empty_bindings) {
-        .Ok { pos: end_pos, .. } => {
-            if validate_trailing_after_root(source, end_pos, wrapped_in_define_config) is .Some(reason) {
-                return .Dynamic(reason)
-            }
-            .Json("{}")
-        }
-        .Dynamic(reason) => .Dynamic(reason)
-        .SyntaxErr(err_msg) => fail ns.core.error.config_invalid("config", err_msg)
     }
 }
 
@@ -2780,353 +469,4 @@ pub fn parse_static_config(source: str, filename: str) -> StaticParseOutcome fai
     let empty_env = ConfigEnv {}
     let empty_penv: Map<str, str> = Map.new()
     parse_static_config_with_env(source, filename, empty_env, empty_penv)?
-}
-
-// =========================================================================
-// Static Config Value Formatting & Patching (`config set`)
-// =========================================================================
-
-priv fn is_always_string_key(leaf_key: str) -> bool {
-    match leaf_key {
-        "id" | "main" | "appPath" | "appResourcesPath" | "buildPath" | "projectName" | "bundler"
-        | "bundlerConfigPath" | "webpackConfigPath" | "webpackPackageName" | "packageManager"
-        | "profiling" | "cssParser" | "runtimePackageName" | "pluginBuildLocation" | "v8Flags"
-        | "markingMode" | "hostProjectPath" | "hostProjectModuleName" => true
-        _ => false
-    }
-}
-
-priv fn format_value_literal(leaf_key: str, raw_val: str, json_mode: bool) -> str {
-    let trimmed = raw_val.trim()
-    if !is_always_string_key(leaf_key) {
-        if trimmed == "true" || trimmed == "false" || trimmed == "null" {
-            return trimmed
-        }
-        if ns.core.is_strict_json_number(trimmed) {
-            return trimmed
-        }
-        if (trimmed.starts_with("[") && trimmed.ends_with("]")) || (trimmed.starts_with("{") && trimmed.ends_with("}")) {
-            if (try std.json.Value.parse(trimmed)).is_ok() {
-                return trimmed
-            }
-        }
-    }
-    if json_mode {
-        std.json.encode(raw_val)
-    } else {
-        let esc = ns.core.escape_single_quoted_js(raw_val)
-        "'$esc'"
-    }
-}
-
-priv fn is_valid_js_ident(s: str) -> bool {
-    if s.is_empty() || !is_ident_start(s.byte(0)) {
-        return false
-    }
-    for i in 1..s.len() {
-        if !is_ident_cont(s.byte(i)) {
-            return false
-        }
-    }
-    true
-}
-
-priv fn format_ts_prop_key(k: str) -> str {
-    if is_valid_js_ident(k) {
-        k.clone()
-    } else {
-        let esc = ns.core.escape_single_quoted_js(k)
-        "'$esc'"
-    }
-}
-
-priv fn set_json_value_at_path(
-    root: std.json.Value,
-    parts: Vec<str>,
-    idx: u64,
-    leaf_val_json: str,
-) -> str fails { ns.core.error.CliError } {
-    if idx >= parts.len() {
-        return leaf_val_json.clone()
-    }
-    let key = parts[idx]
-    let out = std.bytes.Bytes.new()
-    out.push_byte('{')
-    let found = false
-    let first = true
-    match root {
-        .Object { keys, values } => {
-            for i in 0..keys.len() {
-                let k = std.buf.get(keys, i)
-                let v = std.buf.get(values, i)
-                if !first { out.push_byte(',') }
-                first = false
-                out.push_str(std.json.encode(k))
-                out.push_byte(':')
-                if k == key {
-                    found = true
-                    if idx + 1 == parts.len() {
-                        out.push_str(leaf_val_json)
-                    } else {
-                        let nested = set_json_value_at_path(v, parts, idx + 1, leaf_val_json)?
-                        out.push_str(nested)
-                    }
-                } else {
-                    out.push_str(v.encode())
-                }
-            }
-        }
-        _ => {}
-    }
-    if !found {
-        if !first { out.push_byte(',') }
-        out.push_str(std.json.encode(key))
-        out.push_byte(':')
-        if idx + 1 == parts.len() {
-            out.push_str(leaf_val_json)
-        } else {
-            let empty_obj = try {
-                std.json.Value.parse("{}")?
-            } catch {
-                std.json.Bad { .. } => fail ns.core.error.json_parse("config set", "internal error")
-            }
-            let nested = set_json_value_at_path(empty_obj, parts, idx + 1, leaf_val_json)?
-            out.push_str(nested)
-        }
-    }
-    out.push_byte('}')
-    out.to_str() ?? "{}"
-}
-
-priv fn skip_value_span(src: str, start: u64) -> u64 {
-    let n = src.len()
-    let i = skip_ws_and_comments(src, start)
-    if i >= n { return i }
-    let c = src.byte(i)
-    if c == '\'' || c == '"' || c == '`' {
-        return skip_quoted_raw(src, i)
-    }
-    if c == '{' || c == '[' {
-        let open_ch = c
-        let close_ch: u8 = if c == '{' { '}' } else { ']' }
-        let depth: u64 = 1
-        i += 1
-        while i < n && depth > 0 {
-            let ch = src.byte(i)
-            if ch == '\'' || ch == '"' || ch == '`' {
-                i = skip_quoted_raw(src, i)
-            } else if ch == '/' && i + 1 < n && (src.byte(i + 1) == '/' || src.byte(i + 1) == '*') {
-                i = skip_ws_and_comments(src, i)
-            } else if ch == open_ch {
-                depth += 1
-                i += 1
-            } else if ch == close_ch {
-                depth -= 1
-                i += 1
-            } else {
-                i += 1
-            }
-        }
-        return i
-    }
-    while i < n {
-        let ch = src.byte(i)
-        if ch == ',' || ch == '}' || ch == ']' || ch == '\n' || ch == '\r' || ch == '/' {
-            break
-        }
-        i += 1
-    }
-    while i > start && is_ws(src.byte(i - 1)) {
-        i -= 1
-    }
-    i
-}
-
-priv fn find_matching_brace(src: str, open_pos: u64) -> Option<u64> {
-    let .Some(after) = skip_balanced_delims(src, open_pos, '{', '}') else {
-        return .None
-    }
-    .Some(after - 1)
-}
-
-priv fn find_direct_prop_value(src: str, obj_open: u64, obj_close: u64, prop: str) -> Option<(u64, u64)> {
-    let i = skip_ws_and_comments(src, obj_open + 1)
-    while i < obj_close {
-        let c = src.byte(i)
-        if c == '}' { break }
-        let key_name: str = ""
-        if c == '\'' || c == '"' || c == '`' {
-            let end_q = skip_quoted_raw(src, i)
-            if end_q > i + 1 && src.byte(end_q - 1) == c {
-                let kv: view str = src[(i + 1)..(end_q - 1)]
-                key_name = kv.to_owned()
-            } else {
-                break
-            }
-            i = skip_ws_and_comments(src, end_q)
-        } else if is_ident_start(c) || is_digit(c) {
-            let j = i
-            while j < obj_close && is_ident_cont(src.byte(j)) { j += 1 }
-            let kv: view str = src[i..j]
-            key_name = kv.to_owned()
-            i = skip_ws_and_comments(src, j)
-        } else {
-            i += 1
-            continue
-        }
-        if i >= obj_close || src.byte(i) != ':' {
-            break
-        }
-        let val_start = skip_ws_and_comments(src, i + 1)
-        let val_end = skip_value_span(src, val_start)
-        if key_name == prop {
-            return .Some((val_start, val_end))
-        }
-        i = skip_ws_and_comments(src, val_end)
-        if i < obj_close && src.byte(i) == ',' {
-            i = skip_ws_and_comments(src, i + 1)
-        }
-    }
-    .None
-}
-
-priv fn render_nested_ts_entry(parts: Vec<str>, idx: u64, val_literal: str, indent: str) -> str {
-    let k = format_ts_prop_key(parts[idx])
-    if idx + 1 == parts.len() {
-        return "$indent$k: $val_literal,\n"
-    }
-    let inner_indent = "$indent  "
-    let inner = render_nested_ts_entry(parts, idx + 1, val_literal, inner_indent)
-    "$indent$k: {\n$inner$indent},\n"
-}
-
-priv fn insert_into_object_literal(
-    src: str,
-    obj_open: u64,
-    obj_close: u64,
-    entry_text: str,
-) -> str {
-    let last_code_end = obj_open + 1
-    let last_code_byte = src.byte(obj_open)
-    let pos = obj_open + 1
-    while pos < obj_close {
-        let ch = src.byte(pos)
-        if is_ws(ch) || (ch == '/' && pos + 1 < obj_close && (src.byte(pos + 1) == '/' || src.byte(pos + 1) == '*')) {
-            let next_pos = skip_ws_and_comments(src, pos)
-            pos = if next_pos > obj_close { obj_close } else { next_pos }
-        } else if ch == '\'' || ch == '"' || ch == '`' {
-            let next_pos = skip_quoted_raw(src, pos)
-            pos = if next_pos > obj_close { obj_close } else { next_pos }
-            last_code_end = pos
-            if pos > obj_open {
-                last_code_byte = src.byte(pos - 1)
-            }
-        } else {
-            last_code_byte = ch
-            pos += 1
-            last_code_end = pos
-        }
-    }
-    let comment_end = obj_close
-    while comment_end > last_code_end && is_ws(src.byte(comment_end - 1)) {
-        comment_end -= 1
-    }
-    let needs_comma = last_code_end > obj_open + 1 && last_code_byte != ',' && last_code_byte != '{'
-    let prefix_v: view str = src[0..last_code_end]
-    let between_v: view str = src[last_code_end..comment_end]
-    let suffix_v: view str = src[obj_close..src.len()]
-    let comma = if needs_comma { "," } else { "" }
-    "${prefix_v.to_owned()}$comma${between_v.to_owned()}\n$entry_text${suffix_v.to_owned()}"
-}
-
-/// Pure static config patcher for JSON, JS, and TS `nativescript.config.*` files.
-/// Uses the real lexer to locate the root exported object literal, validates staticity,
-/// formats literals with strict RFC 8259 numbers and full JS string escaping, and
-/// re-validates the patched output.
-pub fn set_static_config_value(
-    source: str,
-    dot_path: str,
-    value_raw: str,
-    is_json_file: bool,
-) -> StaticPatchOutcome fails { ns.core.error.CliError } {
-    let trimmed_key = dot_path.trim()
-    if trimmed_key.is_empty() {
-        fail ns.core.error.usage("config set requires a non-empty key")
-    }
-    let parts = trimmed_key.split(".")
-    for seg in parts {
-        if seg.trim().is_empty() {
-            fail ns.core.error.usage("Invalid config key path: '$dot_path'")
-        }
-    }
-    let leaf_key = parts[parts.len() - 1]
-
-    if is_json_file {
-        let clean = ns.core.strip_utf8_bom(source)
-        let json_src = if clean.trim().is_empty() { "{}" } else { clean }
-        let val = try {
-            std.json.Value.parse(json_src)?
-        } catch {
-            std.json.Bad { .. } => fail ns.core.error.json_parse("nativescript.config.json", "invalid JSON")
-        }
-        let leaf_json = format_value_literal(leaf_key, value_raw, true)
-        let updated_raw = set_json_value_at_path(val, parts, 0, leaf_json)?
-        let pretty = std.json.format_pretty(updated_raw) ?? updated_raw
-        return .Patched(pretty)
-    }
-
-    match validate_strict_patchable_literal(source)? {
-        .Dynamic(reason) => return .NeedsDynamicEval(reason)
-        .Json(_) => {}
-    }
-
-    let root_open = match locate_root_object(source)? {
-        .Found { open_pos, .. } => open_pos
-        .Dynamic(reason) => return .NeedsDynamicEval(reason)
-    }
-    let .Some(cur_close_init) = find_matching_brace(source, root_open) else {
-        fail ns.core.error.config_invalid("nativescript.config", "unbalanced braces in config file")
-    }
-
-    let val_lit = format_value_literal(leaf_key, value_raw, false)
-    let cur_open = root_open
-    let cur_close = cur_close_init
-    let indent: str = "  "
-    let updated = source.clone()
-
-    for p_idx in 0..parts.len() {
-        let prop = parts[p_idx]
-        if find_direct_prop_value(source, cur_open, cur_close, prop) is .Some(span) {
-            let v_start = span.0
-            let v_end = span.1
-            if p_idx + 1 == parts.len() {
-                let before_v: view str = source[0..v_start]
-                let after_v: view str = source[v_end..source.len()]
-                updated = "${before_v.to_owned()}$val_lit${after_v.to_owned()}"
-                break
-            }
-            if v_start < source.len() && source.byte(v_start) == '{' {
-                if find_matching_brace(source, v_start) is .Some(next_close) {
-                    cur_open = v_start
-                    cur_close = next_close
-                    indent = "$indent  "
-                    continue
-                }
-            }
-            let nested_inner = render_nested_ts_entry(parts, p_idx + 1, val_lit, "$indent  ")
-            let before_v: view str = source[0..v_start]
-            let after_v: view str = source[v_end..source.len()]
-            updated = "${before_v.to_owned()}{\n$nested_inner$indent}${after_v.to_owned()}"
-            break
-        } else {
-            let entry_text = render_nested_ts_entry(parts, p_idx, val_lit, indent)
-            updated = insert_into_object_literal(source, cur_open, cur_close, entry_text)
-            break
-        }
-    }
-
-    match validate_strict_patchable_literal(updated)? {
-        .Json(_) => .Patched(updated)
-        .Dynamic(reason) => fail ns.core.error.config_invalid("nativescript.config", "patched config is no longer static: $reason")
-    }
 }

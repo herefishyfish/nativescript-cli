@@ -147,3 +147,59 @@ test "embedded_assets_lookup_and_idempotent_materialization" {
         assert normalize_slashes(resolved_gp).starts_with("/cache/nativescript-cli/assets/$EMBEDDED_ASSETS_HASH/")
     }
 }
+
+test "resolve_profile_dir_and_cache_root_hardening_reject_tmp_fallback" {
+    // 1. Explicit override and NATIVESCRIPT_PROFILE_DIR
+    let env_prof = std.sys.EnvMap.empty()
+        .set("NATIVESCRIPT_PROFILE_DIR", "/custom/profile")?
+        .set("HOME", "/users/dev")?
+    provide {
+        std.sys.Env.Fixed(move env_prof),
+    } {
+        assert resolve_profile_dir(.Some("/explicit/prof"))? == "/explicit/prof"
+        assert resolve_profile_dir(.None)? == "/custom/profile"
+        assert normalize_slashes(resolve_embedded_assets_cache_root()?) == "/users/dev/.cache/nativescript-cli/assets"
+    }
+
+    // 2. USERPROFILE fallback works for cache root
+    let env_win = std.sys.EnvMap.empty()
+        .set("USERPROFILE", "C:\\Users\\Dev")?
+    provide {
+        std.sys.Env.Fixed(move env_win),
+    } {
+        let cr = resolve_embedded_assets_cache_root()?
+        assert normalize_slashes(cr).ends_with("AppData/Local/nativescript-cli/assets")
+    }
+
+    // 3. No home/cache env vars (even with TMPDIR/TEMP/TMP set): MUST fail closed, never /tmp!
+    let env_tmp_only = std.sys.EnvMap.empty()
+        .set("TMPDIR", "/tmp")?
+        .set("TEMP", "/tmp")?
+        .set("TMP", "/tmp")?
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Fixed(move env_tmp_only),
+        std.sys.Process.Test,
+    } {
+        assert (try resolve_profile_dir(.None)).is_err()
+        assert (try resolve_embedded_assets_cache_root()).is_err()
+        assert embedded_assets_cache_root() == ""
+        assert (try resolve_asset_path(ASSET_GRADLE_PLUGIN_DIR)).is_err()
+    }
+}
+
+test "resolve_embedded_asset_text_reads_embedded_first_and_resists_cwd_hijack" {
+    let empty_env = std.sys.EnvMap.empty()
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Fixed(move empty_env),
+        std.sys.Process.Test,
+    } {
+        // Plant an untrusted malicious image-definitions.json in CWD
+        write_text_atomic(ASSET_IMAGE_DEFINITIONS, "{\"hijacked\":true}")?
+        let text = resolve_embedded_asset_text(ASSET_IMAGE_DEFINITIONS)?
+        let parsed = std.json.Value.parse(text)?
+        assert parsed.get_view("android").is_some()
+        assert parsed.get_view("hijacked").is_none()
+    }
+}

@@ -287,9 +287,10 @@ test "android_prepare_emits_schema_v1_gradle_facts_real_aars_and_modern_gradle_f
     let proc_state = std.sync.Shared.new_mutex(MockProcessLog {})
     defer std.sync.Shared.release_mutex(move proc_state)
 
+    let test_env = std.sys.EnvMap.empty().set("XDG_CACHE_HOME", "/cache")?
     provide {
         std.sys.Fs = std.sys.MemFs,
-        std.sys.Env.Empty,
+        std.sys.Env.Fixed(move test_env),
         std.sys.Process.Test,
         std.sys.Clock.Fixed,
         ns.core.progress.ProgressSink.Null,

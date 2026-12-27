@@ -1,0 +1,372 @@
+namespace ns.core.config
+
+// =========================================================================
+// Pure JsVal Representation & Semantics for Static Config Evaluation
+// =========================================================================
+
+priv enum JsVal {
+    Null
+    Undefined
+    Bool(bool)
+    Num(str)
+    Str(str)
+    Arr(Vec<JsVal>)
+    Obj(std.OrderedMap<str, JsVal>)
+    EnvParam
+    ProcessObj
+    ProcessEnvObj
+}
+
+/// Copies all entries from `src_map` into `dst_map`, optionally excluding keys in `skip_keys`.
+priv fn copy_ordered_map_entries(
+    src_map: std.OrderedMap<str, JsVal>,
+    mut dst_map: std.OrderedMap<str, JsVal>,
+    skip_keys: Option<Set<str>>,
+) {
+    for idx in 0..src_map.len() {
+        if src_map.key_view_at(idx) is .Some(kv) && src_map.value_view_at(idx) is .Some(vv) {
+            let k = kv.to_owned()
+            let skip = match skip_keys {
+                .Some(sk) => sk.contains(k)
+                .None => false
+            }
+            if !skip {
+                dst_map.insert(move k, clone_js_val(vv))
+            }
+        }
+    }
+}
+
+priv fn clone_js_val(v: JsVal) -> JsVal {
+    match v {
+        .Null => .Null
+        .Undefined => .Undefined
+        .Bool(b) => .Bool(b)
+        .Num(s) => .Num(s.clone())
+        .Str(s) => .Str(s.clone())
+        .Arr(items) => {
+            let out: Vec<JsVal> = []
+            for item in items {
+                out.push(clone_js_val(item))
+            }
+            .Arr(move out)
+        }
+        .Obj(m) => {
+            let out: std.OrderedMap<str, JsVal> = std.OrderedMap.new()
+            copy_ordered_map_entries(m, mut out, .None)
+            .Obj(move out)
+        }
+        .EnvParam => .EnvParam
+        .ProcessObj => .ProcessObj
+        .ProcessEnvObj => .ProcessEnvObj
+    }
+}
+
+priv fn opt_str_to_js(opt: Option<str>) -> JsVal {
+    match opt {
+        .Some(s) => .Str(s.clone())
+        .None => .Undefined
+    }
+}
+
+priv fn env_map_to_js_obj(env: ConfigEnv) -> JsVal {
+    let out: std.OrderedMap<str, JsVal> = std.OrderedMap.new()
+    env.env.for_each { k, v =>
+        out.insert(k.clone(), .Str(v.clone()))
+    }
+    .Obj(move out)
+}
+
+priv fn env_to_js_obj(env: ConfigEnv) -> std.OrderedMap<str, JsVal> {
+    let out: std.OrderedMap<str, JsVal> = std.OrderedMap.new()
+    if env.command is .Some(cmd) {
+        out.insert("command", .Str(cmd.clone()))
+    }
+    if env.platform is .Some(plat) {
+        out.insert("platform", .Str(plat.clone()))
+    }
+    out.insert("release", .Bool(env.release))
+    out.insert("test", .Bool(env.is_test))
+    out.insert("env", env_map_to_js_obj(env))
+    out.insert("project_dir", .Str(env.project_dir.clone()))
+    out
+}
+
+priv fn env_prop(env: ConfigEnv, key: str) -> JsVal {
+    match key {
+        "command" => opt_str_to_js(env.command)
+        "platform" => opt_str_to_js(env.platform)
+        "release" => .Bool(env.release)
+        "test" => .Bool(env.is_test)
+        "env" => env_map_to_js_obj(env)
+        "project_dir" => .Str(env.project_dir.clone())
+        _ => .Undefined
+    }
+}
+
+priv fn js_is_truthy(v: JsVal) -> bool {
+    match v {
+        .Null | .Undefined => false
+        .Bool(b) => b
+        .Str(s) => !s.is_empty()
+        .Num(s) => match (try std.num.parse_f64(s)).ok() {
+            .Some(x) => x != 0.0 && !std.f64.is_nan(x)
+            .None => false
+        }
+        .Arr(_) | .Obj(_) | .EnvParam | .ProcessObj | .ProcessEnvObj => true
+    }
+}
+
+priv fn js_to_str(v: JsVal) -> Option<str> {
+    match v {
+        .Null => .Some("null")
+        .Undefined => .Some("undefined")
+        .Bool(b) => .Some(if b { "true" } else { "false" })
+        .Num(s) => .Some(if s == "-0" { "0" } else { s.clone() })
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+priv fn format_js_f64(val: f64) -> Option<str> {
+    if !std.f64.is_finite(val) { return .None }
+    if val == 0.0 { return .Some("0") }
+    let raw = "$val"
+    if raw.ends_with(".0") {
+        let trimmed: view str = raw[0..(raw.len() - 2)]
+        let owned = trimmed.to_owned()
+        if ns.core.is_strict_json_number(owned) {
+            return .Some(owned)
+        }
+    }
+    if ns.core.is_strict_json_number(raw) { .Some(raw) } else { .None }
+}
+
+priv fn js_eq(a: JsVal, b: JsVal, strict: bool) -> Option<bool> {
+    match a {
+        .Null => match b {
+            .Null => .Some(true)
+            .Undefined => .Some(!strict)
+            _ => .Some(false)
+        }
+        .Undefined => match b {
+            .Undefined => .Some(true)
+            .Null => .Some(!strict)
+            _ => .Some(false)
+        }
+        .Bool(x) => match b {
+            .Bool(y) => .Some(x == y)
+            _ => if strict { .Some(false) } else { .None }
+        }
+        .Str(x) => match b {
+            .Str(y) => .Some(x == y)
+            _ => if strict { .Some(false) } else { .None }
+        }
+        .Num(x) => match b {
+            .Num(y) => {
+                let .Some(ax) = (try std.num.parse_f64(x)).ok() else { return .None }
+                let .Some(ay) = (try std.num.parse_f64(y)).ok() else { return .None }
+                .Some(ax == ay)
+            }
+            _ => if strict { .Some(false) } else { .None }
+        }
+        .EnvParam => match b {
+            .EnvParam => .Some(true)
+            _ => if strict { .Some(false) } else { .None }
+        }
+        .ProcessObj => match b {
+            .ProcessObj => .Some(true)
+            _ => if strict { .Some(false) } else { .None }
+        }
+        .ProcessEnvObj => match b {
+            .ProcessEnvObj => .Some(true)
+            _ => if strict { .Some(false) } else { .None }
+        }
+        .Arr(_) | .Obj(_) => if strict { .Some(false) } else { .None }
+    }
+}
+
+priv fn js_num_arith(xa: str, xb: str, is_add: bool) -> Option<JsVal> {
+    if (try std.num.parse_i64(xa)).ok() is .Some(ia) {
+        if (try std.num.parse_i64(xb)).ok() is .Some(ib) {
+            let res_opt = if is_add { (try ia.checked_add(ib)).ok() } else { (try ia.checked_sub(ib)).ok() }
+            if res_opt is .Some(v) {
+                return .Some(.Num("$v"))
+            }
+        }
+    }
+    let .Some(fa) = (try std.num.parse_f64(xa)).ok() else { return .None }
+    let .Some(fb) = (try std.num.parse_f64(xb)).ok() else { return .None }
+    let fv = if is_add { fa + fb } else { fa - fb }
+    match format_js_f64(fv) {
+        .Some(s) => .Some(.Num(s))
+        .None => .None
+    }
+}
+
+priv fn js_add(a: JsVal, b: JsVal) -> Option<JsVal> {
+    if (a is .Str(_)) || (b is .Str(_)) {
+        let .Some(sa) = js_to_str(a) else { return .None }
+        let .Some(sb) = js_to_str(b) else { return .None }
+        return .Some(.Str("$sa$sb"))
+    }
+    match a {
+        .Num(xa) => match b {
+            .Num(xb) => js_num_arith(xa, xb, true)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn js_sub(a: JsVal, b: JsVal) -> Option<JsVal> {
+    match a {
+        .Num(xa) => match b {
+            .Num(xb) => js_num_arith(xa, xb, false)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn js_negate(a: JsVal) -> Option<JsVal> {
+    match a {
+        .Num(s) => {
+            if s.starts_with("-") {
+                let tail: view str = s[1..s.len()]
+                let owned = tail.to_owned()
+                if ns.core.is_strict_json_number(owned) { .Some(.Num(owned)) } else { .None }
+            } else {
+                let neg = "-$s"
+                if ns.core.is_strict_json_number(neg) { .Some(.Num(neg)) } else { .None }
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn merge_js_vals(base: JsVal, over: JsVal) -> JsVal {
+    match base {
+        .Obj(bm) => match over {
+            .Obj(om) => {
+                let out: std.OrderedMap<str, JsVal> = std.OrderedMap.new()
+                for i in 0..bm.len() {
+                    if bm.key_view_at(i) is .Some(kv) && bm.value_view_at(i) is .Some(bv) {
+                        let k = kv.to_owned()
+                        match om.get_view(k) {
+                            .Some(ov) => out.insert(move k, merge_js_vals(bv, ov))
+                            .None => out.insert(move k, clone_js_val(bv))
+                        }
+                    }
+                }
+                for j in 0..om.len() {
+                    if om.key_view_at(j) is .Some(kv) && om.value_view_at(j) is .Some(ov) {
+                        let k = kv.to_owned()
+                        if !out.contains(k) {
+                            out.insert(move k, clone_js_val(ov))
+                        }
+                    }
+                }
+                .Obj(move out)
+            }
+            _ => clone_js_val(over)
+        }
+        .Arr(bi) => match over {
+            .Arr(oi) => {
+                let out: Vec<JsVal> = []
+                for x in bi { out.push(clone_js_val(x)) }
+                for y in oi { out.push(clone_js_val(y)) }
+                .Arr(move out)
+            }
+            _ => clone_js_val(over)
+        }
+        _ => clone_js_val(over)
+    }
+}
+
+priv fn lookup_binding(bindings: Vec<(str, JsVal)>, name: str) -> Option<JsVal> {
+    let i = bindings.len()
+    while i > 0 {
+        i -= 1
+        if bindings[i].0 == name {
+            return .Some(clone_js_val(bindings[i].1))
+        }
+    }
+    .None
+}
+
+priv fn lookup_prop(target: JsVal, key: str, optional: bool, env: ConfigEnv, process_env: Map<str, str>) -> Result<JsVal, str> {
+    match target {
+        .Null | .Undefined => {
+            if optional { .Ok(.Undefined) } else { .Err("property access on null or undefined") }
+        }
+        .EnvParam => .Ok(env_prop(env, key)),
+        .ProcessObj => {
+            if key == "env" { .Ok(.ProcessEnvObj) } else { .Err("unsupported process property '$key'") }
+        }
+        .ProcessEnvObj => match process_env.get_view(key) {
+            .Some(v) => .Ok(.Str(v.to_owned()))
+            .None => .Ok(.Undefined)
+        }
+        .Obj(m) => match m.get_view(key) {
+            .Some(v) => .Ok(clone_js_val(v))
+            .None => .Ok(.Undefined)
+        }
+        .Arr(items) => {
+            if key == "length" {
+                .Ok(.Num("${items.len()}"))
+            } else if (try std.num.parse_u64(key)).ok() is .Some(idx) {
+                if idx < items.len() { .Ok(clone_js_val(items[idx])) } else { .Ok(.Undefined) }
+            } else {
+                .Err("unsupported array property '$key'")
+            }
+        }
+        _ => .Err("unsupported member access on primitive")
+    }
+}
+
+priv fn encode_js_val(v: JsVal, mut out: std.bytes.Bytes) -> Result<(), str> {
+    match v {
+        .Null | .Undefined => { out.push_str("null"); .Ok(()) }
+        .Bool(b) => { out.push_str(if b { "true" } else { "false" }); .Ok(()) }
+        .Num(s) => {
+            if s == "-0" { out.push_byte('0') } else { out.push_str(s) }
+            .Ok(())
+        }
+        .Str(s) => { out.push_str(std.json.encode(s)); .Ok(()) }
+        .Arr(items) => {
+            out.push_byte('[')
+            let first = true
+            for item in items {
+                if !first { out.push_byte(',') }
+                first = false
+                match encode_js_val(item, mut out) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+            }
+            out.push_byte(']')
+            .Ok(())
+        }
+        .Obj(m) => {
+            out.push_byte('{')
+            let first = true
+            for i in 0..m.len() {
+                if m.key_view_at(i) is .Some(kv) && m.value_view_at(i) is .Some(vv) {
+                    if vv is .Undefined { continue }
+                    if !first { out.push_byte(',') }
+                    first = false
+                    out.push_str(std.json.encode(kv.to_owned()))
+                    out.push_byte(':')
+                    match encode_js_val(vv, mut out) {
+                        .Ok(()) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+            out.push_byte('}')
+            .Ok(())
+        }
+        .EnvParam | .ProcessObj | .ProcessEnvObj => .Err("unserialized environment reference")
+    }
+}

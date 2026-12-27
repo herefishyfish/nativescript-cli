@@ -576,3 +576,75 @@ export default {
     // Callback configs remain rejected by set_static_config_value
     assert set_static_config_value("export default defineConfig((env) => ({ id: 'a' }));", "id", "b", false)? is .NeedsDynamicEval(_)
 }
+
+test "process_import_stmt_handles_es2022_string_specifiers_and_malformed_tokens_without_hanging" {
+    // Valid ES2022 string-literal import specifier (unused) parses cleanly and terminates immediately.
+    let es2022_unused = "import { \"a-b\" as ab } from './cfg';\nexport default { id: 'org.es2022' };"
+    let .Resolved(cfg1) = parse_static_config(es2022_unused, "nativescript.config.ts")? else {
+        assert false
+        return
+    }
+    assert cfg1.id == "org.es2022"
+
+    // Valid ES2022 string-literal import specifier referenced in export triggers dynamic eval.
+    let es2022_used = "import { \"a-b\" as ab } from './cfg';\nexport default { id: ab };"
+    assert parse_static_config(es2022_used, "nativescript.config.ts")? is .NeedsDynamicEval(_)
+
+    // Type-only ES2022 string-literal specifier is ignored.
+    let es2022_type = "import { type \"a-b\" as ab } from './cfg';\nexport default { id: 'org.es2022.type' };"
+    let .Resolved(cfg2) = parse_static_config(es2022_type, "nativescript.config.ts")? else {
+        assert false
+        return
+    }
+    assert cfg2.id == "org.es2022.type"
+
+    // Multiline ES2022 string-literal import with newline before `from`.
+    let es2022_ml = "import {\n  \"a-b\" as ab\n}\nfrom './cfg';\nexport default { id: 'org.es2022.ml' };"
+    let .Resolved(cfg3) = parse_static_config(es2022_ml, "nativescript.config.ts")? else {
+        assert false
+        return
+    }
+    assert cfg3.id == "org.es2022.ml"
+
+    // Malformed named import specifiers must terminate immediately and fall back to dynamic eval.
+    let bad_num = "import { 123 } from './cfg';\nexport default { id: 'org.bad' };"
+    assert parse_static_config(bad_num, "nativescript.config.ts")? is .NeedsDynamicEval(_)
+    assert set_static_config_value(bad_num, "id", "org.new", false)? is .NeedsDynamicEval(_)
+
+    let bad_mix = "import { @@@, 123 as 456, \"no-alias\" } from './cfg';\nexport default { id: 'org.bad2' };"
+    assert parse_static_config(bad_mix, "nativescript.config.ts")? is .NeedsDynamicEval(_)
+}
+
+test "parse_static_config_unicode_escapes_and_bom" {
+    let bom = std.bytes.Bytes.new()
+    bom.push_byte(239u8)
+    bom.push_byte(187u8)
+    bom.push_byte(191u8)
+    bom.push_str("export default { id: '\\x41\\u0042\\u{1F600}\\uD83D\\uDE00' };")
+    let src = bom.to_str() ?? ""
+    let .Resolved(cfg) = parse_static_config(src, "nativescript.config.ts")? else {
+        assert false
+        return
+    }
+    assert cfg.id == "AB😀😀"
+
+    // Lone surrogate escape rejected (falls back / error)
+    let lone = "export default { id: '\\uD800' };"
+    assert parse_static_config(lone, "nativescript.config.ts")? is .NeedsDynamicEval(_)
+
+    // Patching BOM-prefixed TS config succeeds cleanly
+    let bom2 = std.bytes.Bytes.new()
+    bom2.push_byte(239u8)
+    bom2.push_byte(187u8)
+    bom2.push_byte(191u8)
+    bom2.push_str("export default {\n  id: 'org.bom',\n};")
+    let .Patched(patched) = set_static_config_value(bom2.to_str() ?? "", "appPath", "src", false)? else {
+        assert false
+        return
+    }
+    let .Resolved(cfg2) = parse_static_config(patched, "nativescript.config.ts")? else {
+        assert false
+        return
+    }
+    assert cfg2.app_path == "src"
+}

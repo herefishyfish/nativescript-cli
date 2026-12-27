@@ -1,0 +1,636 @@
+namespace ns.core.pbxproj
+
+priv struct GroupChildRef {
+    pub id: str
+    pub comment: str
+}
+
+priv fn is_extension_or_test_target(text: str, target: PbxObjectSpan) -> bool {
+    if get_object_field_value(text, target, "productType") is .Some(pt) {
+        let low = std.text.ascii_lower_str(pt)
+        if low.contains("extension") || low.contains("unit-test") || low.contains("ui-testing") {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the main application target(s): prefers explicit `com.apple.product-type.application`,
+/// otherwise the first non-extension/non-test target, otherwise the first native target.
+priv fn find_main_app_targets(text: str) -> Vec<PbxObjectSpan> {
+    let all = parse_section_objects(text, "PBXNativeTarget")
+    let apps: Vec<PbxObjectSpan> = []
+    for t in all {
+        if get_object_field_value(text, t, "productType") == .Some("com.apple.product-type.application") {
+            apps.push(t.clone())
+        }
+    }
+    if !apps.is_empty() { return apps }
+    for t in all {
+        if !is_extension_or_test_target(text, t) { return [t.clone()] }
+    }
+    if !all.is_empty() { return [all[0].clone()] }
+    []
+}
+
+/// Resolves target objects matching `target_names` (or main app targets when `target_names` is empty).
+priv fn find_matching_targets(text: str, target_names: Vec<str>) -> Vec<PbxObjectSpan> {
+    if target_names.is_empty() { return find_main_app_targets(text) }
+    let matched: Vec<PbxObjectSpan> = []
+    for t in parse_section_objects(text, "PBXNativeTarget") {
+        let tname = get_object_field_value(text, t, "name") ?? ""
+        if target_names.contains(tname) { matched.push(t.clone()) }
+    }
+    matched
+}
+
+priv fn collect_config_ids_for_targets(text: str, targets: Vec<PbxObjectSpan>) -> Set<str> {
+    let list_ids: Set<str> = Set.new()
+    for target in targets {
+        if get_object_field_value(text, target, "buildConfigurationList") is .Some(clid) {
+            let _ = list_ids.insert(clid)
+        }
+    }
+    let cfg_ids: Set<str> = Set.new()
+    for cl in parse_section_objects(text, "XCConfigurationList") {
+        if !list_ids.contains(cl.id) { continue }
+        if find_field_span(text, cl.body_start, cl.body_end, "buildConfigurations") is .Some(f) {
+            for cid in parse_list_items(text, f.val_start, f.val_end) {
+                let _ = cfg_ids.insert(cid.clone())
+            }
+        }
+    }
+    cfg_ids
+}
+
+priv fn collect_target_config_ids(text: str) -> Set<str> {
+    collect_config_ids_for_targets(text, parse_section_objects(text, "PBXNativeTarget"))
+}
+
+priv fn collect_main_app_config_ids(text: str) -> Set<str> {
+    collect_config_ids_for_targets(text, find_main_app_targets(text))
+}
+
+priv fn collect_phase_ids_for_targets(text: str, targets: Vec<PbxObjectSpan>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for t in targets {
+        if find_field_span(text, t.body_start, t.body_end, "buildPhases") is .Some(f) {
+            for pid in parse_list_items(text, f.val_start, f.val_end) {
+                let _ = out.insert(pid.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn append_build_file_to_phases(
+    text: str,
+    section_name: str,
+    allowed_phase_ids: Set<str>,
+    fallback_first: bool,
+    bf_id: str,
+    formatted_entry: str,
+) -> str {
+    let phases = parse_section_objects(text, section_name)
+    let edits: Vec<TextEdit> = []
+    let matched_any = false
+    for ph in phases {
+        if !allowed_phase_ids.is_empty() && !allowed_phase_ids.contains(ph.id) { continue }
+        matched_any = true
+        if edit_append_to_list_field(text, ph, "files", bf_id, formatted_entry) is .Some(ed) {
+            edits.push(ed)
+        }
+    }
+    if !matched_any && fallback_first && !phases.is_empty() {
+        if edit_append_to_list_field(text, phases[0], "files", bf_id, formatted_entry) is .Some(ed) {
+            edits.push(ed)
+        }
+    }
+    apply_edits(text, edits)
+}
+
+priv fn set_build_setting_for_config_ids(
+    pbx_text: str,
+    key: str,
+    value: str,
+    allowed_ids: Set<str>,
+    filter_ids: bool,
+) -> str {
+    let configs = parse_section_objects(pbx_text, "XCBuildConfiguration")
+    if configs.is_empty() { return pbx_text.clone() }
+    let qkey = pbx_quote(key)
+    let qval = pbx_quote(value)
+    let edits: Vec<TextEdit> = []
+    for cfg in configs {
+        if filter_ids && !allowed_ids.contains(cfg.id) { continue }
+        let .Some(bs) = find_field_span(pbx_text, cfg.body_start, cfg.body_end, "buildSettings") else { continue }
+        if bs.val_end <= bs.val_start || pbx_text.byte(bs.val_start) != '{' { continue }
+        let inner_start = bs.val_start + 1
+        let inner_end = bs.val_end - 1
+        if find_field_span(pbx_text, inner_start, inner_end, key) is .Some(existing) {
+            edits.push(TextEdit { start: existing.val_start, end: existing.val_end, replacement: qval.clone() })
+        } else {
+            let base_indent = line_indent_at(pbx_text, bs.key_start)
+            let item_indent = "$base_indent\t"
+            if !slice_owned(pbx_text, inner_start, inner_end).contains("\n") {
+                let inner = slice_owned(pbx_text, inner_start, inner_end).trim()
+                let existing_part = if inner.is_empty() {
+                    ""
+                } else if inner.ends_with(";") {
+                    "$item_indent$inner\n"
+                } else {
+                    "$item_indent$inner;\n"
+                }
+                edits.push(TextEdit {
+                    start: bs.val_start,
+                    end: bs.val_end,
+                    replacement: "{\n$existing_part$item_indent$qkey = $qval;\n$base_indent}",
+                })
+            } else {
+                let insert_at = line_start_at(pbx_text, inner_end)
+                edits.push(TextEdit { start: insert_at, end: insert_at, replacement: "$item_indent$qkey = $qval;\n" })
+            }
+        }
+    }
+    apply_edits(pbx_text, edits)
+}
+
+priv fn set_build_setting_scoped(pbx_text: str, key: str, value: str, all_configs: bool) -> str {
+    if all_configs {
+        return set_build_setting_for_config_ids(pbx_text, key, value, Set.new(), false)
+    }
+    let ids = if key == "CODE_SIGN_ENTITLEMENTS" {
+        collect_main_app_config_ids(pbx_text)
+    } else {
+        collect_target_config_ids(pbx_text)
+    }
+    set_build_setting_for_config_ids(pbx_text, key, value, ids, !ids.is_empty())
+}
+
+priv fn replace_word_bounded(text: str, old_tok: str, new_tok: str) -> str {
+    if old_tok.is_empty() || old_tok == new_tok { return text.clone() }
+    let olen = old_tok.len()
+    let n = text.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        if i + olen <= n && starts_with_at(text, i, old_tok) {
+            let prev_ok = i == 0 || !is_ident_byte(text.byte(i - 1))
+            let after = i + olen
+            let next_ok = after >= n || !is_ident_byte(text.byte(after))
+            if prev_ok && next_ok {
+                out.push_str(new_tok)
+                i = after
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn append_search_path_impl(pbx_text: str, key: str, path_entry: str) -> str {
+    let configs = parse_section_objects(pbx_text, "XCBuildConfiguration")
+    if configs.is_empty() { return pbx_text.clone() }
+    let target_ids = collect_target_config_ids(pbx_text)
+    let filter_targets = !target_ids.is_empty()
+    let qkey = pbx_quote(key)
+    let qentry = pbx_quote(path_entry)
+    let edits: Vec<TextEdit> = []
+    for cfg in configs {
+        if filter_targets && !target_ids.contains(cfg.id) { continue }
+        let .Some(bs) = find_field_span(pbx_text, cfg.body_start, cfg.body_end, "buildSettings") else { continue }
+        if bs.val_end <= bs.val_start || pbx_text.byte(bs.val_start) != '{' { continue }
+        let inner_start = bs.val_start + 1
+        let inner_end = bs.val_end - 1
+        let base_indent = line_indent_at(pbx_text, bs.key_start)
+        let item_indent = "$base_indent\t"
+        let list_item_indent = "$item_indent\t"
+        if find_field_span(pbx_text, inner_start, inner_end, key) is .Some(existing) {
+            if pbx_text.byte(existing.val_start) == '(' {
+                if !list_contains_value(pbx_text, existing.val_start, existing.val_end, path_entry) {
+                    if edit_append_to_list_field(pbx_text, PbxObjectSpan { id: cfg.id.clone(), body_start: inner_start, body_end: inner_end }, key, path_entry, qentry) is .Some(ed) {
+                        edits.push(ed)
+                    }
+                }
+            } else {
+                let current_val = pbx_unquote(slice_owned(pbx_text, existing.val_start, existing.val_end))
+                if current_val != path_entry {
+                    let qcur = pbx_quote(current_val)
+                    edits.push(TextEdit {
+                        start: existing.val_start,
+                        end: existing.val_end,
+                        replacement: "(\n$list_item_indent$qcur,\n$list_item_indent$qentry,\n$item_indent)",
+                    })
+                }
+            }
+        } else {
+            let block = "$item_indent$qkey = (\n$list_item_indent\"$(inherited)\",\n$list_item_indent$qentry,\n$item_indent);\n"
+            if !slice_owned(pbx_text, inner_start, inner_end).contains("\n") {
+                let inner = slice_owned(pbx_text, inner_start, inner_end).trim()
+                let existing_part = if inner.is_empty() { "" } else { "$item_indent$inner\n" }
+                edits.push(TextEdit { start: bs.val_start, end: bs.val_end, replacement: "{\n$existing_part$block$base_indent}" })
+            } else {
+                let insert_at = line_start_at(pbx_text, inner_end)
+                edits.push(TextEdit { start: insert_at, end: insert_at, replacement: block })
+            }
+        }
+    }
+    apply_edits(pbx_text, edits)
+}
+
+priv fn framework_file_type(name: str) -> str {
+    let low = std.text.ascii_lower_str(name)
+    if low.ends_with(".xcframework") { "wrapper.xcframework" }
+    else if low.ends_with(".a") { "archive.ar" }
+    else { "wrapper.framework" }
+}
+
+priv fn source_file_type(name: str) -> str {
+    let low = std.text.ascii_lower_str(name)
+    if low.ends_with(".swift") { "sourcecode.swift" }
+    else if low.ends_with(".mm") { "sourcecode.cpp.objcpp" }
+    else if low.ends_with(".m") { "sourcecode.c.objc" }
+    else if low.ends_with(".h") || low.ends_with(".hpp") { "sourcecode.c.h" }
+    else if low.ends_with(".cpp") || low.ends_with(".cc") { "sourcecode.cpp.cpp" }
+    else if low.ends_with(".c") { "sourcecode.c.c" }
+    else { "sourcecode.swift" }
+}
+
+priv fn find_file_ref_id_by_path(text: str, rel_path: str) -> Option<str> {
+    for obj in parse_section_objects(text, "PBXFileReference") {
+        if get_object_field_value(text, obj, "path") == .Some(rel_path.clone()) { return .Some(obj.id) }
+    }
+    .None
+}
+
+priv fn find_build_file_for_ref(text: str, ref_field: str, ref_id: str, require_embed_settings: bool) -> Option<str> {
+    for obj in parse_section_objects(text, "PBXBuildFile") {
+        if get_object_field_value(text, obj, ref_field) == .Some(ref_id.clone()) {
+            let has_settings = find_field_span(text, obj.body_start, obj.body_end, "settings") is .Some(_)
+            if require_embed_settings == has_settings { return .Some(obj.id) }
+        }
+    }
+    .None
+}
+
+priv fn find_project_object(text: str) -> Option<PbxObjectSpan> {
+    let projs = parse_section_objects(text, "PBXProject")
+    if projs.is_empty() { .None } else { .Some(projs[0].clone()) }
+}
+
+priv fn find_group_by_name_or_id(text: str, group_name: str, group_id: Option<str>) -> Option<PbxObjectSpan> {
+    for g in parse_section_objects(text, "PBXGroup") {
+        if group_id is .Some(gid) && g.id == gid { return .Some(g.clone()) }
+        if !group_name.is_empty() && get_object_field_value(text, g, "name") == .Some(group_name.clone()) {
+            return .Some(g.clone())
+        }
+    }
+    .None
+}
+
+priv fn ensure_child_in_group(text: str, group_name: str, child: GroupChildRef) -> str {
+    let out = text.clone()
+    let cmt = pbx_comment(child.comment)
+    match find_group_by_name_or_id(out, group_name, .None) {
+        .Some(g) => append_to_object_list(out, g, "children", child.id, "${child.id} $cmt")
+        .None => {
+            let main_gid: Option<str> = match find_project_object(out) {
+                .Some(p) => get_object_field_value(out, p, "mainGroup")
+                .None => .None
+            }
+            if group_name == "Frameworks" && main_gid is .Some(mgid) {
+                let fw_group_id = pbx_uuid("PBXGroup:Frameworks")
+                let group_entry = "\t\t$fw_group_id /* Frameworks */ = {\n\t\t\tisa = PBXGroup;\n\t\t\tchildren = (\n\t\t\t\t${child.id} $cmt,\n\t\t\t);\n\t\t\tname = Frameworks;\n\t\t\tsourceTree = \"<group>\";\n\t\t};\n"
+                out = insert_into_section(out, "PBXGroup", group_entry)
+                if find_group_by_name_or_id(out, "", .Some(mgid.clone())) is .Some(mg) {
+                    out = append_to_object_list(out, mg, "children", fw_group_id, "$fw_group_id /* Frameworks */")
+                }
+                out
+            } else if main_gid is .Some(mgid) {
+                match find_group_by_name_or_id(out, "", .Some(mgid.clone())) {
+                    .Some(mg) => append_to_object_list(out, mg, "children", child.id, "${child.id} $cmt")
+                    .None => out
+                }
+            } else {
+                out
+            }
+        }
+    }
+}
+
+priv fn find_embed_frameworks_phase(text: str) -> Option<PbxObjectSpan> {
+    for ph in parse_section_objects(text, "PBXCopyFilesBuildPhase") {
+        let name = get_object_field_value(text, ph, "name") ?? ""
+        let dst = get_object_field_value(text, ph, "dstSubfolderSpec") ?? ""
+        if name == "Embed Frameworks" || dst == "10" { return .Some(ph.clone()) }
+    }
+    .None
+}
+
+priv fn ensure_embed_build_file_in_phase(
+    text: str,
+    embed_file_id: str,
+    display_name: str,
+    target_names: Vec<str>,
+) -> str {
+    let out = text.clone()
+    let cmt = pbx_comment("$display_name in Embed Frameworks")
+    match find_embed_frameworks_phase(out) {
+        .Some(phase) => append_to_object_list(out, phase, "files", embed_file_id, "$embed_file_id $cmt")
+        .None => {
+            let phase_id = pbx_uuid("PBXCopyFilesBuildPhase:EmbedFrameworks")
+            let phase_entry = "\t\t$phase_id /* Embed Frameworks */ = {\n\t\t\tisa = PBXCopyFilesBuildPhase;\n\t\t\tbuildActionMask = 2147483647;\n\t\t\tdstPath = \"\";\n\t\t\tdstSubfolderSpec = 10;\n\t\t\tfiles = (\n\t\t\t\t$embed_file_id $cmt,\n\t\t\t);\n\t\t\tname = \"Embed Frameworks\";\n\t\t\trunOnlyForDeploymentPostprocessing = 0;\n\t\t};\n"
+            out = insert_into_section(out, "PBXCopyFilesBuildPhase", phase_entry)
+            let targets = find_matching_targets(out, target_names)
+            let matched_ids: Vec<str> = []
+            for t in if targets.is_empty() { find_main_app_targets(out) } else { targets } {
+                matched_ids.push(t.id.clone())
+            }
+            for tid in matched_ids {
+                for t in parse_section_objects(out, "PBXNativeTarget") {
+                    if t.id == tid {
+                        out = append_to_object_list(out, t, "buildPhases", phase_id, "$phase_id /* Embed Frameworks */")
+                        break
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+priv fn add_framework_reference_impl(pbx_text: str, framework_name: str, framework_path: str, embed: bool) -> str {
+    let out = pbx_text.clone()
+    let ftype = framework_file_type(if framework_name.is_empty() { framework_path } else { framework_name })
+    let src_tree = if framework_path.starts_with("/") { "\"<absolute>\"" } else { "\"<group>\"" }
+    let name_cmt = pbx_comment(framework_name)
+    let fw_cmt = pbx_comment("$framework_name in Frameworks")
+
+    let file_ref_id = match find_file_ref_id_by_path(out, framework_path) {
+        .Some(existing) => existing
+        .None => {
+            let new_id = pbx_uuid("PBXFileReference:framework:$framework_path:$framework_name")
+            let entry = "\t\t$new_id $name_cmt = {isa = PBXFileReference; lastKnownFileType = $ftype; name = ${pbx_quote(framework_name)}; path = ${pbx_quote(framework_path)}; sourceTree = $src_tree; };\n"
+            out = insert_into_section(out, "PBXFileReference", entry)
+            new_id
+        }
+    }
+    let build_file_id = match find_build_file_for_ref(out, "fileRef", file_ref_id, false) {
+        .Some(existing) => existing
+        .None => {
+            let new_id = pbx_uuid("PBXBuildFile:framework:$framework_path:$framework_name")
+            let entry = "\t\t$new_id $fw_cmt = {isa = PBXBuildFile; fileRef = $file_ref_id $name_cmt; };\n"
+            out = insert_into_section(out, "PBXBuildFile", entry)
+            new_id
+        }
+    }
+
+    out = ensure_child_in_group(out, "Frameworks", GroupChildRef { id: file_ref_id.clone(), comment: framework_name.clone() })
+    let app_phases = collect_phase_ids_for_targets(out, find_main_app_targets(out))
+    out = append_build_file_to_phases(out, "PBXFrameworksBuildPhase", app_phases, true, build_file_id, "$build_file_id $fw_cmt")
+
+    if embed {
+        let embed_cmt = pbx_comment("$framework_name in Embed Frameworks")
+        let embed_file_id = match find_build_file_for_ref(out, "fileRef", file_ref_id, true) {
+            .Some(existing) => existing
+            .None => {
+                let new_id = pbx_uuid("PBXBuildFile:embed:$framework_path:$framework_name")
+                let entry = "\t\t$new_id $embed_cmt = {isa = PBXBuildFile; fileRef = $file_ref_id $name_cmt; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };\n"
+                out = insert_into_section(out, "PBXBuildFile", entry)
+                new_id
+            }
+        }
+        out = ensure_embed_build_file_in_phase(out, embed_file_id, framework_name, [])
+    }
+    out
+}
+
+priv fn add_source_file_impl(pbx_text: str, file_name: str, rel_path: str) -> str {
+    let out = pbx_text.clone()
+    let ftype = source_file_type(file_name)
+    let name_cmt = pbx_comment(file_name)
+    let src_cmt = pbx_comment("$file_name in Sources")
+
+    let file_ref_id = match find_file_ref_id_by_path(out, rel_path) {
+        .Some(existing) => existing
+        .None => {
+            let new_id = pbx_uuid("PBXFileReference:source:$rel_path:$file_name")
+            let entry = "\t\t$new_id $name_cmt = {isa = PBXFileReference; lastKnownFileType = $ftype; name = ${pbx_quote(file_name)}; path = ${pbx_quote(rel_path)}; sourceTree = \"<group>\"; };\n"
+            out = insert_into_section(out, "PBXFileReference", entry)
+            new_id
+        }
+    }
+    out = ensure_child_in_group(out, "", GroupChildRef { id: file_ref_id.clone(), comment: file_name.clone() })
+    if ftype == "sourcecode.c.h" { return out }
+
+    let build_file_id = match find_build_file_for_ref(out, "fileRef", file_ref_id, false) {
+        .Some(existing) => existing
+        .None => {
+            let new_id = pbx_uuid("PBXBuildFile:source:$rel_path:$file_name")
+            let entry = "\t\t$new_id $src_cmt = {isa = PBXBuildFile; fileRef = $file_ref_id $name_cmt; };\n"
+            out = insert_into_section(out, "PBXBuildFile", entry)
+            new_id
+        }
+    }
+    let app_phases = collect_phase_ids_for_targets(out, find_main_app_targets(out))
+    append_build_file_to_phases(out, "PBXSourcesBuildPhase", app_phases, false, build_file_id, "$build_file_id $src_cmt")
+}
+
+priv fn spm_req_kv(kind: str, field: str, raw_val: str) -> str {
+    let q = pbx_quote(raw_val.trim())
+    if field == "branch" {
+        "{\n\t\t\t\tbranch = $q;\n\t\t\t\tkind = $kind;\n\t\t\t}"
+    } else {
+        "{\n\t\t\t\tkind = $kind;\n\t\t\t\t$field = $q;\n\t\t\t}"
+    }
+}
+
+priv fn format_spm_requirement(version_rule: str) -> str {
+    let r = version_rule.trim()
+    if r.is_empty() { return spm_req_kv("upToNextMajorVersion", "minimumVersion", "1.0.0") }
+    if r.starts_with("branch:") { return spm_req_kv("branch", "branch", slice_owned(r, 7, r.len())) }
+    if r.starts_with("revision:") { return spm_req_kv("revision", "revision", slice_owned(r, 9, r.len())) }
+    if r.starts_with("exact:") { return spm_req_kv("exactVersion", "version", slice_owned(r, 6, r.len())) }
+    if r.starts_with("upToNextMinorVersion:") { return spm_req_kv("upToNextMinorVersion", "minimumVersion", slice_owned(r, 21, r.len())) }
+    if r.starts_with("upToNextMajorVersion:") { return spm_req_kv("upToNextMajorVersion", "minimumVersion", slice_owned(r, 21, r.len())) }
+    if r.starts_with("~>") { return spm_req_kv("upToNextMinorVersion", "minimumVersion", slice_owned(r, 2, r.len())) }
+    if r.starts_with("^") { return spm_req_kv("upToNextMajorVersion", "minimumVersion", slice_owned(r, 1, r.len())) }
+    if (try r.find("..")).ok() is .Some(pos) {
+        let lo = pbx_quote(slice_owned(r, 0, pos).trim())
+        let hi = pbx_quote(slice_owned(r, pos + 2, r.len()).trim())
+        return "{\n\t\t\t\tkind = versionRange;\n\t\t\t\tmaximumVersion = $hi;\n\t\t\t\tminimumVersion = $lo;\n\t\t\t}"
+    }
+    spm_req_kv("upToNextMajorVersion", "minimumVersion", r)
+}
+
+priv fn add_spm_package_impl(pbx_text: str, spec: SpmPackageInput) -> str {
+    let loc: SpmLocation = match spec.location {
+        .Some(l) => l
+        .None => .Remote { url: spec.repo_url.clone(), requirement: spec.version_rule.clone() }
+    }
+    let out = pbx_text.clone()
+    let pkg_name = spec.pkg_name.trim()
+    let pkg_ref_id: str = ""
+    let pkg_ref_comment = ""
+
+    match loc {
+        .Remote { url, requirement } => {
+            let clean_url = url.trim()
+            if clean_url.is_empty() { return out }
+            if pkg_name.is_empty() { pkg_name = path_basename(clean_url) }
+            pkg_ref_comment = pbx_comment("XCRemoteSwiftPackageReference \"$pkg_name\"")
+            for existing in parse_section_objects(out, "XCRemoteSwiftPackageReference") {
+                if get_object_field_value(out, existing, "repositoryURL") == .Some(clean_url.clone()) {
+                    pkg_ref_id = existing.id.clone(); break
+                }
+            }
+            if pkg_ref_id.is_empty() {
+                pkg_ref_id = pbx_uuid("XCRemoteSwiftPackageReference:$clean_url:$pkg_name")
+                let req_block = format_spm_requirement(requirement)
+                let entry = "\t\t$pkg_ref_id $pkg_ref_comment = {\n\t\t\tisa = XCRemoteSwiftPackageReference;\n\t\t\trepositoryURL = ${pbx_quote(clean_url)};\n\t\t\trequirement = $req_block;\n\t\t};\n"
+                out = insert_into_section(out, "XCRemoteSwiftPackageReference", entry)
+            }
+        }
+        .Local { path } => {
+            let clean_path = path.trim()
+            if clean_path.is_empty() { return out }
+            if pkg_name.is_empty() { pkg_name = path_basename(clean_path) }
+            pkg_ref_comment = pbx_comment("XCLocalSwiftPackageReference \"$pkg_name\"")
+            for existing in parse_section_objects(out, "XCLocalSwiftPackageReference") {
+                if get_object_field_value(out, existing, "relativePath") == .Some(clean_path.clone()) {
+                    pkg_ref_id = existing.id.clone(); break
+                }
+            }
+            if pkg_ref_id.is_empty() {
+                pkg_ref_id = pbx_uuid("XCLocalSwiftPackageReference:$clean_path:$pkg_name")
+                let entry = "\t\t$pkg_ref_id $pkg_ref_comment = {\n\t\t\tisa = XCLocalSwiftPackageReference;\n\t\t\trelativePath = ${pbx_quote(clean_path)};\n\t\t};\n"
+                out = insert_into_section(out, "XCLocalSwiftPackageReference", entry)
+            }
+        }
+    }
+
+    if find_project_object(out) is .Some(proj) {
+        out = append_to_object_list(out, proj, "packageReferences", pkg_ref_id, "$pkg_ref_id $pkg_ref_comment")
+    }
+
+    let products: Vec<str> = if spec.product_names.is_empty() && !pkg_name.is_empty() { [pkg_name.clone()] } else { spec.product_names.clone() }
+    for prod in products {
+        let p_clean = prod.trim()
+        if p_clean.is_empty() { continue }
+        let prod_cmt = pbx_comment(p_clean)
+        let fw_cmt = pbx_comment("$p_clean in Frameworks")
+        let prod_id: str = ""
+        for existing in parse_section_objects(out, "XCSwiftPackageProductDependency") {
+            if get_object_field_value(out, existing, "package") == .Some(pkg_ref_id.clone())
+                && get_object_field_value(out, existing, "productName") == .Some(p_clean.clone())
+            {
+                prod_id = existing.id.clone(); break
+            }
+        }
+        if prod_id.is_empty() {
+            prod_id = pbx_uuid("XCSwiftPackageProductDependency:$pkg_ref_id:$p_clean")
+            let entry = "\t\t$prod_id $prod_cmt = {\n\t\t\tisa = XCSwiftPackageProductDependency;\n\t\t\tpackage = $pkg_ref_id $pkg_ref_comment;\n\t\t\tproductName = ${pbx_quote(p_clean)};\n\t\t};\n"
+            out = insert_into_section(out, "XCSwiftPackageProductDependency", entry)
+        }
+
+        let target_ids: Vec<str> = []
+        for t in find_matching_targets(out, spec.targets) { target_ids.push(t.id.clone()) }
+        for tid in target_ids {
+            for t in parse_section_objects(out, "PBXNativeTarget") {
+                if t.id == tid {
+                    out = append_to_object_list(out, t, "packageProductDependencies", prod_id, "$prod_id $prod_cmt")
+                    break
+                }
+            }
+        }
+
+        let bf_id = match find_build_file_for_ref(out, "productRef", prod_id, false) {
+            .Some(existing) => existing
+            .None => {
+                let new_bf = pbx_uuid("PBXBuildFile:spm:$prod_id")
+                let bf_entry = "\t\t$new_bf $fw_cmt = {isa = PBXBuildFile; productRef = $prod_id $prod_cmt; };\n"
+                out = insert_into_section(out, "PBXBuildFile", bf_entry)
+                new_bf
+            }
+        }
+        let target_phases = collect_phase_ids_for_targets(out, find_matching_targets(out, spec.targets))
+        out = append_build_file_to_phases(out, "PBXFrameworksBuildPhase", target_phases, true, bf_id, "$bf_id $fw_cmt")
+
+        if spec.embed {
+            let embed_cmt = pbx_comment("$p_clean in Embed Frameworks")
+            let embed_bf_id = match find_build_file_for_ref(out, "productRef", prod_id, true) {
+                .Some(existing) => existing
+                .None => {
+                    let new_id = pbx_uuid("PBXBuildFile:spm-embed:$prod_id")
+                    let entry = "\t\t$new_id $embed_cmt = {isa = PBXBuildFile; productRef = $prod_id $prod_cmt; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };\n"
+                    out = insert_into_section(out, "PBXBuildFile", entry)
+                    new_id
+                }
+            }
+            out = ensure_embed_build_file_in_phase(out, embed_bf_id, p_clean, spec.targets)
+        }
+    }
+    out
+}
+
+priv fn render_widget_build_config(cfg_id: str, cfg_name: str, spec: WidgetExtensionSpec) -> str {
+    let q_plist = pbx_quote(spec.info_plist_rel_path)
+    let q_bundle = pbx_quote(spec.bundle_id)
+    "\t\t$cfg_id /* $cfg_name */ = {\n\t\t\tisa = XCBuildConfiguration;\n\t\t\tbuildSettings = {\n\t\t\t\tINFOPLIST_FILE = $q_plist;\n\t\t\t\tLD_RUNPATH_SEARCH_PATHS = (\n\t\t\t\t\t\"$(inherited)\",\n\t\t\t\t\t\"@executable_path/Frameworks\",\n\t\t\t\t\t\"@executable_path/../../Frameworks\",\n\t\t\t\t);\n\t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = $q_bundle;\n\t\t\t\tPRODUCT_NAME = \"$(TARGET_NAME)\";\n\t\t\t\tSKIP_INSTALL = YES;\n\t\t\t};\n\t\t\tname = $cfg_name;\n\t\t};\n"
+}
+
+priv fn add_widget_extension_target_impl(pbx_text: str, spec: WidgetExtensionSpec) -> str {
+    let widget_name = spec.widget_name
+    for target in parse_section_objects(pbx_text, "PBXNativeTarget") {
+        if get_object_field_value(pbx_text, target, "name") == .Some(widget_name.clone()) {
+            return pbx_text.clone()
+        }
+    }
+
+    let out = pbx_text.clone()
+    let target_id = pbx_uuid("PBXNativeTarget:widget:$widget_name")
+    let config_list_id = pbx_uuid("XCConfigurationList:widget:$widget_name")
+    let debug_cfg_id = pbx_uuid("XCBuildConfiguration:widget:$widget_name:Debug")
+    let release_cfg_id = pbx_uuid("XCBuildConfiguration:widget:$widget_name:Release")
+    let sources_phase_id = pbx_uuid("PBXSourcesBuildPhase:widget:$widget_name")
+    let frameworks_phase_id = pbx_uuid("PBXFrameworksBuildPhase:widget:$widget_name")
+    let resources_phase_id = pbx_uuid("PBXResourcesBuildPhase:widget:$widget_name")
+    let product_ref_id = pbx_uuid("PBXFileReference:widget-product:$widget_name.appex")
+    let swift_file_ref_id = pbx_uuid("PBXFileReference:widget-swift:${spec.swift_rel_path}")
+    let swift_build_file_id = pbx_uuid("PBXBuildFile:widget-swift:${spec.swift_rel_path}")
+    let plist_file_ref_id = pbx_uuid("PBXFileReference:widget-plist:${spec.info_plist_rel_path}")
+
+    let q_widget = pbx_quote(widget_name)
+    let q_appex = pbx_quote("$widget_name.appex")
+    let q_swift = pbx_quote(spec.swift_rel_path)
+    let q_plist = pbx_quote(spec.info_plist_rel_path)
+
+    let cmt_widget = pbx_comment(widget_name)
+    let cmt_appex = pbx_comment("$widget_name.appex")
+    let cmt_swift = pbx_comment("$widget_name.swift")
+    let cmt_swift_src = pbx_comment("$widget_name.swift in Sources")
+    let cmt_cfg_list = pbx_comment("Build configuration list for PBXNativeTarget \"$widget_name\"")
+
+    out = insert_into_section(out, "PBXBuildFile", "\t\t$swift_build_file_id $cmt_swift_src = {isa = PBXBuildFile; fileRef = $swift_file_ref_id $cmt_swift; };\n")
+    let file_refs = std.bytes.Bytes.new()
+    file_refs.push_str("\t\t$product_ref_id $cmt_appex = {isa = PBXFileReference; explicitFileType = \"wrapper.app-extension\"; includeInIndex = 0; path = $q_appex; sourceTree = BUILT_PRODUCTS_DIR; };\n")
+    file_refs.push_str("\t\t$swift_file_ref_id $cmt_swift = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = $q_swift; sourceTree = \"<group>\"; };\n")
+    file_refs.push_str("\t\t$plist_file_ref_id /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = $q_plist; sourceTree = \"<group>\"; };\n")
+    out = insert_into_section(out, "PBXFileReference", file_refs.to_str() ?? "")
+    out = insert_into_section(out, "PBXSourcesBuildPhase", "\t\t$sources_phase_id /* Sources */ = {\n\t\t\tisa = PBXSourcesBuildPhase;\n\t\t\tbuildActionMask = 2147483647;\n\t\t\tfiles = (\n\t\t\t\t$swift_build_file_id $cmt_swift_src,\n\t\t\t);\n\t\t\trunOnlyForDeploymentPostprocessing = 0;\n\t\t};\n")
+    out = insert_into_section(out, "PBXFrameworksBuildPhase", "\t\t$frameworks_phase_id /* Frameworks */ = {\n\t\t\tisa = PBXFrameworksBuildPhase;\n\t\t\tbuildActionMask = 2147483647;\n\t\t\tfiles = (\n\t\t\t);\n\t\t\trunOnlyForDeploymentPostprocessing = 0;\n\t\t};\n")
+    out = insert_into_section(out, "PBXResourcesBuildPhase", "\t\t$resources_phase_id /* Resources */ = {\n\t\t\tisa = PBXResourcesBuildPhase;\n\t\t\tbuildActionMask = 2147483647;\n\t\t\tfiles = (\n\t\t\t);\n\t\t\trunOnlyForDeploymentPostprocessing = 0;\n\t\t};\n")
+    out = insert_into_section(out, "XCBuildConfiguration", "${render_widget_build_config(debug_cfg_id, "Debug", spec)}${render_widget_build_config(release_cfg_id, "Release", spec)}")
+    out = insert_into_section(out, "XCConfigurationList", "\t\t$config_list_id $cmt_cfg_list = {\n\t\t\tisa = XCConfigurationList;\n\t\t\tbuildConfigurations = (\n\t\t\t\t$debug_cfg_id /* Debug */,\n\t\t\t\t$release_cfg_id /* Release */,\n\t\t\t);\n\t\t\tdefaultConfigurationIsVisible = 0;\n\t\t\tdefaultConfigurationName = Release;\n\t\t};\n")
+    out = insert_into_section(out, "PBXNativeTarget", "\t\t$target_id $cmt_widget = {\n\t\t\tisa = PBXNativeTarget;\n\t\t\tbuildConfigurationList = $config_list_id $cmt_cfg_list;\n\t\t\tbuildPhases = (\n\t\t\t\t$sources_phase_id /* Sources */,\n\t\t\t\t$frameworks_phase_id /* Frameworks */,\n\t\t\t\t$resources_phase_id /* Resources */,\n\t\t\t);\n\t\t\tbuildRules = (\n\t\t\t);\n\t\t\tdependencies = (\n\t\t\t);\n\t\t\tname = $q_widget;\n\t\t\tproductName = $q_widget;\n\t\t\tproductReference = $product_ref_id $cmt_appex;\n\t\t\tproductType = \"com.apple.product-type.app-extension\";\n\t\t};\n")
+
+    if find_group_by_name_or_id(out, "Products", .None) is .Some(prod_grp) {
+        out = append_to_object_list(out, prod_grp, "children", product_ref_id, "$product_ref_id $cmt_appex")
+    }
+    if find_project_object(out) is .Some(proj) {
+        out = append_to_object_list(out, proj, "targets", target_id, "$target_id $cmt_widget")
+    }
+    out
+}

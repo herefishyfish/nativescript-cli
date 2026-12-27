@@ -1,0 +1,736 @@
+namespace ns.core.config
+
+// =========================================================================
+// Pure TS/JS/JSON Lexer, Escape Decoder & Declaration Scanners
+// =========================================================================
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_valid_js_ident(s: str) -> bool {
+    if s.is_empty() || !is_ident_start(s.byte(0)) {
+        return false
+    }
+    for i in 1..s.len() {
+        if !is_ident_cont(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex_val(b: u8) -> u32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_u32() + 10u32
+    } else {
+        (b - 'A').to_u32() + 10u32
+    }
+}
+
+priv fn skip_ws_and_comments(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    while i < n {
+        let c = src.byte(i)
+        if is_ws(c) {
+            i += 1
+        } else if c == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+            }
+        } else if c == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            i += 2
+            let closed = false
+            while i + 1 < n {
+                if src.byte(i) == '*' && src.byte(i + 1) == '/' {
+                    i += 2
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed {
+                i = n
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn skip_semis(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = skip_ws_and_comments(src, start)
+    while i < n && src.byte(i) == ';' {
+        i = skip_ws_and_comments(src, i + 1)
+    }
+    i
+}
+
+priv fn match_word(src: str, pos: u64, word: str) -> bool {
+    let wlen = word.len()
+    if pos + wlen > src.len() { return false }
+    for j in 0..wlen {
+        if src.byte(pos + j) != word.byte(j) { return false }
+    }
+    if pos + wlen < src.len() && is_ident_cont(src.byte(pos + wlen)) {
+        return false
+    }
+    true
+}
+
+priv fn read_ident(src: str, start: u64) -> (str, u64) {
+    let n = src.len()
+    let j = start
+    if j < n && is_ident_start(src.byte(j)) {
+        j += 1
+        while j < n && is_ident_cont(src.byte(j)) {
+            j += 1
+        }
+    }
+    let v: view str = src[start..j]
+    (v.to_owned(), j)
+}
+
+/// If `pos` starts `module . exports =`, returns the position immediately after `=` (ws/comments skipped).
+priv fn skip_module_exports_assign(src: str, pos: u64) -> Option<u64> {
+    let n = src.len()
+    if !match_word(src, pos, "module") { return .None }
+    let after_mod = skip_ws_and_comments(src, pos + 6)
+    if after_mod >= n || src.byte(after_mod) != '.' { return .None }
+    let after_dot = skip_ws_and_comments(src, after_mod + 1)
+    if !match_word(src, after_dot, "exports") { return .None }
+    let after_exp = skip_ws_and_comments(src, after_dot + 7)
+    if after_exp >= n || src.byte(after_exp) != '=' { return .None }
+    .Some(skip_ws_and_comments(src, after_exp + 1))
+}
+
+priv fn skip_quoted_raw(src: str, start: u64) -> u64 {
+    let n = src.len()
+    if start >= n { return start }
+    let quote = src.byte(start)
+    let i = start + 1
+    if quote == '`' {
+        let brace_depth: u64 = 0
+        while i < n {
+            let c = src.byte(i)
+            if c == '\\' && i + 1 < n {
+                i += 2
+            } else if brace_depth == 0 && c == '`' {
+                return i + 1
+            } else if c == '$' && i + 1 < n && src.byte(i + 1) == '{' {
+                brace_depth += 1
+                i += 2
+            } else if brace_depth > 0 {
+                if c == '\'' || c == '"' || c == '`' {
+                    i = skip_quoted_raw(src, i)
+                } else if c == '/' && i + 1 < n && (src.byte(i + 1) == '/' || src.byte(i + 1) == '*') {
+                    i = skip_ws_and_comments(src, i)
+                } else if c == '{' {
+                    brace_depth += 1
+                    i += 1
+                } else if c == '}' {
+                    brace_depth -= 1
+                    i += 1
+                } else {
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+        }
+        return n
+    }
+    while i < n {
+        let c = src.byte(i)
+        if c == '\\' && i + 1 < n {
+            i += 2
+        } else if c == quote {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+/// Encodes a Unicode scalar value into UTF-8 bytes via `std.text.Builder.push_scalar`.
+/// Rejects surrogates (`0xD800..=0xDFFF`) and code points above `0x10FFFF`.
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) -> bool {
+    if (cp >= 0xD800u32 && cp <= 0xDFFFu32) || cp > 0x10FFFFu32 {
+        return false
+    }
+    let tb = std.text.Builder.new()
+    let _ = tb.push_scalar(cp)
+    out.push_str(tb.to_str())
+    true
+}
+
+priv fn parse_hex4(src: str, pos: u64) -> Option<u32> {
+    if pos + 4 > src.len() { return .None }
+    if !is_hex_digit(src.byte(pos))
+        || !is_hex_digit(src.byte(pos + 1))
+        || !is_hex_digit(src.byte(pos + 2))
+        || !is_hex_digit(src.byte(pos + 3))
+    {
+        return .None
+    }
+    let v = (hex_val(src.byte(pos)) << 12)
+        | (hex_val(src.byte(pos + 1)) << 8)
+        | (hex_val(src.byte(pos + 2)) << 4)
+        | hex_val(src.byte(pos + 3))
+    .Some(v)
+}
+
+priv fn decode_js_escape(src: str, slash_pos: u64, mut out: std.bytes.Bytes) -> Result<u64, str> {
+    let n = src.len()
+    if slash_pos + 1 >= n {
+        return .Err("unterminated escape sequence")
+    }
+    let nxt = src.byte(slash_pos + 1)
+    if nxt == '\'' || nxt == '"' || nxt == '`' || nxt == '\\' || nxt == '/' || nxt == '$' {
+        out.push_byte(nxt)
+        .Ok(slash_pos + 2)
+    } else if nxt == 'n' {
+        out.push_byte('\n')
+        .Ok(slash_pos + 2)
+    } else if nxt == 'r' {
+        out.push_byte('\r')
+        .Ok(slash_pos + 2)
+    } else if nxt == 't' {
+        out.push_byte('\t')
+        .Ok(slash_pos + 2)
+    } else if nxt == 'b' {
+        out.push_byte(8u8)
+        .Ok(slash_pos + 2)
+    } else if nxt == 'f' {
+        out.push_byte(12u8)
+        .Ok(slash_pos + 2)
+    } else if nxt == 'v' {
+        out.push_byte(11u8)
+        .Ok(slash_pos + 2)
+    } else if nxt == '0' && (slash_pos + 2 >= n || !is_digit(src.byte(slash_pos + 2))) {
+        out.push_byte(0u8)
+        .Ok(slash_pos + 2)
+    } else if nxt == '\n' {
+        .Ok(slash_pos + 2)
+    } else if nxt == '\r' && slash_pos + 2 < n && src.byte(slash_pos + 2) == '\n' {
+        .Ok(slash_pos + 3)
+    } else if nxt == 'x' {
+        if slash_pos + 3 < n && is_hex_digit(src.byte(slash_pos + 2)) && is_hex_digit(src.byte(slash_pos + 3)) {
+            let cp = (hex_val(src.byte(slash_pos + 2)) << 4) | hex_val(src.byte(slash_pos + 3))
+            if !push_utf8_scalar(mut out, cp) {
+                return .Err("invalid hex escape in string literal")
+            }
+            .Ok(slash_pos + 4)
+        } else {
+            .Err("invalid hex escape in string literal")
+        }
+    } else if nxt == 'u' {
+        if slash_pos + 2 < n && src.byte(slash_pos + 2) == '{' {
+            let j = slash_pos + 3
+            let cp: u32 = 0u32
+            let digits: u64 = 0
+            while j < n && src.byte(j) != '}' {
+                if !is_hex_digit(src.byte(j)) || digits >= 6 {
+                    return .Err("invalid unicode code point escape")
+                }
+                cp = (cp << 4) | hex_val(src.byte(j))
+                digits += 1
+                j += 1
+            }
+            if j >= n || digits == 0 || !push_utf8_scalar(mut out, cp) {
+                return .Err("invalid unicode code point escape")
+            }
+            .Ok(j + 1)
+        } else {
+            let .Some(u1) = parse_hex4(src, slash_pos + 2) else {
+                return .Err("invalid unicode escape in string literal")
+            }
+            if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                if slash_pos + 7 < n && src.byte(slash_pos + 6) == '\\' && src.byte(slash_pos + 7) == 'u' {
+                    if parse_hex4(src, slash_pos + 8) is .Some(u2) {
+                        if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                            let cp = 0x10000u32 + ((u1 - 0xD800u32) << 10) + (u2 - 0xDC00u32)
+                            if push_utf8_scalar(mut out, cp) {
+                                return .Ok(slash_pos + 12)
+                            }
+                        }
+                    }
+                }
+                return .Err("lone surrogate escape in string literal")
+            }
+            if !push_utf8_scalar(mut out, u1) {
+                return .Err("invalid unicode escape in string literal")
+            }
+            .Ok(slash_pos + 6)
+        }
+    } else {
+        out.push_byte(nxt)
+        .Ok(slash_pos + 2)
+    }
+}
+
+priv fn decode_quoted_string(src: str, start: u64) -> Result<(str, u64), str> {
+    let n = src.len()
+    let quote = src.byte(start)
+    let out = std.bytes.Bytes.new()
+    let i = start + 1
+    while i < n {
+        let c = src.byte(i)
+        if c == '\\' {
+            match decode_js_escape(src, i, mut out) {
+                .Ok(np) => i = np
+                .Err(e) => return .Err(e)
+            }
+        } else if c == quote {
+            let s = out.to_str() ?? ""
+            return .Ok((s, i + 1))
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    .Err("unterminated string literal")
+}
+
+priv fn scan_strict_number(src: str, start: u64) -> Result<(str, u64), (bool, str)> {
+    let n = src.len()
+    let j = start
+    if j < n && src.byte(j) == '-' { j += 1 }
+    if j >= n || !is_digit(src.byte(j)) {
+        return .Err((true, "unary minus on non-literal expression"))
+    }
+    if src.byte(j) == '0' && j + 1 < n {
+        let p2 = src.byte(j + 1)
+        if p2 == 'x' || p2 == 'X' || p2 == 'b' || p2 == 'B' || p2 == 'o' || p2 == 'O' || is_digit(p2) || p2 == '_' {
+            return .Err((true, "non-JSON JS numeric literal"))
+        }
+    }
+    while j < n && is_digit(src.byte(j)) { j += 1 }
+    if j < n && src.byte(j) == '_' { return .Err((true, "JS numeric separator literal")) }
+    if j < n && src.byte(j) == '.' {
+        j += 1
+        if j >= n || !is_digit(src.byte(j)) { return .Err((true, "non-JSON JS numeric literal")) }
+        while j < n && is_digit(src.byte(j)) { j += 1 }
+        if j < n && src.byte(j) == '_' { return .Err((true, "JS numeric separator literal")) }
+    }
+    if j < n && (src.byte(j) == 'e' || src.byte(j) == 'E') {
+        j += 1
+        if j < n && (src.byte(j) == '+' || src.byte(j) == '-') { j += 1 }
+        if j >= n || !is_digit(src.byte(j)) { return .Err((false, "invalid exponent in number literal")) }
+        while j < n && is_digit(src.byte(j)) { j += 1 }
+        if j < n && src.byte(j) == '_' { return .Err((true, "JS numeric separator literal")) }
+    }
+    if j < n && is_ident_cont(src.byte(j)) {
+        return .Err((true, "JS numeric suffix (e.g. BigInt)"))
+    }
+    let num_view: view str = src[start..j]
+    let num_str = num_view.to_owned()
+    if !ns.core.is_strict_json_number(num_str) {
+        return .Err((true, "non-JSON numeric literal"))
+    }
+    .Ok((num_str, j))
+}
+
+priv fn skip_balanced_delims(src: str, start: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
+    let n = src.len()
+    if start >= n || src.byte(start) != open_ch { return .None }
+    let depth: u64 = 1
+    let i = start + 1
+    while i < n {
+        let c = src.byte(i)
+        if c == '\'' || c == '"' || c == '`' {
+            i = skip_quoted_raw(src, i)
+        } else if c == '/' && i + 1 < n && (src.byte(i + 1) == '/' || src.byte(i + 1) == '*') {
+            i = skip_ws_and_comments(src, i)
+        } else if c == open_ch {
+            depth += 1
+            i += 1
+        } else if c == close_ch {
+            depth -= 1
+            if depth == 0 {
+                return .Some(i + 1)
+            }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Skips a TS type expression after `as`, `satisfies`, or `:`.
+priv fn skip_ts_type_annotation(src: str, start: u64) -> Option<u64> {
+    let n = src.len()
+    let i = skip_ws_and_comments(src, start)
+    if i >= n { return .None }
+    let first = src.byte(i)
+    if !is_ident_start(first) && first != '{' && first != '[' && first != '(' && first != '\'' && first != '"' && first != '-' && !is_digit(first) && first != '|' && first != '&' {
+        return .None
+    }
+    let angle_depth: u64 = 0
+    let paren_depth: u64 = 0
+    let brace_depth: u64 = 0
+    let bracket_depth: u64 = 0
+    let expect_atom = true
+    while i < n {
+        let c = src.byte(i)
+        let in_nested = angle_depth > 0 || paren_depth > 0 || brace_depth > 0 || bracket_depth > 0
+        if is_ws(c) || (c == '/' && i + 1 < n && (src.byte(i + 1) == '/' || src.byte(i + 1) == '*')) {
+            let saw_nl = false
+            let k = i
+            while k < n && is_ws(src.byte(k)) {
+                if src.byte(k) == '\n' { saw_nl = true }
+                k += 1
+            }
+            let next_i = skip_ws_and_comments(src, i)
+            if in_nested { i = next_i; continue }
+            if next_i >= n { i = next_i; break }
+            let nc = src.byte(next_i)
+            if nc == '|' || nc == '&' || nc == '<' || nc == '.' || nc == '[' || expect_atom {
+                i = next_i
+                continue
+            }
+            if saw_nl || (!match_word(src, next_i, "extends") && !match_word(src, next_i, "is") && !match_word(src, next_i, "keyof")) {
+                i = next_i
+                break
+            }
+            i = next_i
+            expect_atom = true
+            continue
+        }
+        if c == '\'' || c == '"' || c == '`' {
+            i = skip_quoted_raw(src, i)
+            expect_atom = false
+        } else if c == '<' { angle_depth += 1; i += 1; expect_atom = true
+        } else if c == '>' { if angle_depth == 0 { break }; angle_depth -= 1; i += 1; expect_atom = false
+        } else if c == '(' { paren_depth += 1; i += 1; expect_atom = true
+        } else if c == ')' { if paren_depth == 0 { break }; paren_depth -= 1; i += 1; expect_atom = false
+        } else if c == '{' { brace_depth += 1; i += 1; expect_atom = true
+        } else if c == '}' { if brace_depth == 0 { break }; brace_depth -= 1; i += 1; expect_atom = false
+        } else if c == '[' { bracket_depth += 1; i += 1; expect_atom = false
+        } else if c == ']' { if bracket_depth == 0 { break }; bracket_depth -= 1; i += 1; expect_atom = false
+        } else if c == '|' || c == '&' { i += 1; expect_atom = true
+        } else if c == '=' && i + 1 < n && src.byte(i + 1) == '>' && in_nested { i += 2; expect_atom = true
+        } else if c == '=' || c == ';' || c == ',' || c == '?' || c == ':' {
+            if !in_nested { break }
+            i += 1
+            expect_atom = true
+        } else if is_ident_start(c) {
+            let (kw, next_i) = read_ident(src, i)
+            expect_atom = kw == "keyof" || kw == "typeof" || kw == "readonly" || kw == "infer" || kw == "extends" || kw == "is" || kw == "unique"
+            i = next_i
+        } else if is_digit(c) || c == '.' {
+            i += 1
+            expect_atom = false
+        } else if c == '-' && expect_atom {
+            i += 1
+        } else {
+            if !in_nested { break }
+            i += 1
+        }
+    }
+    if angle_depth != 0 || paren_depth != 0 || brace_depth != 0 || bracket_depth != 0 {
+        return .None
+    }
+    .Some(i)
+}
+
+/// If `pos` starts `as <Type>` or `satisfies <Type>`, skips it and returns `.Some(.Ok(next_pos))`
+/// or `.Some(.Err(reason))`; returns `.None` if neither keyword is present.
+priv fn try_skip_ts_assertion(src: str, pos: u64) -> Option<Result<u64, str>> {
+    if match_word(src, pos, "as") {
+        match skip_ts_type_annotation(src, pos + 2) {
+            .Some(np) => .Some(.Ok(np))
+            .None => .Some(.Err("complex TypeScript type assertion"))
+        }
+    } else if match_word(src, pos, "satisfies") {
+        match skip_ts_type_annotation(src, pos + 9) {
+            .Some(np) => .Some(.Ok(np))
+            .None => .Some(.Err("complex TypeScript satisfies assertion"))
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn is_builtin_ns_module(mod_name: str) -> bool {
+    mod_name == "nativescript" || mod_name == "@nativescript/core" || mod_name == "@nativescript/core/config"
+}
+
+/// Skips an invalid token inside a named import specifier list `{ ... }`, advancing strictly to `,`, `}`, or `stmt_end`.
+priv fn skip_invalid_import_token(src: str, start: u64, limit: u64) -> u64 {
+    let p = start
+    while p < limit && src.byte(p) != ',' && src.byte(p) != '}' {
+        let bc = src.byte(p)
+        if bc == '\'' || bc == '"' || bc == '`' {
+            let np = skip_quoted_raw(src, p)
+            p = if np > limit { limit } else if np > p { np } else { p + 1 }
+        } else if bc == '/' && p + 1 < limit && (src.byte(p + 1) == '/' || src.byte(p + 1) == '*') {
+            let np = skip_ws_and_comments(src, p)
+            p = if np > limit { limit } else if np > p { np } else { p + 1 }
+        } else {
+            p += 1
+        }
+    }
+    if p < limit && src.byte(p) == ',' { p += 1 }
+    p
+}
+
+/// Parses a single leading `import ...;` statement.
+/// Pure `type` imports and built-in NativeScript config imports are ignored.
+/// Non-type value imports from other modules are recorded in `runtime_imports`.
+/// Supports ES2022 string-literal specifiers (`import { "a-b" as ab } from './cfg'`) and safely skips invalid tokens.
+priv fn process_import_stmt(src: str, start: u64, mut runtime_imports: Set<str>) -> Result<u64, str> {
+    let n = src.len()
+    let i = skip_ws_and_comments(src, start + 6)
+    if i >= n { return .Err("incomplete import statement") }
+    if src.byte(i) == '(' || src.byte(i) == '.' {
+        return .Err("dynamic import expression")
+    }
+
+    let is_type_only = false
+    if match_word(src, i, "type") {
+        let after_t = skip_ws_and_comments(src, i + 4)
+        if after_t < n && !match_word(src, after_t, "from") && src.byte(after_t) != ',' {
+            is_type_only = true
+            i = after_t
+        }
+    }
+
+    let stmt_end = i
+    let saw_module_quote = false
+    let brace_depth: u64 = 0
+    while stmt_end < n {
+        let c = src.byte(stmt_end)
+        if c == '\'' || c == '"' {
+            stmt_end = skip_quoted_raw(src, stmt_end)
+            if brace_depth == 0 { saw_module_quote = true }
+        } else if c == '/' && stmt_end + 1 < n && (src.byte(stmt_end + 1) == '/' || src.byte(stmt_end + 1) == '*') {
+            stmt_end = skip_ws_and_comments(src, stmt_end)
+        } else if c == '{' {
+            brace_depth += 1
+            stmt_end += 1
+        } else if c == '}' {
+            if brace_depth > 0 { brace_depth -= 1 }
+            stmt_end += 1
+        } else if brace_depth == 0 && c == ';' {
+            stmt_end += 1
+            break
+        } else if brace_depth == 0 && c == '\n' && saw_module_quote {
+            stmt_end += 1
+            break
+        } else {
+            stmt_end += 1
+        }
+    }
+
+    if is_type_only {
+        return .Ok(stmt_end)
+    }
+
+    let first_c = src.byte(i)
+    if first_c == '\'' || first_c == '"' {
+        return .Err("side-effect import statement")
+    }
+
+    let names: Vec<str> = []
+    let saw_invalid_spec = false
+    let p = i
+    let found_from = false
+    while p < stmt_end {
+        p = skip_ws_and_comments(src, p)
+        if p >= stmt_end { break }
+        let outer_start = p
+        let c = src.byte(p)
+        if c == ';' { break }
+        if match_word(src, p, "from") {
+            p = skip_ws_and_comments(src, p + 4)
+            found_from = true
+            break
+        }
+        if c == ',' {
+            p += 1
+        } else if c == '*' {
+            p = skip_ws_and_comments(src, p + 1)
+            if match_word(src, p, "as") {
+                p = skip_ws_and_comments(src, p + 2)
+                let (alias, np) = read_ident(src, p)
+                if !alias.is_empty() { names.push(move alias) }
+                p = np
+            }
+        } else if c == '{' {
+            p = skip_ws_and_comments(src, p + 1)
+            while p < stmt_end && src.byte(p) != '}' {
+                p = skip_ws_and_comments(src, p)
+                if p >= stmt_end || src.byte(p) == '}' { break }
+                let iter_start = p
+                let spec_is_type = false
+                if match_word(src, p, "type") {
+                    let after_tp = skip_ws_and_comments(src, p + 4)
+                    if after_tp < stmt_end && !match_word(src, after_tp, "as") {
+                        let ac = src.byte(after_tp)
+                        if is_ident_start(ac) || ac == '\'' || ac == '"' {
+                            spec_is_type = true
+                            p = after_tp
+                        }
+                    }
+                }
+                let local_name = ""
+                let sc = src.byte(p)
+                let is_str_spec = false
+                if sc == '\'' || sc == '"' {
+                    is_str_spec = true
+                    let np = match decode_quoted_string(src, p) {
+                        .Ok((_, end_q)) => end_q
+                        .Err(_) => {
+                            saw_invalid_spec = true
+                            skip_quoted_raw(src, p)
+                        }
+                    }
+                    p = skip_ws_and_comments(src, np)
+                } else if is_ident_start(sc) {
+                    let (orig, np) = read_ident(src, p)
+                    local_name = orig
+                    p = skip_ws_and_comments(src, np)
+                } else if sc == ',' {
+                    saw_invalid_spec = true
+                    p += 1
+                    continue
+                } else {
+                    saw_invalid_spec = true
+                    p = skip_invalid_import_token(src, p, stmt_end)
+                    continue
+                }
+
+                let saw_as = false
+                if p < stmt_end && match_word(src, p, "as") {
+                    saw_as = true
+                    p = skip_ws_and_comments(src, p + 2)
+                    if p < stmt_end && is_ident_start(src.byte(p)) {
+                        let (alias, ap) = read_ident(src, p)
+                        if !alias.is_empty() { local_name = alias }
+                        p = skip_ws_and_comments(src, ap)
+                    } else {
+                        saw_invalid_spec = true
+                        local_name = ""
+                        p = skip_invalid_import_token(src, p, stmt_end)
+                        continue
+                    }
+                }
+                if is_str_spec && !saw_as {
+                    saw_invalid_spec = true
+                }
+                if !spec_is_type && !local_name.is_empty() {
+                    names.push(move local_name)
+                }
+                if p < stmt_end && src.byte(p) == ',' {
+                    p += 1
+                } else if p <= iter_start {
+                    saw_invalid_spec = true
+                    p += 1
+                }
+            }
+            if p < stmt_end && src.byte(p) == '}' {
+                p += 1
+            }
+        } else if is_ident_start(c) {
+            let (nm, np) = read_ident(src, p)
+            if !nm.is_empty() { names.push(move nm) }
+            p = np
+        } else {
+            p += 1
+        }
+        if p <= outer_start {
+            p = outer_start + 1
+        }
+    }
+
+    if saw_invalid_spec {
+        return .Err("invalid import specifier")
+    }
+    if !found_from || p >= stmt_end || (src.byte(p) != '\'' && src.byte(p) != '"') {
+        return .Err("complex import statement")
+    }
+    let Ok((mod_name, _)) = decode_quoted_string(src, p) else {
+        return .Err("invalid import module specifier")
+    }
+    if !is_builtin_ns_module(mod_name) {
+        for nm in names {
+            let _ = runtime_imports.insert(nm.clone())
+        }
+    }
+    .Ok(stmt_end)
+}
+
+/// Skips leading TS/JS `import ...;` statements (used by `locate_root_object` for strict `config set`).
+priv fn skip_imports(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = skip_ws_and_comments(src, start)
+    while i < n && match_word(src, i, "import") {
+        let scratch: Set<str> = Set.new()
+        match process_import_stmt(src, i, mut scratch) {
+            .Ok(np) => i = skip_ws_and_comments(src, np)
+            .Err(_) => return i
+        }
+    }
+    i
+}
+
+priv fn skip_interface_decl(src: str, start: u64) -> Option<u64> {
+    let n = src.len()
+    let i = skip_ws_and_comments(src, start + 9)
+    while i < n && src.byte(i) != '{' {
+        let c = src.byte(i)
+        if c == '\'' || c == '"' || c == '`' {
+            i = skip_quoted_raw(src, i)
+        } else if c == '/' && i + 1 < n && (src.byte(i + 1) == '/' || src.byte(i + 1) == '*') {
+            i = skip_ws_and_comments(src, i)
+        } else if c == ';' {
+            return .None
+        } else {
+            i += 1
+        }
+    }
+    let .Some(after_body) = skip_balanced_delims(src, i, '{', '}') else { return .None }
+    let tail = skip_ws_and_comments(src, after_body)
+    if tail < n && src.byte(tail) == ';' { .Some(tail + 1) } else { .Some(after_body) }
+}
+
+priv fn skip_type_alias_decl(src: str, start: u64) -> Option<u64> {
+    let n = src.len()
+    let i = skip_ws_and_comments(src, start + 4)
+    if i >= n || !is_ident_start(src.byte(i)) { return .None }
+    let (_, after_name) = read_ident(src, i)
+    i = skip_ws_and_comments(src, after_name)
+    if i < n && src.byte(i) == '<' {
+        let .Some(after_gen) = skip_balanced_delims(src, i, '<', '>') else { return .None }
+        i = skip_ws_and_comments(src, after_gen)
+    }
+    if i >= n || src.byte(i) != '=' { return .None }
+    let .Some(after_rhs) = skip_ts_type_annotation(src, i + 1) else { return .None }
+    let tail = skip_ws_and_comments(src, after_rhs)
+    if tail < n && src.byte(tail) == ';' { .Some(tail + 1) } else { .Some(after_rhs) }
+}

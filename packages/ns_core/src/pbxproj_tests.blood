@@ -256,3 +256,250 @@ test "pbx_add_spm_package_and_widget_extension_target" {
     assert w2.contains("WeatherWidget/WeatherWidget.swift")
     assert w2.contains("WeatherWidget/Info.plist")
 }
+
+test "pbx_spm_local_remote_targets_embed_and_apply_updates_idempotent" {
+    let base = rename_project(sample_pbxproj(), RenameProjectSpec {
+        old_name: "__PROJECT_NAME__",
+        new_name: "DemoApp",
+        bundle_id: "org.acme.demo",
+    })
+    let with_widget = add_widget_extension_target(base, WidgetExtensionSpec {
+        widget_name: "DemoWidget",
+        bundle_id: "org.acme.demo.DemoWidget",
+        swift_rel_path: "DemoWidget/DemoWidget.swift",
+        info_plist_rel_path: "DemoWidget/Info.plist",
+    })
+
+    // deterministic_pbx_id matches pbx_uuid
+    assert deterministic_pbx_id("spm-check") == pbx_uuid("spm-check")
+
+    let spms: Vec<ns.core.config.SpmPackageSpec> = [
+        ns.core.config.SpmPackageSpec {
+            name: "Lottie",
+            libs: ["Lottie"],
+            targets: ["DemoApp"],
+            embed: true,
+            repository_url: .Some("https://github.com/airbnb/lottie-ios.git"),
+            version: .Some("4.4.0"),
+        },
+        ns.core.config.SpmPackageSpec {
+            name: "LocalKit",
+            libs: ["LocalKit"],
+            targets: ["DemoApp"],
+            embed: true,
+            path: .Some("../packages/LocalKit"),
+        },
+    ]
+    let sources: Vec<str> = ["DemoApp/Bridge.swift", "DemoApp/Bridge.h"]
+    let u1 = apply_pbxproj_updates(with_widget, spms, sources, .Some("DemoApp/DemoApp.entitlements"))
+    let u2 = apply_pbxproj_updates(u1, spms, sources, .Some("DemoApp/DemoApp.entitlements"))
+    assert u1 == u2
+
+    assert u1.contains("/* Begin XCRemoteSwiftPackageReference section */")
+    assert u1.contains("/* Begin XCLocalSwiftPackageReference section */")
+    assert u1.contains("relativePath = ../packages/LocalKit;")
+    assert u1.contains("/* Begin PBXCopyFilesBuildPhase section */")
+    assert u1.contains("Lottie in Embed Frameworks")
+    assert u1.contains("LocalKit in Embed Frameworks")
+    assert u1.contains("CodeSignOnCopy")
+    assert u1.contains("Bridge.swift in Sources")
+    assert !u1.contains("Bridge.h in Sources")
+
+    // Verify SPM products attached to DemoApp only, NOT DemoWidget
+    for target in parse_section_objects(u1, "PBXNativeTarget") {
+        let tname = get_object_field_value(u1, target, "name") ?? ""
+        let deps = find_field_span(u1, target.body_start, target.body_end, "packageProductDependencies")
+        if tname == "DemoApp" {
+            assert deps.is_some()
+        } else if tname == "DemoWidget" {
+            assert deps.is_none()
+        }
+    }
+}
+
+test "pbx_entitlements_and_sources_scope_to_main_app_target_only" {
+    let base = rename_project(sample_pbxproj(), RenameProjectSpec {
+        old_name: "__PROJECT_NAME__",
+        new_name: "DemoApp",
+        bundle_id: "org.acme.demo",
+    })
+    let with_widget = add_widget_extension_target(base, WidgetExtensionSpec {
+        widget_name: "DemoWidget",
+        bundle_id: "org.acme.demo.DemoWidget",
+        swift_rel_path: "DemoWidget/DemoWidget.swift",
+        info_plist_rel_path: "DemoWidget/Info.plist",
+    })
+
+    // Both set_entitlements and set_build_setting("CODE_SIGN_ENTITLEMENTS", ...) must scope to main app target only
+    let e1 = set_entitlements(with_widget, "DemoApp/DemoApp.entitlements")
+    let e2 = set_build_setting(with_widget, "CODE_SIGN_ENTITLEMENTS", "DemoApp/DemoApp.entitlements")
+    assert e1 == e2
+
+    let widget_debug_id = pbx_uuid("XCBuildConfiguration:widget:DemoWidget:Debug")
+    let widget_release_id = pbx_uuid("XCBuildConfiguration:widget:DemoWidget:Release")
+    for cfg in parse_section_objects(e1, "XCBuildConfiguration") {
+        let .Some(bs) = find_field_span(e1, cfg.body_start, cfg.body_end, "buildSettings") else { continue }
+        let ent = find_field_span(e1, bs.val_start + 1, bs.val_end - 1, "CODE_SIGN_ENTITLEMENTS")
+        if cfg.id == "DDDDDDDDDDDDDDDDDDDDDDDD" || cfg.id == "EEEEEEEEEEEEEEEEEEEEEEEE" {
+            assert ent.is_some()
+        } else if cfg.id == widget_debug_id || cfg.id == widget_release_id || cfg.id == "CCCCCCCCCCCCCCCCCCCCCCCC" {
+            assert ent.is_none()
+        }
+    }
+
+    // add_source_file must not pollute widget target's PBXSourcesBuildPhase
+    let s1 = add_source_file(e1, "AppOnly.swift", "DemoApp/AppOnly.swift")
+    let widget_src_phase = pbx_uuid("PBXSourcesBuildPhase:widget:DemoWidget")
+    for ph in parse_section_objects(s1, "PBXSourcesBuildPhase") {
+        let .Some(files) = find_field_span(s1, ph.body_start, ph.body_end, "files") else { continue }
+        let items = parse_list_items(s1, files.val_start, files.val_end)
+        let app_bf_id = pbx_uuid("PBXBuildFile:source:DemoApp/AppOnly.swift:AppOnly.swift")
+        if ph.id == "999999999999999999999999" {
+            assert items.contains(app_bf_id)
+        } else if ph.id == widget_src_phase {
+            assert !items.contains(app_bf_id)
+        }
+    }
+}
+
+test "pbx_comment_sanitization_prevents_comment_breakout" {
+    let evil = "Foo */ evil = 1; /* Bar\nBaz"
+    let sanitized = sanitize_pbx_comment(evil)
+    assert !sanitized.contains("/*")
+    assert !sanitized.contains("*/")
+    assert !sanitized.contains("\n")
+
+    assert !sanitize_pbx_comment("/**/*/*/*/").contains("/*")
+    assert !sanitize_pbx_comment("/**/*/*/*/").contains("*/")
+
+    let p1 = add_framework_reference(sample_pbxproj(), evil, "plugins/evil/Foo.xcframework", true)
+    assert !p1.contains("/* Foo */")
+    assert p1.contains("/* Foo * / evil = 1; / * Bar Baz */")
+    // Verify the pbxproj still parses cleanly after inserting evil names
+    let refs = parse_section_objects(p1, "PBXFileReference")
+    assert refs.len() == 3
+
+    let p2 = add_spm_package(p1, SpmPackageInput {
+        pkg_name: "Pkg */ bad /*",
+        location: .Some(.Local { path: "../Pkg" }),
+        product_names: ["Prod */ bad /*"],
+        embed: true,
+    })
+    assert !p2.contains("/* XCLocalSwiftPackageReference \"Pkg */")
+    assert p2.contains("/* Prod * / bad / * */")
+    assert parse_section_objects(p2, "XCLocalSwiftPackageReference").len() == 1
+    assert parse_section_objects(p2, "XCSwiftPackageProductDependency").len() == 1
+}
+
+test "pbx_single_line_and_commaless_lists_append_without_corruption" {
+    let tricky_lines: Vec<str> = [
+        "// !$*UTF8*$!",
+        "{",
+        "\tarchiveVersion = 1;",
+        "\tobjects = {",
+        "/* Begin PBXFrameworksBuildPhase section */",
+        "\t\t444444444444444444444444 /* Frameworks */ = {",
+        "\t\t\tisa = PBXFrameworksBuildPhase;",
+        "\t\t\tfiles = ();",
+        "\t\t};",
+        "/* End PBXFrameworksBuildPhase section */",
+        "/* Begin PBXGroup section */",
+        "\t\t555555555555555555555555 = {",
+        "\t\t\tisa = PBXGroup;",
+        "\t\t\tchildren = (222222222222222222222222 /* main.m */);",
+        "\t\t\tsourceTree = \"<group>\";",
+        "\t\t};",
+        "/* End PBXGroup section */",
+        "/* Begin PBXProject section */",
+        "\t\tAAAAAAAAAAAAAAAAAAAAAAAA /* Project object */ = {",
+        "\t\t\tisa = PBXProject;",
+        "\t\t\tmainGroup = 555555555555555555555555;",
+        "\t\t\ttargets = (",
+        "\t\t\t\t777777777777777777777777 /* Demo */);",
+        "\t\t};",
+        "/* End PBXProject section */",
+        "/* Begin PBXSourcesBuildPhase section */",
+        "\t\t999999999999999999999999 /* Sources */ = {",
+        "\t\t\tisa = PBXSourcesBuildPhase;",
+        "\t\t\tfiles = (111111111111111111111111);",
+        "\t\t};",
+        "/* End PBXSourcesBuildPhase section */",
+        "/* Begin PBXNativeTarget section */",
+        "\t\t777777777777777777777777 /* Demo */ = {",
+        "\t\t\tisa = PBXNativeTarget;",
+        "\t\t\tbuildConfigurationList = 888888888888888888888888;",
+        "\t\t\tbuildPhases = (999999999999999999999999, 444444444444444444444444);",
+        "\t\t\tname = Demo;",
+        "\t\t};",
+        "/* End PBXNativeTarget section */",
+        "/* Begin XCBuildConfiguration section */",
+        "\t\tDDDDDDDDDDDDDDDDDDDDDDDD /* Debug */ = {",
+        "\t\t\tisa = XCBuildConfiguration;",
+        "\t\t\tbuildSettings = {",
+        "\t\t\t\tFRAMEWORK_SEARCH_PATHS = (\"$(inherited)\");",
+        "\t\t\t\tHEADER_SEARCH_PATHS = (",
+        "\t\t\t\t\t\"$(inherited)\"",
+        "\t\t\t\t);",
+        "\t\t\t};",
+        "\t\t\tname = Debug;",
+        "\t\t};",
+        "/* End XCBuildConfiguration section */",
+        "/* Begin XCConfigurationList section */",
+        "\t\t888888888888888888888888 = {",
+        "\t\t\tisa = XCConfigurationList;",
+        "\t\t\tbuildConfigurations = (DDDDDDDDDDDDDDDDDDDDDDDD);",
+        "\t\t};",
+        "/* End XCConfigurationList section */",
+        "\t};",
+        "\trootObject = AAAAAAAAAAAAAAAAAAAAAAAA;",
+        "}",
+        "",
+    ]
+    let tricky = std.text.join(tricky_lines, "\n")
+
+    // Single-line comma-less quoted list & multi-line comma-less quoted list
+    let p1 = append_search_path(tricky, "FRAMEWORK_SEARCH_PATHS", "$(SRCROOT)/fw")
+    let p2 = append_search_path(p1, "HEADER_SEARCH_PATHS", "$(SRCROOT)/hdr")
+    assert !p2.contains("\",$(inherited)\"")
+    assert p2.contains("\"$(inherited)\",")
+    assert p2.contains("\"$(SRCROOT)/fw\",")
+    assert p2.contains("\"$(SRCROOT)/hdr\",")
+
+    let cfgs = parse_section_objects(p2, "XCBuildConfiguration")
+    assert cfgs.len() == 1
+    let .Some(bs) = find_field_span(p2, cfgs[0].body_start, cfgs[0].body_end, "buildSettings") else { assert false; return }
+    let .Some(fw) = find_field_span(p2, bs.val_start + 1, bs.val_end - 1, "FRAMEWORK_SEARCH_PATHS") else { assert false; return }
+    let fw_items = parse_list_items(p2, fw.val_start, fw.val_end)
+    assert fw_items.len() == 2
+    assert fw_items[0] == "$(inherited)"
+    assert fw_items[1] == "$(SRCROOT)/fw"
+
+    let .Some(hdr) = find_field_span(p2, bs.val_start + 1, bs.val_end - 1, "HEADER_SEARCH_PATHS") else { assert false; return }
+    let hdr_items = parse_list_items(p2, hdr.val_start, hdr.val_end)
+    assert hdr_items.len() == 2
+    assert hdr_items[0] == "$(inherited)"
+    assert hdr_items[1] == "$(SRCROOT)/hdr"
+
+    // Single-line empty list (`files = ();`), single-line bare comma-less list (`files = (1111...);`),
+    // single-line comment list (`children = (2222... /* main.m */);`), and multi-line `)` on last item line (`targets`).
+    let p3 = add_source_file(p2, "New.swift", "Demo/New.swift")
+    let p4 = add_framework_reference(p3, "Bar.framework", "plugins/Bar.framework", false)
+    let p5 = add_widget_extension_target(p4, WidgetExtensionSpec {
+        widget_name: "W1",
+        bundle_id: "org.demo.w1",
+        swift_rel_path: "W1/W1.swift",
+        info_plist_rel_path: "W1/Info.plist",
+    })
+
+    let .Some(proj) = find_project_object(p5) else { assert false; return }
+    let .Some(tfield) = find_field_span(p5, proj.body_start, proj.body_end, "targets") else { assert false; return }
+    let targets = parse_list_items(p5, tfield.val_start, tfield.val_end)
+    assert targets.len() == 2
+    assert targets[0] == "777777777777777777777777"
+
+    let src_phases = parse_section_objects(p5, "PBXSourcesBuildPhase")
+    let .Some(sfiles) = find_field_span(p5, src_phases[0].body_start, src_phases[0].body_end, "files") else { assert false; return }
+    let sitems = parse_list_items(p5, sfiles.val_start, sfiles.val_end)
+    assert sitems.len() == 2
+    assert sitems[0] == "111111111111111111111111"
+}

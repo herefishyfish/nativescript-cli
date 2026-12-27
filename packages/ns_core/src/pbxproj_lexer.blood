@@ -1,0 +1,662 @@
+namespace ns.core.pbxproj
+
+priv fn ascii_upper(s: str) -> str {
+    std.text.ascii_upper_str(s)
+}
+
+/// Generates a deterministic 24-character uppercase hexadecimal Xcode object UUID from `seed` via SHA-256.
+pub fn pbx_uuid(seed: str) -> str {
+    let hex = ns.core.hashes.sha256_hex(std.bytes.of_str(seed))
+    let v: view str = hex[0..24]
+    ascii_upper(v.to_owned())
+}
+
+/// Alias for `pbx_uuid` for callers migrating from `ns.platforms.apple_xcode.deterministic_pbx_id`.
+pub fn deterministic_pbx_id(seed: str) -> str {
+    pbx_uuid(seed)
+}
+
+/// Sanitizes text embedded inside a PBX `/* ... */` comment so raw names cannot break out of comment delimiters.
+priv fn sanitize_pbx_comment(raw: str) -> str {
+    let out = raw.replace("\r", " ").replace("\n", " ")
+    let guard: u64 = 0
+    while (out.contains("/*") || out.contains("*/")) && guard < 8 {
+        out = out.replace("/*", "/ *").replace("*/", "* /")
+        guard += 1
+    }
+    out
+}
+
+/// Renders a safely sanitized inline PBX comment (`/* ... */`).
+priv fn pbx_comment(raw: str) -> str {
+    "/* ${sanitize_pbx_comment(raw)} */"
+}
+
+priv fn path_basename(p: str) -> str {
+    let norm = p.replace("\\", "/")
+    let trimmed = norm.trim()
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        return ""
+    }
+    let i = end
+    while i > 0 {
+        i -= 1
+        if trimmed.byte(i) == '/' {
+            return slice_owned(trimmed, i + 1, end)
+        }
+    }
+    slice_owned(trimmed, 0, end)
+}
+
+priv fn is_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '_'
+}
+
+priv fn is_bare_pbx_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '.'
+        || c == '_'
+        || c == '/'
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn slice_owned(text: str, start: u64, end: u64) -> str {
+    if start >= end || start >= text.len() {
+        return ""
+    }
+    let clamped_end = if end > text.len() { text.len() } else { end }
+    let v: view str = text[start..clamped_end]
+    v.to_owned()
+}
+
+priv fn starts_with_at(text: str, pos: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if pos + nlen > text.len() {
+        return false
+    }
+    for i in 0..nlen {
+        if text.byte(pos + i) != needle.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pbx_quote(val: str) -> str {
+    if val.is_empty() {
+        return "\"\""
+    }
+    let bare = for i in 0..val.len() {
+        if !is_bare_pbx_byte(val.byte(i)) {
+            break false
+        }
+    } else {
+        true
+    }
+    if bare {
+        return val.clone()
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('"')
+    for i in 0..val.len() {
+        let c = val.byte(i)
+        if c == '\\' {
+            b.push_str("\\\\")
+        } else if c == '"' {
+            b.push_str("\\\"")
+        } else if c == '\n' {
+            b.push_str("\\n")
+        } else if c == '\r' {
+            b.push_str("\\r")
+        } else if c == '\t' {
+            b.push_str("\\t")
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_byte('"')
+    b.to_str() ?? "\"\""
+}
+
+priv fn pbx_unquote(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2 && t.byte(0) == '"' && t.byte(t.len() - 1) == '"' {
+        let b = std.bytes.Bytes.new()
+        let i: u64 = 1
+        let end = t.len() - 1
+        while i < end {
+            let c = t.byte(i)
+            if c == '\\' && i + 1 < end {
+                let nxt = t.byte(i + 1)
+                if nxt == 'n' {
+                    b.push_byte('\n')
+                } else if nxt == 'r' {
+                    b.push_byte('\r')
+                } else if nxt == 't' {
+                    b.push_byte('\t')
+                } else {
+                    b.push_byte(nxt)
+                }
+                i += 2
+            } else {
+                b.push_byte(c)
+                i += 1
+            }
+        }
+        b.to_str() ?? ""
+    } else {
+        t
+    }
+}
+
+priv fn skip_string(text: str, quote_pos: u64) -> u64 {
+    let n = text.len()
+    let i = quote_pos + 1
+    while i < n {
+        let c = text.byte(i)
+        if c == '\\' && i + 1 < n {
+            i += 2
+        } else if c == '"' {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+priv fn skip_ws_and_comments(text: str, start: u64, limit: u64) -> u64 {
+    let i = start
+    while i < limit {
+        let c = text.byte(i)
+        if is_ws(c) {
+            i += 1
+        } else if c == '/' && i + 1 < limit && text.byte(i + 1) == '/' {
+            i += 2
+            while i < limit && text.byte(i) != '\n' {
+                i += 1
+            }
+        } else if c == '/' && i + 1 < limit && text.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < limit && !(text.byte(i) == '*' && text.byte(i + 1) == '/') {
+                i += 1
+            }
+            if i + 1 < limit {
+                i += 2
+            } else {
+                return limit
+            }
+        } else {
+            return i
+        }
+    }
+    limit
+}
+
+priv fn find_matching_delim(text: str, open_pos: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
+    let n = text.len()
+    if open_pos >= n || text.byte(open_pos) != open_ch {
+        return .None
+    }
+    let depth: u64 = 1
+    let i = open_pos + 1
+    while i < n {
+        let c = text.byte(i)
+        if c == '"' {
+            i = skip_string(text, i)
+        } else if c == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            i += 2
+            while i < n && text.byte(i) != '\n' {
+                i += 1
+            }
+        } else if c == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(text.byte(i) == '*' && text.byte(i + 1) == '/') {
+                i += 1
+            }
+            i = if i + 1 < n { i + 2 } else { n }
+        } else if c == open_ch {
+            depth += 1
+            i += 1
+        } else if c == close_ch {
+            depth -= 1
+            if depth == 0 {
+                return .Some(i)
+            }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn find_substr_from(text: str, needle: str, start: u64, limit: u64) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0 || start + nlen > limit {
+        return .None
+    }
+    let last = limit - nlen
+    let i = start
+    while i <= last {
+        if starts_with_at(text, i, needle) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv struct TextEdit {
+    pub start: u64
+    pub end: u64
+    pub replacement: str
+}
+
+priv fn apply_edits(text: str, edits: Vec<TextEdit>) -> str {
+    if edits.is_empty() {
+        return text.clone()
+    }
+    let sorted = edits.clone()
+    sorted.sort_by { a, b =>
+        if a.start > b.start {
+            .Less
+        } else if a.start < b.start {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let out = text.clone()
+    for e in sorted {
+        let prefix = slice_owned(out, 0, e.start)
+        let suffix = slice_owned(out, e.end, out.len())
+        out = "$prefix${e.replacement}$suffix"
+    }
+    out
+}
+
+priv fn line_indent_at(text: str, pos: u64) -> str {
+    let i = line_start_at(text, pos)
+    let j = i
+    while j < pos && (text.byte(j) == ' ' || text.byte(j) == '\t') {
+        j += 1
+    }
+    slice_owned(text, i, j)
+}
+
+priv fn line_start_at(text: str, pos: u64) -> u64 {
+    let i = pos
+    while i > 0 && text.byte(i - 1) != '\n' {
+        i -= 1
+    }
+    i
+}
+
+priv fn find_section_bounds(text: str, section_name: str) -> Option<(u64, u64)> {
+    let begin_marker = "/* Begin $section_name section */"
+    let end_marker = "/* End $section_name section */"
+    let .Some(bpos) = find_substr_from(text, begin_marker, 0, text.len()) else { return .None }
+    let body_start = bpos + begin_marker.len()
+    let .Some(epos) = find_substr_from(text, end_marker, body_start, text.len()) else { return .None }
+    .Some((body_start, epos))
+}
+
+priv fn find_objects_body_end(text: str) -> Option<u64> {
+    let pos: u64 = 0
+    let n = text.len()
+    while pos < n {
+        let c = text.byte(pos)
+        if c == '"' {
+            pos = skip_string(text, pos)
+        } else if c == '/' && pos + 1 < n && text.byte(pos + 1) == '/' {
+            pos += 2
+            while pos < n && text.byte(pos) != '\n' { pos += 1 }
+        } else if c == '/' && pos + 1 < n && text.byte(pos + 1) == '*' {
+            pos += 2
+            while pos + 1 < n && !(text.byte(pos) == '*' && text.byte(pos + 1) == '/') { pos += 1 }
+            pos = if pos + 1 < n { pos + 2 } else { n }
+        } else if starts_with_at(text, pos, "objects") {
+            let prev_ok = pos == 0 || !is_ident_byte(text.byte(pos - 1))
+            let after = pos + 7
+            let next_ok = after >= n || !is_ident_byte(text.byte(after))
+            if prev_ok && next_ok {
+                let eq_pos = skip_ws_and_comments(text, after, n)
+                if eq_pos < n && text.byte(eq_pos) == '=' {
+                    let brace_pos = skip_ws_and_comments(text, eq_pos + 1, n)
+                    if brace_pos < n && text.byte(brace_pos) == '{' {
+                        return find_matching_delim(text, brace_pos, '{', '}')
+                    }
+                }
+            }
+            pos += 7
+        } else {
+            pos += 1
+        }
+    }
+    .None
+}
+
+priv fn insert_into_section(text: str, section_name: str, entry: str) -> str {
+    if find_section_bounds(text, section_name) is .Some((_, sec_end)) {
+        let insert_at = line_start_at(text, sec_end)
+        let prefix = slice_owned(text, 0, insert_at)
+        let suffix = slice_owned(text, insert_at, text.len())
+        if !prefix.is_empty() && !prefix.ends_with("\n") {
+            return "$prefix\n$entry$suffix"
+        }
+        return "$prefix$entry$suffix"
+    }
+    let .Some(obj_end) = find_objects_body_end(text) else { return text.clone() }
+    let insert_at = line_start_at(text, obj_end)
+    let prefix = slice_owned(text, 0, insert_at)
+    let suffix = slice_owned(text, insert_at, text.len())
+    let sep = if prefix.ends_with("\n\n") || prefix.is_empty() { "" } else { "\n" }
+    "$prefix${sep}/* Begin $section_name section */\n$entry/* End $section_name section */\n$suffix"
+}
+
+priv struct PbxObjectSpan {
+    pub id: str
+    pub body_start: u64
+    pub body_end: u64
+}
+
+priv fn parse_section_objects(text: str, section_name: str) -> Vec<PbxObjectSpan> {
+    let out: Vec<PbxObjectSpan> = []
+    let .Some((sec_start, sec_end)) = find_section_bounds(text, section_name) else { return out }
+    let i = sec_start
+    while i < sec_end {
+        i = skip_ws_and_comments(text, i, sec_end)
+        if i >= sec_end { break }
+        let id_start = i
+        if text.byte(i) == '"' {
+            i = skip_string(text, i)
+        } else {
+            while i < sec_end && is_bare_pbx_byte(text.byte(i)) {
+                i += 1
+            }
+        }
+        let id_raw = slice_owned(text, id_start, i)
+        if id_raw.is_empty() {
+            i += 1
+            continue
+        }
+        let eq_pos = skip_ws_and_comments(text, i, sec_end)
+        if eq_pos >= sec_end || text.byte(eq_pos) != '=' {
+            i = eq_pos + 1
+            continue
+        }
+        let open_pos = skip_ws_and_comments(text, eq_pos + 1, sec_end)
+        if open_pos >= sec_end || text.byte(open_pos) != '{' {
+            i = open_pos + 1
+            continue
+        }
+        let .Some(close_pos) = find_matching_delim(text, open_pos, '{', '}') else { break }
+        out.push(PbxObjectSpan {
+            id: pbx_unquote(id_raw),
+            body_start: open_pos + 1,
+            body_end: close_pos,
+        })
+        i = close_pos + 1
+        let semi = skip_ws_and_comments(text, i, sec_end)
+        if semi < sec_end && text.byte(semi) == ';' {
+            i = semi + 1
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct PbxFieldSpan {
+    pub key_start: u64
+    pub val_start: u64
+    pub val_end: u64
+    pub semi_end: u64
+}
+
+/// Finds a top-level `key = <value>;` assignment inside a `{ ... }` object body, respecting nesting, strings, and comments.
+priv fn find_field_span(text: str, body_start: u64, body_end: u64, key: str) -> Option<PbxFieldSpan> {
+    let i = body_start
+    while i < body_end {
+        i = skip_ws_and_comments(text, i, body_end)
+        if i >= body_end { break }
+        let k_start = i
+        let k_raw: str = ""
+        if text.byte(i) == '"' {
+            let k_end = skip_string(text, i)
+            k_raw = pbx_unquote(slice_owned(text, k_start, k_end))
+            i = k_end
+        } else {
+            let k_end = i
+            while k_end < body_end && (is_bare_pbx_byte(text.byte(k_end)) || text.byte(k_end) == '-') {
+                k_end += 1
+            }
+            if k_end == i {
+                i += 1
+                continue
+            }
+            k_raw = slice_owned(text, k_start, k_end)
+            i = k_end
+        }
+        let eq_pos = skip_ws_and_comments(text, i, body_end)
+        if eq_pos >= body_end || text.byte(eq_pos) != '=' {
+            while i < body_end && text.byte(i) != ';' {
+                if text.byte(i) == '"' {
+                    i = skip_string(text, i)
+                } else if text.byte(i) == '{' {
+                    i = match find_matching_delim(text, i, '{', '}') {
+                        .Some(c) => c + 1
+                        .None => body_end
+                    }
+                } else if text.byte(i) == '(' {
+                    i = match find_matching_delim(text, i, '(', ')') {
+                        .Some(c) => c + 1
+                        .None => body_end
+                    }
+                } else {
+                    i += 1
+                }
+            }
+            if i < body_end { i += 1 }
+            continue
+        }
+        let v_start = skip_ws_and_comments(text, eq_pos + 1, body_end)
+        if v_start >= body_end { break }
+        let v_end = v_start
+        if text.byte(v_start) == '{' {
+            v_end = match find_matching_delim(text, v_start, '{', '}') {
+                .Some(c) => c + 1
+                .None => body_end
+            }
+        } else if text.byte(v_start) == '(' {
+            v_end = match find_matching_delim(text, v_start, '(', ')') {
+                .Some(c) => c + 1
+                .None => body_end
+            }
+        } else if text.byte(v_start) == '"' {
+            v_end = skip_string(text, v_start)
+        } else {
+            while v_end < body_end && text.byte(v_end) != ';' {
+                if text.byte(v_end) == '/' && v_end + 1 < body_end && text.byte(v_end + 1) == '*' {
+                    break
+                }
+                v_end += 1
+            }
+            while v_end > v_start && is_ws(text.byte(v_end - 1)) {
+                v_end -= 1
+            }
+        }
+        let after_val = skip_ws_and_comments(text, v_end, body_end)
+        let semi_end = if after_val < body_end && text.byte(after_val) == ';' {
+            after_val + 1
+        } else {
+            after_val
+        }
+        if k_raw == key {
+            return .Some(PbxFieldSpan {
+                key_start: k_start,
+                val_start: v_start,
+                val_end: v_end,
+                semi_end,
+            })
+        }
+        i = semi_end
+    }
+    .None
+}
+
+priv fn get_object_field_value(text: str, obj: PbxObjectSpan, key: str) -> Option<str> {
+    let .Some(f) = find_field_span(text, obj.body_start, obj.body_end, key) else { return .None }
+    .Some(pbx_unquote(slice_owned(text, f.val_start, f.val_end)))
+}
+
+priv fn parse_list_items(text: str, list_start: u64, list_end: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if list_start >= list_end || text.byte(list_start) != '(' {
+        return out
+    }
+    let inner_end = list_end - 1
+    let i = list_start + 1
+    while i < inner_end {
+        i = skip_ws_and_comments(text, i, inner_end)
+        if i >= inner_end { break }
+        if text.byte(i) == ',' {
+            i += 1
+            continue
+        }
+        let item_start = i
+        if text.byte(i) == '"' {
+            let item_end = skip_string(text, i)
+            out.push(pbx_unquote(slice_owned(text, item_start, item_end)))
+            i = item_end
+        } else {
+            while i < inner_end && text.byte(i) != ',' && !is_ws(text.byte(i)) {
+                if text.byte(i) == '/' && i + 1 < inner_end && text.byte(i + 1) == '*' {
+                    break
+                }
+                i += 1
+            }
+            let raw = slice_owned(text, item_start, i)
+            if !raw.is_empty() {
+                out.push(pbx_unquote(raw))
+            }
+        }
+    }
+    out
+}
+
+priv fn list_contains_value(text: str, list_start: u64, list_end: u64, needle: str) -> bool {
+    for item in parse_list_items(text, list_start, list_end) {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `(tok_start, tok_end)` of the last non-whitespace, non-comment token inside `[start, end)`.
+/// Treats a double-quoted string as a single token so callers never split inside quotes.
+priv fn find_last_non_ws_comment_span(text: str, start: u64, end: u64) -> Option<(u64, u64)> {
+    let last: Option<(u64, u64)> = .None
+    let i = start
+    while i < end {
+        let next = skip_ws_and_comments(text, i, end)
+        if next >= end { break }
+        let tok_end = if text.byte(next) == '"' {
+            let se = skip_string(text, next)
+            if se > end { end } else { se }
+        } else {
+            next + 1
+        }
+        last = .Some((next, tok_end))
+        i = tok_end
+    }
+    last
+}
+
+priv fn edit_append_to_list_field(
+    text: str,
+    obj: PbxObjectSpan,
+    key: str,
+    token_id: str,
+    formatted_entry: str,
+) -> Option<TextEdit> {
+    if find_field_span(text, obj.body_start, obj.body_end, key) is .Some(f) {
+        if f.val_end > f.val_start && text.byte(f.val_start) == '(' {
+            if list_contains_value(text, f.val_start, f.val_end, token_id) {
+                return .None
+            }
+            let close_paren = f.val_end - 1
+            let close_indent = line_indent_at(text, f.key_start)
+            let item_indent = "$close_indent\t"
+            let close_line_start = line_start_at(text, close_paren)
+            let close_on_own_line = close_line_start > f.val_start
+                && slice_owned(text, close_line_start, close_paren).trim().is_empty()
+
+            match find_last_non_ws_comment_span(text, f.val_start + 1, close_paren) {
+                .None => {
+                    return .Some(TextEdit {
+                        start: f.val_start,
+                        end: f.val_end,
+                        replacement: "(\n$item_indent$formatted_entry,\n$close_indent)",
+                    })
+                }
+                .Some((tok_start, tok_end)) => {
+                    let needs_comma = text.byte(tok_start) != ','
+                    if close_on_own_line {
+                        if needs_comma {
+                            let mid = slice_owned(text, tok_end, close_line_start)
+                            return .Some(TextEdit {
+                                start: tok_end,
+                                end: close_line_start,
+                                replacement: ",$mid$item_indent$formatted_entry,\n",
+                            })
+                        }
+                        return .Some(TextEdit {
+                            start: close_line_start,
+                            end: close_line_start,
+                            replacement: "$item_indent$formatted_entry,\n",
+                        })
+                    }
+                    let mid = slice_owned(text, tok_end, close_paren)
+                    let comma = if needs_comma { "," } else { "" }
+                    return .Some(TextEdit {
+                        start: tok_end,
+                        end: f.val_end,
+                        replacement: "$comma$mid\n$item_indent$formatted_entry,\n$close_indent)",
+                    })
+                }
+            }
+        }
+        return .None
+    }
+    let field_indent = "${line_indent_at(text, line_start_at(text, obj.body_end))}\t"
+    let insert_at = line_start_at(text, obj.body_end)
+    let entry_block = "$field_indent$key = (\n$field_indent\t$formatted_entry,\n$field_indent);\n"
+    .Some(TextEdit { start: insert_at, end: insert_at, replacement: entry_block })
+}
+
+priv fn append_to_object_list(
+    text: str,
+    obj: PbxObjectSpan,
+    key: str,
+    token_id: str,
+    formatted_entry: str,
+) -> str {
+    match edit_append_to_list_field(text, obj, key, token_id, formatted_entry) {
+        .Some(edit) => apply_edits(text, [edit])
+        .None => text.clone()
+    }
+}

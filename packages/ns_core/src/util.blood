@@ -1,9 +1,19 @@
 namespace ns.core
 
+/// Returns `3` if `text` begins with a UTF-8 BOM (`EF BB BF`), otherwise `0`.
+pub fn utf8_bom_len(text: str) -> u64 {
+    if text.len() >= 3 && text.byte(0) == 239u8 && text.byte(1) == 187u8 && text.byte(2) == 191u8 {
+        3
+    } else {
+        0
+    }
+}
+
 /// Strips a leading UTF-8 BOM (`\uFEFF` / bytes EF BB BF) when present.
 pub fn strip_utf8_bom(text: str) -> str {
-    if text.len() >= 3 && text.byte(0) == 239u8 && text.byte(1) == 187u8 && text.byte(2) == 191u8 {
-        let rest: view str = text[3..]
+    let skip = utf8_bom_len(text)
+    if skip > 0 {
+        let rest: view str = text[skip..]
         rest.to_owned()
     } else {
         text.clone()
