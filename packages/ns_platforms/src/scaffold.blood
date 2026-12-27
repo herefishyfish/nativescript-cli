@@ -42,7 +42,7 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
         } else if is_tarball_path(validated_tpl) && ns.fs.is_file(validated_tpl) {
             let raw_tgz = ns.fs.read_bytes_cli(validated_tpl)?
             let _ = ns.platforms.archive.extract_tgz_strip_literal(raw_tgz.view_of(), project_dir, "package")?
-            substitute_project_identity(project_dir, safe_name, app_id)?
+            substitute_project_identity(project_dir, safe_name, app_id, true)?
         } else {
             let fetched = if !req.ignore_scripts {
                 try_fetch_and_extract_npm_tarball(TarballFetchSpec {
@@ -56,7 +56,7 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
                 false
             }
             if fetched {
-                substitute_project_identity(project_dir, safe_name, app_id)?
+                substitute_project_identity(project_dir, safe_name, app_id, true)?
             } else {
                 write_framework_scaffold(FrameworkScaffoldSpec {
                     project_dir: project_dir.clone(),
@@ -109,7 +109,7 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
         } else if !tpl_trimmed.is_empty() && is_tarball_path(tpl_trimmed) && ns.fs.is_file(tpl_trimmed) {
             let raw_tgz = ns.fs.read_bytes_cli(tpl_trimmed)?
             let _ = ns.platforms.archive.extract_tgz_strip_literal(raw_tgz.view_of(), plugin_dir, "package")?
-            substitute_project_identity(plugin_dir, safe_name, sanitize_app_id(safe_name, .None))?
+            substitute_project_identity(plugin_dir, safe_name, sanitize_app_id(safe_name, .None), false)?
         } else {
             let pkg_spec = if tpl_trimmed.is_empty() { "nativescript-plugin-seed" } else { tpl_trimmed }
             let fetched = try_fetch_and_extract_npm_tarball(TarballFetchSpec {
@@ -120,7 +120,7 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
                 stamp_ms,
             })
             if fetched {
-                substitute_project_identity(plugin_dir, safe_name, sanitize_app_id(safe_name, .None))?
+                substitute_project_identity(plugin_dir, safe_name, sanitize_app_id(safe_name, .None), false)?
             } else {
                 write_default_plugin_scaffold(plugin_dir, safe_name)?
             }

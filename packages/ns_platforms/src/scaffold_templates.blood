@@ -199,6 +199,7 @@ priv fn substitute_project_identity(
     project_dir: str,
     safe_name: str,
     app_id: str,
+    ensure_ns_config: bool,
 ) needs { std.sys.Fs } fails { ns.core.error.CliError } {
     let pkg_path = ns.fs.join_path(project_dir, "package.json")
     if ns.fs.read_text_opt(pkg_path) is .Some(raw_pkg) {
@@ -211,9 +212,11 @@ priv fn substitute_project_identity(
         ("nativescript.config.js", false),
         ("nativescript.config.json", true),
     ]
+    let found_cfg = false
     for pair in cfg_candidates {
         let cfg_path = ns.fs.join_path(project_dir, pair.0)
         if ns.fs.read_text_opt(cfg_path) is .Some(raw_cfg) {
+            found_cfg = true
             if (try ns.core.config.set_static_config_value(raw_cfg, "id", app_id, pair.1)).ok() is .Some(.Patched(updated)) {
                 if updated != raw_cfg {
                     ns.fs.write_text_atomic(cfg_path, updated)?
@@ -221,6 +224,12 @@ priv fn substitute_project_identity(
             }
             break
         }
+    }
+    if ensure_ns_config && !found_cfg {
+        let app_path = if ns.fs.is_dir(ns.fs.join_path(project_dir, "src")) { "src" } else { "app" }
+        let escaped_id = ns.core.escape_single_quoted_js(app_id)
+        let cfg_text = "import { NativeScriptConfig } from '@nativescript/core';\n\nexport default {\n  id: '$escaped_id',\n  appPath: '$app_path',\n  appResourcesPath: 'App_Resources',\n  android: {\n    v8Flags: '--expose_gc',\n    markingMode: 'none'\n  }\n} as NativeScriptConfig;\n"
+        ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "nativescript.config.ts"), cfg_text)?
     }
 }
 

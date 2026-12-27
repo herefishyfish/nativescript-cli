@@ -603,10 +603,18 @@ test "scaffold_hardening_cmd_metachars_unique_pack_dir_static_id_and_native_cont
             "/sub/nativescript.config.ts",
             "import { NativeScriptConfig } from '@nativescript/core';\nexport default {\n  // keep comment\n  id: 'org.old.id',\n  appPath: 'src',\n} as NativeScriptConfig;\n",
         )?
-        substitute_project_identity("/sub", "myapp", "org.acme.my'app")?
+        substitute_project_identity("/sub", "myapp", "org.acme.my'app", true)?
         let patched_ts = std.sys.Fs.read_text("/sub/nativescript.config.ts")?
         assert patched_ts.contains("id: 'org.acme.my\\'app'")
         assert patched_ts.contains("// keep comment")
+
+        // 3b. substitute_project_identity creates starter nativescript.config.ts when tarball omits it.
+        std.sys.Fs.make_dir_all("/sub-nocfg/src")?
+        std.sys.write_text("/sub-nocfg/package.json", "{\"name\":\"tpl\"}\n")?
+        substitute_project_identity("/sub-nocfg", "freshapp", "org.acme.freshapp", true)?
+        let created_ts = std.sys.Fs.read_text("/sub-nocfg/nativescript.config.ts")?
+        assert created_ts.contains("id: 'org.acme.freshapp'")
+        assert created_ts.contains("appPath: 'src'")
 
         // 4. add_native_file rejects invalid app_id traversal.
         assert (try ns.core.ports.ScaffoldService.add_native_file("/app", .Java, "Greeter")).is_err()
