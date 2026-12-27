@@ -3,6 +3,9 @@ namespace ns.tui.app
 /// Maximum number of `ProgressEvent`s retained per command run before the ring drops earliest head entries.
 pub const PROGRESS_BUFFER_CAP: u64 = 4096
 
+/// Non-blocking per-tick pipe read budget (2ms) so live streaming stays smooth at 20fps.
+pub const STREAM_POLL_TIMEOUT_NS: u64 = 2_000_000u64
+
 /// Bounded O(1) circular buffer for `ProgressEvent`s.
 /// Retains the newest `cap` tail events in chronological order and counts any dropped earliest head events
 /// so large Gradle/Webpack/Xcode runs never silently drop output after 256 events.
@@ -58,12 +61,7 @@ priv fn release_progress_buf(move buf: std.sync.Shared<std.sync.Mutex<ProgressBu
 }
 
 /// Lossless bounded-ring `ProgressSink` layer backed by `Shared<Mutex<ProgressBuffer>>`.
-///
-/// Concurrency note (Blood 0.0.23): `std.tasks.PoolTasks` / `fork` requires `.Scheduler` and restricts
-/// worker tasks to `shareable service`s, whereas `ns.core.ports.{CommandExecutor, ProjectScanner,
-/// DeviceBridge, HookRunner, DoctorService}` are non-shareable ports. Commands therefore execute on the
-/// synchronous TUI action pump while streaming into this lossless ring buffer, slow `devices`/`doctor`
-/// refreshes are deferred until visited or refreshed, and unbounded streams (`device|log`) are guarded.
+/// Used for the in-process `CommandExecutor` fallback when `Process.self_path()` is unavailable.
 pub layer BufferedProgressSink(
     move buf: std.sync.Shared<std.sync.Mutex<ProgressBuffer>>,
 ): ns.core.progress.ProgressSink {
@@ -95,6 +93,283 @@ pub fn drain_progress_buffer(
         let _ = ns.tui.update.update(mut state, .LogEvent(ev.clone()))
     }
     count
+}
+
+/// Builds the CLI subcommand arguments for re-invoking our own compiled `ns` binary non-interactively.
+pub fn build_cli_subcommand_args(
+    command_id: str,
+    args: Vec<str>,
+    project_dir: Option<str>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let reg = ns.core.command.default_registry()
+    match ns.core.command.find_spec_by_id(reg, command_id) {
+        .Some(sp) => {
+            for tok in sp.display.split(" ") {
+                let t = tok.trim()
+                if !t.is_empty() {
+                    out.push(t)
+                }
+            }
+        }
+        .None => {
+            for seg in command_id.split("|") {
+                let s = seg.trim()
+                if s.is_empty() || s == "*" || s == "*default" {
+                    continue
+                }
+                if s.starts_with("*") {
+                    let tail: view str = s[1..s.len()]
+                    let owned = tail.to_owned()
+                    if !owned.is_empty() {
+                        out.push(move owned)
+                    }
+                } else {
+                    out.push(s)
+                }
+            }
+        }
+    }
+    for a in args {
+        out.push(a.clone())
+    }
+    out.push("--no-local-cli")
+    out.push("--no-tui")
+    out.push("--no-color")
+    if project_dir is .Some(dir) {
+        let trimmed = dir.trim()
+        if !trimmed.is_empty() {
+            out.push("--path")
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+/// Flushes complete ANSI-stripped lines from a streaming byte buffer into `state.push_log`.
+pub fn flush_stream_bytes_to_state(
+    mut buf: std.bytes.Bytes,
+    mut state: ns.tui.state.TuiState,
+    source: str,
+    level: ns.core.progress.ProgressLevel,
+    flush_tail: bool,
+) -> u64 {
+    let pushed: u64 = 0
+    loop {
+        let len = buf.len()
+        if len == 0 {
+            break
+        }
+        let nl = std.bytes.find_byte(buf.view_of(), 0, len, '\n')
+        if nl < len {
+            let line_end = if nl > 0 && buf.view_of()[nl - 1] == '\r' { nl - 1 } else { nl }
+            let text = std.text.from_utf8_lossy(buf.view_of()[0..line_end])
+            state.push_log(source, level, text)
+            buf.consume(nl + 1)
+            pushed += 1
+        } else {
+            if flush_tail {
+                let line_end = if len > 0 && buf.view_of()[len - 1] == '\r' { len - 1 } else { len }
+                let text = std.text.from_utf8_lossy(buf.view_of()[0..line_end])
+                if !text.is_empty() {
+                    state.push_log(source, level, text)
+                    pushed += 1
+                }
+                buf.clear()
+            }
+            break
+        }
+    }
+    pushed
+}
+
+/// Converts a `std.sys.Exit` status to a POSIX-compatible `u8` exit code.
+pub fn exit_status_to_u8(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code
+        .Signal { number } => if number <= 127u8 { 128u8 + number } else { 1u8 }
+        .Unknown => 1u8
+    }
+}
+
+/// Active non-blocking subprocess streaming stdout/stderr live into the TUI Output Drawer.
+pub struct LiveCommandJob {
+    pub command_id: str
+    pub source: str
+    pub child: std.sys.IoChild
+    pub stdout_buf: std.bytes.Bytes
+    pub stderr_buf: std.bytes.Bytes
+    pub stdout_eof: bool = false
+    pub stderr_eof: bool = false
+    pub started_ns: u64 = 0u64
+}
+
+/// Result of a single non-blocking poll tick on `LiveCommandJob`.
+@derive(Copy, Eq, Show)
+pub struct JobPollResult {
+    pub lines_added: u64 = 0
+    pub exited: Option<u8> = .None
+}
+
+/// Spawns a piped non-blocking `LiveCommandJob` with stdin closed so child processes never block waiting for EOF.
+pub fn spawn_live_command_job(
+    cmd: std.sys.Command,
+    command_id: str,
+    source: str,
+    started_ns: u64,
+) -> LiveCommandJob needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    child.close_stdin()
+    LiveCommandJob {
+        command_id: command_id.clone(),
+        source: source.clone(),
+        child: move child,
+        stdout_buf: std.bytes.Bytes.new(),
+        stderr_buf: std.bytes.Bytes.new(),
+        started_ns,
+    }
+}
+
+priv fn drain_stream_burst(
+    mut job: LiveCommandJob,
+    mut state: ns.tui.state.TuiState,
+    is_stderr: bool,
+    first_timeout_ns: u64,
+    max_reads: u64,
+) -> u64 {
+    let added: u64 = 0
+    let reads: u64 = 0
+    let wait_ns = first_timeout_ns
+    while reads < max_reads {
+        if is_stderr {
+            if job.stderr_eof { break }
+            match try job.child.read_stderr_within(mut job.stderr_buf, wait_ns) {
+                .Ok(n) => {
+                    if n == 0 {
+                        job.stderr_eof = true
+                        break
+                    }
+                    added += flush_stream_bytes_to_state(mut job.stderr_buf, mut state, job.source, .Warn, false)
+                    wait_ns = 500_000u64
+                    reads += 1
+                }
+                .Err(e) => {
+                    if !(e.kind is .TimedOut | .WouldBlock) {
+                        job.stderr_eof = true
+                    }
+                    break
+                }
+            }
+        } else {
+            if job.stdout_eof { break }
+            match try job.child.read_stdout_within(mut job.stdout_buf, wait_ns) {
+                .Ok(n) => {
+                    if n == 0 {
+                        job.stdout_eof = true
+                        break
+                    }
+                    added += flush_stream_bytes_to_state(mut job.stdout_buf, mut state, job.source, .Info, false)
+                    wait_ns = 500_000u64
+                    reads += 1
+                }
+                .Err(e) => {
+                    if !(e.kind is .TimedOut | .WouldBlock) {
+                        job.stdout_eof = true
+                    }
+                    break
+                }
+            }
+        }
+    }
+    added
+}
+
+/// Polls stdout/stderr within `read_timeout_ns` (typically 2ms), flushes complete ANSI-stripped lines
+/// live into `state`, and checks `try_wait()` for process completion.
+pub fn poll_live_job(
+    mut job: LiveCommandJob,
+    mut state: ns.tui.state.TuiState,
+    read_timeout_ns: u64,
+) -> JobPollResult {
+    let added: u64 = 0
+    added += drain_stream_burst(mut job, mut state, false, read_timeout_ns, 4)
+    added += drain_stream_burst(mut job, mut state, true, read_timeout_ns, 4)
+
+    match try job.child.try_wait() {
+        .Ok(.Some(exit_st)) => {
+            // Drain any remaining pipe data produced right before exit.
+            added += drain_stream_burst(mut job, mut state, false, read_timeout_ns, 16)
+            added += drain_stream_burst(mut job, mut state, true, read_timeout_ns, 16)
+            added += flush_stream_bytes_to_state(mut job.stdout_buf, mut state, job.source, .Info, true)
+            added += flush_stream_bytes_to_state(mut job.stderr_buf, mut state, job.source, .Warn, true)
+            JobPollResult {
+                lines_added: added,
+                exited: .Some(exit_status_to_u8(exit_st)),
+            }
+        }
+        .Ok(.None) => JobPollResult {
+            lines_added: added,
+            exited: .None,
+        },
+        .Err(_) => {
+            added += flush_stream_bytes_to_state(mut job.stdout_buf, mut state, job.source, .Info, true)
+            added += flush_stream_bytes_to_state(mut job.stderr_buf, mut state, job.source, .Warn, true)
+            JobPollResult {
+                lines_added: added,
+                exited: .Some(1u8),
+            }
+        }
+    }
+}
+
+/// Finalizes an exited `LiveCommandJob`, flushing any tail bytes and reaping/closing child handles cleanly.
+pub fn finish_live_job(
+    move job: LiveCommandJob,
+    mut state: ns.tui.state.TuiState,
+    known_exit: Option<u8>,
+) -> u8 needs { std.sys.Process } {
+    let _ = flush_stream_bytes_to_state(mut job.stdout_buf, mut state, job.source, .Info, true)
+    let _ = flush_stream_bytes_to_state(mut job.stderr_buf, mut state, job.source, .Warn, true)
+    match try std.sys.IoChild.close_exit(move job.child) {
+        .Ok(exit_st) => known_exit ?? exit_status_to_u8(exit_st)
+        .Err(_) => known_exit ?? 1u8
+    }
+}
+
+/// Immediately terminates and cleans up an active `LiveCommandJob` so zero orphan processes remain.
+pub fn abort_live_job(move job: LiveCommandJob) needs { std.sys.Process } {
+    std.sys.IoChild.abort(move job.child)
+}
+
+priv fn abort_job_opt(move job_opt: Option<LiveCommandJob>) needs { std.sys.Process } {
+    match move job_opt {
+        .Some(job) => abort_live_job(move job)
+        .None => {}
+    }
+}
+
+/// Loads persisted TUI theme and drawer preferences from `SettingsStore` into `state`.
+pub fn load_tui_prefs_into_state(mut state: ns.tui.state.TuiState) needs { ns.core.ports.SettingsStore } {
+    match try ns.core.ports.SettingsStore.get_tui_prefs() {
+        .Ok(prefs) => {
+            let _ = ns.tui.update.update(mut state, .ApplyPrefs(move prefs))
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Persists current TUI theme and drawer state to `SettingsStore`, turning errors into a subtle toast.
+pub fn persist_tui_prefs_from_state(mut state: ns.tui.state.TuiState) needs { ns.core.ports.SettingsStore } {
+    let prefs = ns.core.ports.TuiPreferences {
+        theme: ns.tui.theme.theme_to_pref(state.theme_mode),
+        drawer_open: state.drawer_open,
+    }
+    match try ns.core.ports.SettingsStore.set_tui_prefs(prefs) {
+        .Ok(_) => {}
+        .Err(e) => {
+            state.toast = .Some("Could not save TUI prefs: ${e.message}")
+        }
+    }
 }
 
 priv fn load_project_and_related(
@@ -175,122 +450,116 @@ priv fn load_doctor_snapshot(mut state: ns.tui.state.TuiState, bypass_cache: boo
     }
 }
 
-priv fn execute_pending_actions(
+priv fn run_command_fallback_sync(
     mut state: ns.tui.state.TuiState,
+    command_id: str,
+    args: Vec<str>,
     progress_buf: view std.sync.Shared<std.sync.Mutex<ProgressBuffer>>,
-) needs {
-    ns.core.ports.ProjectScanner,
-    ns.core.ports.DeviceBridge,
-    ns.core.ports.HookRunner,
-    ns.core.ports.DoctorService,
-    ns.core.ports.CommandExecutor,
-} {
-    let actions = state.drain_pending_actions()
-    for act in actions {
-        match act {
-            .RefreshAll => {
-                load_project_and_related(mut state, state.project_dir.clone())
-                load_devices_snapshot(mut state)
-                load_doctor_snapshot(mut state, false)
-                state.toast = .Some("Workspace refreshed")
-            }
-            .RefreshDevices => {
-                load_devices_snapshot(mut state)
-                state.toast = .Some("Devices refreshed")
-            }
-            .RefreshDoctor => {
-                load_doctor_snapshot(mut state, true)
-                state.toast = .Some("Doctor checks updated")
-            }
-            .LoadDoctorCached => {
-                load_doctor_snapshot(mut state, false)
-                state.toast = .None
-            }
-            .RefreshPluginsHooks => {
-                load_project_and_related(mut state, state.project_dir.clone())
-                state.toast = .Some("Plugins & hooks refreshed")
-            }
-            .RunCommand { command_id, args } => {
-                if command_id == "device|log" {
-                    state.drawer_open = true
-                    state.active_command = .None
-                    state.push_log(
-                        "device",
-                        .Warn,
-                        "Streaming device logs requires an interactive terminal. Run: ns device log --device <id>",
-                    )
-                    state.toast = .Some("Run in terminal: ns device log --device <id>")
-                    continue
-                }
-                state.drawer_open = true
-                state.last_command_name = command_id.clone()
-                state.last_elapsed_ms = 0u64
-                let req = ns.core.ports.CommandRequest {
+) needs { ns.core.ports.CommandExecutor } {
+    state.drawer_open = true
+    state.last_command_name = command_id.clone()
+    state.last_elapsed_ms = 0u64
+    let req = ns.core.ports.CommandRequest {
+        command_id: command_id.clone(),
+        args: args.clone(),
+        global: ns.core.model.GlobalOptions {
+            project_path: state.project_dir.clone(),
+            no_tui: true,
+        },
+    }
+    let sink_buf = std.sync.Shared.share(progress_buf)
+    provide { BufferedProgressSink(move sink_buf) } {
+        match try ns.core.ports.CommandExecutor.execute(req) {
+            .Ok(outcome) => {
+                let _ = drain_progress_buffer(mut state, progress_buf)
+                let _ = ns.tui.update.update(mut state, .CommandFinished {
                     command_id: command_id.clone(),
-                    args: args.clone(),
-                    global: ns.core.model.GlobalOptions {
-                        project_path: state.project_dir.clone(),
-                        no_tui: true,
-                    },
-                }
-                let sink_buf = std.sync.Shared.share(progress_buf)
-                provide { BufferedProgressSink(move sink_buf) } {
-                    match try ns.core.ports.CommandExecutor.execute(req) {
-                        .Ok(outcome) => {
-                            let _ = drain_progress_buffer(mut state, progress_buf)
-                            let _ = ns.tui.update.update(mut state, .CommandFinished {
-                                command_id: command_id.clone(),
-                                exit_code: outcome.exit_code,
-                                summary: outcome.summary.clone(),
-                            })
-                        }
-                        .Err(e) => {
-                            let _ = drain_progress_buffer(mut state, progress_buf)
-                            state.push_log("error", .Error, e.message)
-                            let _ = ns.tui.update.update(mut state, .CommandFinished {
-                                command_id: command_id.clone(),
-                                exit_code: e.exit_code,
-                                summary: e.message.clone(),
-                            })
-                        }
-                    }
-                }
+                    exit_code: outcome.exit_code,
+                    summary: outcome.summary.clone(),
+                })
+            }
+            .Err(e) => {
+                let _ = drain_progress_buffer(mut state, progress_buf)
+                state.push_log("error", .Error, e.message)
+                let _ = ns.tui.update.update(mut state, .CommandFinished {
+                    command_id: command_id.clone(),
+                    exit_code: e.exit_code,
+                    summary: e.message.clone(),
+                })
             }
         }
     }
 }
 
-priv fn draw_pump(mut s: ns.tui.state.TuiState, mut v: tui.View<ns.tui.state.TuiMsg>) {
-    ns.tui.views.render_root(s, mut v)
+priv fn start_live_or_fallback_command(
+    mut state: ns.tui.state.TuiState,
+    command_id: str,
+    args: Vec<str>,
+    now_ns: u64,
+    progress_buf: view std.sync.Shared<std.sync.Mutex<ProgressBuffer>>,
+) -> Option<LiveCommandJob> needs {
+    std.sys.Process,
+    ns.core.ports.CommandExecutor,
+} {
+    match try std.sys.Process.self_path() {
+        .Ok(exe_path) if !exe_path.trim().is_empty() => {
+            let cli_args = build_cli_subcommand_args(command_id, args, state.project_dir)
+            let cmd = std.sys.command(exe_path)
+            for a in cli_args {
+                std.sys.arg(mut cmd, a)
+            }
+            let src = command_id.replace("|*", " ").replace("|", " ")
+            match try spawn_live_command_job(cmd, command_id, src, now_ns) {
+                .Ok(job) => {
+                    state.running = true
+                    state.active_command = .Some(command_id.clone())
+                    state.active_stage = "running"
+                    .Some(move job)
+                }
+                .Err(e) => {
+                    state.push_log("cmd", .Warn, "Failed to spawn live subprocess (${e.kind.message()}); falling back to in-process execution.")
+                    run_command_fallback_sync(mut state, command_id, args, progress_buf)
+                    .None
+                }
+            }
+        }
+        _ => {
+            run_command_fallback_sync(mut state, command_id, args, progress_buf)
+            .None
+        }
+    }
 }
 
-priv fn on_msg_pump(mut s: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -> tui.Action {
-    let act = ns.tui.update.update(mut s, move msg)
-    if !s.pending_actions.is_empty() || s.theme_sync_needed {
-        return .Quit
-    }
-    act
+priv fn add_ms_ns(now: u64, delta_ms: u64) -> u64 {
+    if delta_ms == 0 { return 0u64 }
+    let add = delta_ms * 1_000_000u64
+    if now > 0xffff_ffff_ffff_ffffu64 - add { 0xffff_ffff_ffff_ffffu64 } else { now + add }
 }
 
-priv fn on_event_pump(mut s: ns.tui.state.TuiState, ev: terminal.Event, raw: [u8]) -> tui.Action {
-    let act = ns.tui.update.handle_event(mut s, ev, raw)
-    if !s.pending_actions.is_empty() || s.theme_sync_needed {
-        return .Quit
-    }
-    act
+priv fn min_nonzero_u64(a: u64, b: u64) -> u64 {
+    if a == 0 { b } else if b == 0 { a } else if a < b { a } else { b }
+}
+
+priv fn sync_theme_to_runtime(mut rt: tui.Runtime<ns.tui.state.TuiMsg>, mut state: ns.tui.state.TuiState) {
+    state.theme_sync_needed = false
+    let active_theme = ns.tui.theme.palette(state.theme_mode).to_tui_theme(state.theme_mode)
+    rt.set_theme(active_theme)
 }
 
 /// Runs the interactive NativeScript Elm TUI over `ns.core.ports.*` services.
-/// Call from `ns_cli`'s `main()` inside `provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, ... }`.
+/// Holds a single persistent `terminal.Host` loop with 50ms non-blocking ticks so subprocess commands
+/// (including live `ns device log`) stream real-time output into the Output Drawer with `x`/`Ctrl+C` cancel.
 pub fn run_tui(
     project_dir: Option<str>,
     initial_tab: ns.tui.state.TuiTab,
 ) -> u8 needs {
     std.sys.Env,
+    std.sys.Process,
     terminal.HostSys,
     terminal.TermWakeCtlSys,
     std.os.Libc,
     std.os.ExitCleanup,
+    ns.core.ports.SettingsStore,
     ns.core.ports.ProjectScanner,
     ns.core.ports.DeviceBridge,
     ns.core.ports.HookRunner,
@@ -298,6 +567,7 @@ pub fn run_tui(
     ns.core.ports.CommandExecutor,
 } {
     let state = ns.tui.state.TuiState.new(project_dir, initial_tab)
+    load_tui_prefs_into_state(mut state)
     // Load fast local project metadata for frame 1; defer slow external `devices` and `doctor` probes
     // until those tabs are visited or the user triggers Refresh (`r`).
     load_project_and_related(mut state, project_dir)
@@ -309,33 +579,204 @@ pub fn run_tui(
     }
     let rt = tui.Runtime.new<ns.tui.state.TuiMsg>(120u16, 40u16, .Dark, caps, cfg)
     rt.set_ground_follow(false)
+    sync_theme_to_runtime(mut rt, mut state)
+
     let wch = terminal.WakeChannel.open()
-    let rx: std.sync.Channel<ns.tui.state.TuiMsg> = std.sync.Channel.new(64)
     let progress_buf = std.sync.Shared.new_mutex(ProgressBuffer.new(PROGRESS_BUFFER_CAP))
 
-    let exit_code: u8 = 0u8
-    loop {
-        state.theme_sync_needed = false
-        let active_theme = ns.tui.theme.palette(state.theme_mode).to_tui_theme(state.theme_mode)
-        rt.set_theme(active_theme)
-        let rc = tui.run(mut rt, mut state, cfg, wch, rx, draw_pump, on_msg_pump, on_event_pump)
-        if state.user_quit {
-            exit_code = if rc == 0 { 0u8 } else { 1u8 }
-            break
-        }
-        if !state.pending_actions.is_empty() {
-            execute_pending_actions(mut state, progress_buf)
-            continue
-        }
-        if state.theme_sync_needed {
-            continue
-        }
-        exit_code = if rc == 0 { 0u8 } else { 1u8 }
-        break
+    let h = tui.open_host(cfg)
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        std.sync.Shared.release_mutex(move progress_buf)
+        terminal.WakeChannel.close(move wch)
+        return 0u8
     }
 
+    let active_job: Option<LiveCommandJob> = .None
+
+    let ws = h.size()
+    if ws.ws_col > 0 && ws.ws_row > 0 {
+        rt.resize(ws.ws_col, ws.ws_row)
+        rt.note_host_size(ws)
+        let vp = if ws.ws_row > 10 { (ws.ws_row - 10).to_i64() } else { 4i64 }
+        state.log_viewport_h = vp
+        if state.follow_tail {
+            state.log_vlist.set_follow_tail(true, vp)
+        }
+    }
+
+    let scratch: [u8; 4096] = [0; 4096]
+    let events = Vec.with_capacity<terminal.Event>(64u64)
+    let status: i32 = 0i32
+    let next_tick = add_ms_ns(h.now(), cfg.tick_ms)
+
+    while !state.user_quit && h.is_tty() {
+        if state.theme_sync_needed {
+            sync_theme_to_runtime(mut rt, mut state)
+        }
+        if state.prefs_dirty {
+            state.prefs_dirty = false
+            persist_tui_prefs_from_state(mut state)
+            rt.mark_dirty()
+        }
+
+        if !state.pending_actions.is_empty() {
+            let actions = state.drain_pending_actions()
+            for act in actions {
+                match act {
+                    .CancelJob => {
+                        abort_job_opt(std.mem.replace(mut active_job, .None))
+                        rt.mark_dirty()
+                    }
+                    .RunCommand { command_id, args } => {
+                        abort_job_opt(std.mem.replace(mut active_job, .None))
+                        let started = start_live_or_fallback_command(
+                            mut state,
+                            command_id,
+                            args,
+                            h.now(),
+                            progress_buf,
+                        )
+                        abort_job_opt(std.mem.replace(mut active_job, move started))
+                        rt.mark_dirty()
+                    }
+                    .RefreshAll => {
+                        load_project_and_related(mut state, state.project_dir.clone())
+                        load_devices_snapshot(mut state)
+                        load_doctor_snapshot(mut state, false)
+                        state.toast = .Some("Workspace refreshed")
+                        rt.mark_dirty()
+                    }
+                    .RefreshDevices => {
+                        load_devices_snapshot(mut state)
+                        state.toast = .Some("Devices refreshed")
+                        rt.mark_dirty()
+                    }
+                    .RefreshDoctor => {
+                        load_doctor_snapshot(mut state, true)
+                        state.toast = .Some("Doctor checks updated")
+                        rt.mark_dirty()
+                    }
+                    .LoadDoctorCached => {
+                        load_doctor_snapshot(mut state, false)
+                        state.toast = .None
+                        rt.mark_dirty()
+                    }
+                    .RefreshPluginsHooks => {
+                        load_project_and_related(mut state, state.project_dir.clone())
+                        state.toast = .Some("Plugins & hooks refreshed")
+                        rt.mark_dirty()
+                    }
+                }
+            }
+        }
+
+        // Poll active streaming subprocess non-blockingly (2ms stdout + 2ms stderr)
+        let stream_active = false
+        let job_opt = std.mem.replace(mut active_job, .None)
+        if move job_opt is .Some(job) {
+            let poll = poll_live_job(mut job, mut state, STREAM_POLL_TIMEOUT_NS)
+            let now_poll = h.now()
+            if now_poll >= job.started_ns {
+                state.last_elapsed_ms = (now_poll - job.started_ns) / 1_000_000u64
+            }
+            if poll.lines_added > 0 {
+                stream_active = true
+                rt.mark_dirty()
+            }
+            match poll.exited {
+                .Some(exit_code) => {
+                    let cmd_id = job.command_id.clone()
+                    let final_code = finish_live_job(move job, mut state, .Some(exit_code))
+                    let _ = ns.tui.update.update(mut state, .CommandFinished {
+                        command_id: cmd_id,
+                        exit_code: final_code,
+                        summary: "",
+                    })
+                    rt.mark_dirty()
+                }
+                .None => {
+                    abort_job_opt(std.mem.replace(mut active_job, .Some(move job)))
+                }
+            }
+        }
+
+        if rt.modes.want != 0 {
+            if !h.apply(mut rt.modes) {
+                status = 1
+                break
+            }
+        }
+
+        if rt.is_dirty() {
+            let now = h.now()
+            let _ = rt.render(now) { mut v =>
+                ns.tui.views.render_root(state, mut v)
+            }
+            if !rt.flush(mut h) {
+                status = 1
+                break
+            }
+        }
+
+        let tick_dl = if stream_active { add_ms_ns(h.now(), 16u64) } else { next_tick }
+        let deadline = rt.keys.wait_deadline(min_nonzero_u64(tick_dl, next_tick))
+        rt.compact_rx()
+        let ready = rt.poll_host(mut h, wch, deadline, mut scratch)
+        if ready < 0 {
+            status = 1
+            break
+        }
+
+        let input_ready = (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0
+        let dl_due = !input_ready && rt.keys.deadline != 0 && (ready == 0 || h.now() >= rt.keys.deadline)
+        if input_ready || dl_due {
+            let ev_now = h.now()
+            events.clear()
+            rt.step_host_bytes(b"", false, ev_now, mut events)
+            h.sync_input_deadline(rt.keys.deadline)
+            for ev in events {
+                if rt.layout_dirty {
+                    let _ = rt.render(ev_now) { mut v =>
+                        ns.tui.views.render_root(state, mut v)
+                    }
+                }
+                let routed = rt.route_event(ev)
+                let act = match routed {
+                    .Some(ix) => match rt.msg_at(ix) {
+                        .Some(m) => ns.tui.update.update(mut state, move m)
+                        .None => tui.Action.None
+                    }
+                    .None => ns.tui.update.handle_event(mut state, ev, rt.rx.view_of())
+                }
+                match act {
+                    .Quit => {
+                        state.user_quit = true
+                        break
+                    }
+                    .Redraw => {
+                        rt.mark_dirty()
+                    }
+                    .None => {}
+                }
+            }
+        }
+
+        let now2 = h.now()
+        if now2 >= next_tick {
+            next_tick = add_ms_ns(now2, cfg.tick_ms)
+            if state.running {
+                rt.mark_dirty()
+            }
+        }
+    }
+
+    // Always abort any still-running child process on TUI exit so zero orphans remain.
+    abort_job_opt(move active_job)
+
+    let hc = terminal.Host.close(move h)
     std.sync.Shared.release_mutex(move progress_buf)
     terminal.WakeChannel.close(move wch)
-    std.sync.Channel.release(move rx)
-    exit_code
+
+    if hc != 0 || status != 0 { 1u8 } else { 0u8 }
 }

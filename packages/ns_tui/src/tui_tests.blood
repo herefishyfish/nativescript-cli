@@ -543,7 +543,7 @@ test "render_root is pure and never mutates state.log_viewport_h" {
     assert state.log_viewport_h == 25i64
 }
 
-test "Device Logs action instructs terminal invocation and never queues blocking stream" {
+test "Device Logs action queues live cancellable device|log stream with selected device" {
     let state = sample_state()
     let _ = ns.tui.update.handle_event(mut state, .Key { code: '3', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     // Select second device ("R3CW10ABC")
@@ -551,23 +551,32 @@ test "Device Logs action instructs terminal invocation and never queues blocking
     assert state.selected_row() == 1
     state.drawer_open = false
 
-    // Dispatch Device Logs button action -> auto-opens drawer without queuing blocking stream
+    // Dispatch Device Logs button action -> auto-opens drawer and queues live streaming command
     let act = ns.tui.update.update(mut state, .RunCommand { command_id: "device|log", args: ["--device", "R3CW10ABC"] })
     assert act is .Redraw
-    assert state.drain_pending_actions().is_empty()
-    assert state.active_command is .None
+    assert state.running
+    assert state.active_command == .Some("device|log")
     assert state.drawer_open
-    let toast_txt = state.toast ?? ""
-    assert toast_txt.contains("ns device log --device R3CW10ABC")
-    let last_log = state.logs[state.logs.len() - 1].text
-    assert last_log.contains("ns device log --device R3CW10ABC")
+    let pending = state.drain_pending_actions()
+    assert pending.len() == 1
+    assert pending[0] == .RunCommand { command_id: "device|log", args: ["--device", "R3CW10ABC"] }
 
-    // Also guard `device log` triggered via Command Palette with empty args (falls back to selected device)
-    let _ = ns.tui.update.update(mut state, .RunCommand { command_id: "device|log", args: [] })
-    assert state.drain_pending_actions().is_empty()
+    // Cancel running device|log cleanly via 'x'
+    let cancel_act = ns.tui.update.handle_event(mut state, .Key { code: 'x', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert cancel_act is .Redraw
+    assert !state.running
     assert state.active_command is .None
-    let last_log2 = state.logs[state.logs.len() - 1].text
-    assert last_log2.contains("ns device log --device R3CW10ABC")
+    let cancel_pending = state.drain_pending_actions()
+    assert cancel_pending.len() == 1
+    assert cancel_pending[0] is .CancelJob
+
+    // Triggering `device|log` via Command Palette with empty args auto-targets the selected device
+    let _ = ns.tui.update.update(mut state, .RunCommand { command_id: "device|log", args: [] })
+    assert state.running
+    assert state.active_command == .Some("device|log")
+    let pal_pending = state.drain_pending_actions()
+    assert pal_pending.len() == 1
+    assert pal_pending[0] == .RunCommand { command_id: "device|log", args: ["--device", "R3CW10ABC"] }
 }
 
 test "push_log batch trims only past LOG_MAX_LINES + LOG_TRIM_BATCH" {
@@ -690,4 +699,224 @@ test "visual polish: Project basename header, Doctor fixed badges, Devices spaci
     assert app.contains("❯ create")
     assert app.contains("clean")
     assert !app.contains("--dry-ru")
+}
+
+priv struct MockTuiPrefsStore {
+    pub prefs: ns.core.ports.TuiPreferences = ns.core.ports.TuiPreferences {}
+    pub fail_writes: bool = false
+    pub save_count: u64 = 0
+}
+
+priv layer MockSettingsForTui(
+    store: view std.sync.Shared<std.sync.Mutex<MockTuiPrefsStore>>,
+): ns.core.ports.SettingsStore {
+    fn profile_dir() -> str fails { ns.core.error.CliError } { "/tmp/mock-ns-profile" }
+    fn get_setting(_key: str) -> Option<str> fails { ns.core.error.CliError } { .None }
+    fn set_setting(_key: str, _value: str) fails { ns.core.error.CliError } {}
+    fn delete_setting(_key: str) fails { ns.core.error.CliError } {}
+    fn get_package_manager() -> Option<ns.core.model.PackageManagerKind> fails { ns.core.error.CliError } { .None }
+    fn set_package_manager(_pm: ns.core.model.PackageManagerKind) fails { ns.core.error.CliError } {}
+    fn get_proxy() -> Option<ns.core.ports.ProxySettings> fails { ns.core.error.CliError } { .None }
+    fn set_proxy(_proxy: ns.core.ports.ProxySettings) fails { ns.core.error.CliError } {}
+    fn clear_proxy() fails { ns.core.error.CliError } {}
+
+    fn get_tui_prefs() -> ns.core.ports.TuiPreferences fails { ns.core.error.CliError } {
+        std.sync.Shared.with_mutex(store) { st => st.prefs.clone() }
+    }
+
+    fn set_tui_prefs(prefs: ns.core.ports.TuiPreferences) fails { ns.core.error.CliError } {
+        let should_fail = std.sync.Shared.with_mutex(store) { mut st =>
+            if st.fail_writes {
+                true
+            } else {
+                st.prefs = prefs.clone()
+                st.save_count += 1
+                false
+            }
+        }
+        if should_fail {
+            fail ns.core.error.io_err("tui-prefs.json", "disk full")
+        }
+    }
+}
+
+test "TuiPreferences theme_from_pref / theme_to_pref round-trip and SettingsStore persistence" {
+    assert ns.tui.theme.theme_from_pref("noir") == .Noir
+    assert ns.tui.theme.theme_from_pref("blue") == .Blue
+    assert ns.tui.theme.theme_from_pref("light") == .Light
+    assert ns.tui.theme.theme_from_pref("  BLUE ") == .Blue
+    assert ns.tui.theme.theme_from_pref("Light") == .Light
+    assert ns.tui.theme.theme_from_pref("unknown-theme") == .Noir
+    assert ns.tui.theme.theme_from_pref("") == .Noir
+
+    assert ns.tui.theme.theme_to_pref(.Noir) == "noir"
+    assert ns.tui.theme.theme_to_pref(.Blue) == "blue"
+    assert ns.tui.theme.theme_to_pref(.Light) == "light"
+
+    let store = std.sync.Shared.new_mutex(MockTuiPrefsStore {
+        prefs: ns.core.ports.TuiPreferences { theme: "blue", drawer_open: false },
+    })
+    let state = sample_state()
+    provide { MockSettingsForTui(store) } {
+        ns.tui.app.load_tui_prefs_into_state(mut state)
+        assert state.theme_mode == .Blue
+        assert !state.drawer_open
+        assert state.theme_sync_needed
+        assert !state.prefs_dirty
+
+        // Cycling theme marks prefs_dirty and persists "light"
+        let _ = ns.tui.update.handle_event(mut state, .Key { code: 't', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+        assert state.theme_mode == .Light
+        assert state.prefs_dirty
+        ns.tui.app.persist_tui_prefs_from_state(mut state)
+
+        // Toggling drawer marks prefs_dirty and persists drawer_open = true
+        state.prefs_dirty = false
+        let _ = ns.tui.update.handle_event(mut state, .Key { code: 'l', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+        assert state.drawer_open
+        assert state.prefs_dirty
+        ns.tui.app.persist_tui_prefs_from_state(mut state)
+
+        // Non-fatal persistence errors set a subtle toast without crashing
+        std.sync.Shared.with_mutex(store) { mut st => st.fail_writes = true }
+        ns.tui.app.persist_tui_prefs_from_state(mut state)
+        let toast_txt = state.toast ?? ""
+        assert toast_txt.contains("disk full")
+    }
+
+    let (saved_prefs, saves) = std.sync.Shared.with_mutex(store) { st => (st.prefs.clone(), st.save_count) }
+    std.sync.Shared.release_mutex(move store)
+    assert saves == 2
+    assert saved_prefs == ns.core.ports.TuiPreferences { theme: "light", drawer_open: true }
+}
+
+test "running-state transitions: StartJob -> live LogEvent -> CancelJob, StartJob -> CommandFinished, and UI cancel hints" {
+    let state = sample_state()
+    assert !state.running
+
+    // 1. StartJob -> live LogEvent lines -> UI hints -> CancelJob via Ctrl+C
+    let _ = ns.tui.update.update(mut state, .StartJob { command_id: "device|log" })
+    assert state.running
+    assert state.active_command == .Some("device|log")
+    assert state.drawer_open
+
+    let _ = ns.tui.update.update(mut state, .LogEvent(.LogLine {
+        source: "device log",
+        level: .Info,
+        text: "I/JS: Hello from Android logcat",
+    }))
+    assert state.logs[state.logs.len() - 1].text == "I/JS: Hello from Android logcat"
+
+    // Verify Output Drawer header and bottom bar show "● Running: ns device log" + "[x] Cancel"
+    let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 36u16)
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("● Running: ns device log")
+    assert app.contains("[x] Cancel")
+
+    // Verify Runner tab also displays live running + cancel controls
+    let _ = ns.tui.update.handle_event(mut state, .Key { code: '2', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
+    assert app.contains("● Running: ns device log")
+    assert app.contains("[x] Cancel")
+
+    // Ctrl+C while running cancels the job instead of quitting TUI!
+    let ctrl_c_running = ns.tui.update.handle_event(mut state, .Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+    assert ctrl_c_running is .Redraw
+    assert !state.user_quit
+    assert !state.running
+    assert state.active_command is .None
+    assert state.active_stage == "cancelled"
+    assert state.logs[state.logs.len() - 1].level == .Warn
+    assert state.logs[state.logs.len() - 1].text == "Cancelled 'device|log'"
+    let pending_cancel = state.drain_pending_actions()
+    assert pending_cancel.len() == 1
+    assert pending_cancel[0] is .CancelJob
+
+    // 2. StartJob -> CommandFinished -> idle with exit code
+    let _ = ns.tui.update.update(mut state, .StartJob { command_id: "build|android" })
+    assert state.running
+    let _ = ns.tui.update.update(mut state, .CommandFinished { command_id: "build|android", exit_code: 0u8, summary: "APK ready" })
+    assert !state.running
+    assert state.active_command is .None
+    assert state.last_exit_code == .Some(0u8)
+    assert state.progress_permille == 1000u16
+
+    // 3. Ctrl+C while idle still quits TUI cleanly
+    let ctrl_c_idle = ns.tui.update.handle_event(mut state, .Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+    assert ctrl_c_idle is .Quit
+    assert state.user_quit
+}
+
+test "build_cli_subcommand_args maps canonical command IDs and appends non-interactive flags" {
+    let args1 = ns.tui.app.build_cli_subcommand_args("build|android", ["--release"], .Some("/work/app"))
+    assert args1 == ["build", "android", "--release", "--no-local-cli", "--no-tui", "--no-color", "--path", "/work/app"]
+
+    let args2 = ns.tui.app.build_cli_subcommand_args("device|log", ["--device", "emu-5554"], .None)
+    assert args2 == ["device", "log", "--device", "emu-5554", "--no-local-cli", "--no-tui", "--no-color"]
+
+    let args3 = ns.tui.app.build_cli_subcommand_args("run|*all", [], .Some("/work/app"))
+    assert args3 == ["run", "all", "--no-local-cli", "--no-tui", "--no-color", "--path", "/work/app"]
+}
+
+test "native spawn_io live streaming flushes ANSI-stripped lines and abort_live_job cancels cleanly" {
+    provide { std.sys.SystemProcess } {
+        let state = ns.tui.state.TuiState.new(.None, .Runner)
+        let _ = ns.tui.update.update(mut state, .ClearLogs)
+
+        // 1. Live streaming echo on real OS pipes
+        let echo_cmd = if std.os.target() is .Windows {
+            let c = std.sys.command("cmd")
+            std.sys.arg(mut c, "/c")
+            std.sys.arg(mut c, "echo tui-stream-ok")
+            c
+        } else {
+            let c = std.sys.command("sh")
+            std.sys.arg(mut c, "-c")
+            std.sys.arg(mut c, "echo tui-stream-ok")
+            c
+        }
+        let .Ok(job) = try ns.tui.app.spawn_live_command_job(echo_cmd, "test|echo", "echo", 0u64) else {
+            assert false
+            return
+        }
+        let exit_code: Option<u8> = .None
+        let ticks: u64 = 0
+        while exit_code.is_none() && ticks < 200 {
+            let poll = ns.tui.app.poll_live_job(mut job, mut state, 10_000_000u64)
+            if poll.exited is .Some(code) {
+                exit_code = .Some(code)
+                break
+            }
+            ticks += 1
+        }
+        let final_code = ns.tui.app.finish_live_job(move job, mut state, exit_code)
+        assert final_code == 0u8
+        let saw_stream_ok = false
+        for entry in state.logs {
+            if entry.text.contains("tui-stream-ok") {
+                saw_stream_ok = true
+            }
+        }
+        assert saw_stream_ok
+
+        // 2. Live cancellation via abort_live_job terminates a long-running child immediately
+        let sleep_cmd = if std.os.target() is .Windows {
+            let c = std.sys.command("ping")
+            std.sys.arg(mut c, "-n")
+            std.sys.arg(mut c, "30")
+            std.sys.arg(mut c, "127.0.0.1")
+            c
+        } else {
+            let c = std.sys.command("sleep")
+            std.sys.arg(mut c, "30")
+            c
+        }
+        let .Ok(long_job) = try ns.tui.app.spawn_live_command_job(sleep_cmd, "test|sleep", "sleep", 0u64) else {
+            assert false
+            return
+        }
+        let first_poll = ns.tui.app.poll_live_job(mut long_job, mut state, 2_000_000u64)
+        assert first_poll.exited.is_none()
+        ns.tui.app.abort_live_job(move long_job)
+    }
 }

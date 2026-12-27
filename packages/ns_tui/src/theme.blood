@@ -24,6 +24,26 @@ pub fn TuiThemeMode.label(m: TuiThemeMode) -> str {
     }
 }
 
+/// Parses a persisted preference string (`"noir"` | `"blue"` | `"light"`) into `TuiThemeMode`,
+/// falling back to `.Noir` for any unknown value.
+pub fn theme_from_pref(raw: str) -> TuiThemeMode {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "blue" => .Blue
+        "light" => .Light
+        _ => .Noir
+    }
+}
+
+/// Serializes a `TuiThemeMode` into its canonical persisted preference string.
+pub fn theme_to_pref(mode: TuiThemeMode) -> str {
+    match mode {
+        .Noir => "noir"
+        .Blue => "blue"
+        .Light => "light"
+    }
+}
+
 /// TrueColor token palette driving the Sidebar Rail + Docked Output Drawer layout.
 @derive(Copy)
 pub struct NoirPalette {

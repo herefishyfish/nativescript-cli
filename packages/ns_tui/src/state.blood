@@ -62,6 +62,7 @@ pub struct LogEntry {
 @derive(Eq, Show)
 pub enum PendingAction {
     RunCommand { command_id: str, args: Vec<str> }
+    CancelJob
     RefreshAll
     RefreshDevices
     RefreshDoctor
@@ -86,9 +87,12 @@ pub enum TuiMsg {
     ToggleFollowTail
     ClearLogs
     RunCommand { command_id: str, args: Vec<str> }
+    StartJob { command_id: str }
+    CancelJob
     LogEvent(ns.core.progress.ProgressEvent)
     CommandStarted { command_id: str }
     CommandFinished { command_id: str, exit_code: u8, summary: str }
+    ApplyPrefs(ns.core.ports.TuiPreferences)
     ProjectLoaded(ns.core.ports.ProjectSnapshot)
     DevicesLoaded(Vec<ns.core.ports.DeviceInfo>)
     PluginsLoaded(ns.core.plugins.PluginScanReport)
@@ -132,6 +136,7 @@ pub struct TuiState {
     pub palette_command_ids: Vec<str> = []
     pub palette_filtered: Vec<u64> = []
     pub selected_by_tab: [u64; 6] = [0u64; 6]
+    pub running: bool = false
     pub active_command: Option<str> = .None
     pub active_stage: str = ""
     pub progress_permille: u16 = 0u16
@@ -141,6 +146,7 @@ pub struct TuiState {
     pub devices_loaded: bool = false
     pub doctor_loaded: bool = false
     pub theme_sync_needed: bool = false
+    pub prefs_dirty: bool = false
     pub user_quit: bool = false
 }
 

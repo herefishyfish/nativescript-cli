@@ -266,13 +266,18 @@ priv fn render_runner_tab(
             justify: .SpaceBetween,
         }) { v =>
             v.row(tui.Box { background: pal.surface, gap: 2 }) { v =>
-                let (dot_fg, cmd_txt) = match state.active_command {
-                    .Some(c) => (pal.warn, "Active: ${format_cmd_display(c)}")
-                    .None => (pal.ok, "Idle")
-                }
-                v.row(tui.Box { background: pal.surface, gap: 1 }) { v =>
-                    v.text("●", tui.TextOptions { foreground: dot_fg, background: pal.surface })
-                    v.text_untrusted(cmd_txt, tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
+                if state.running {
+                    let cmd_lbl = match state.active_command {
+                        .Some(c) => format_cmd_display(c)
+                        .None => format_cmd_display(state.last_command_name)
+                    }
+                    v.text_untrusted("● Running: $cmd_lbl", tui.TextOptions { bold: true, foreground: pal.warn, background: pal.surface })
+                    render_action_pill("run-cancel", "[x] Cancel", .CancelJob, pal.danger, pal.elevated, true, 1u8, mut v)
+                } else {
+                    v.row(tui.Box { background: pal.surface, gap: 1 }) { v =>
+                        v.text("●", tui.TextOptions { foreground: pal.ok, background: pal.surface })
+                        v.text("Idle", tui.TextOptions { bold: true, foreground: pal.title, background: pal.surface })
+                    }
                 }
                 let tail_label = if state.follow_tail { "Follow: ON" } else { "Follow: OFF" }
                 render_action_pill(
@@ -351,7 +356,7 @@ priv fn render_devices_tab(
                     .Some(d) => ["--device", d.id.clone()]
                     .None => []
                 }
-                render_action_pill("dev-logs", "Device Logs", .RunCommand { command_id: "device|log", args: move dev_log_args }, pal.muted, pal.elevated, false, 1u8, mut v)
+                render_action_pill("dev-logs", "Device Logs", .RunCommand { command_id: "device|log", args: move dev_log_args }, pal.title, pal.elevated, false, 1u8, mut v)
             }
         }
 

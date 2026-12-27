@@ -49,7 +49,8 @@ priv fn format_cmd_display(cmd_id: str) -> str {
     if cmd_id.is_empty() {
         return ""
     }
-    "ns ${cmd_id.replace("|", " ")}"
+    let clean = cmd_id.replace("|*", " ").replace("|", " ")
+    "ns $clean"
 }
 
 priv fn nav_badge(
@@ -365,26 +366,27 @@ priv fn render_output_drawer(
         }) { v =>
             v.row(tui.Box { background: pal.surface, gap: 1 }) { v =>
                 v.text("Output", tui.TextOptions { foreground: pal.title, background: pal.surface, bold: true })
-                match state.active_command {
-                    .Some(cmd) => {
-                        v.text("●", tui.TextOptions { foreground: pal.warn, background: pal.surface })
-                        v.text_untrusted("Running ${format_cmd_display(cmd)}", tui.TextOptions { foreground: pal.text, background: pal.surface })
+                if state.running {
+                    let cmd_lbl = match state.active_command {
+                        .Some(cmd) => format_cmd_display(cmd)
+                        .None => format_cmd_display(state.last_command_name)
                     }
-                    .None => {
-                        v.text("●", tui.TextOptions { foreground: pal.ok, background: pal.surface })
-                        v.text("Idle", tui.TextOptions { foreground: pal.text, background: pal.surface })
-                        if !state.last_command_name.is_empty() {
-                            let cmd_disp = format_cmd_display(state.last_command_name)
-                            let suffix = match state.last_exit_code {
-                                .Some(code) => if state.last_elapsed_ms > 0 {
-                                    " ($code · ${state.last_elapsed_ms}ms)"
-                                } else {
-                                    " (exit $code)"
-                                }
-                                .None => ""
+                    v.text_untrusted("● Running: $cmd_lbl", tui.TextOptions { foreground: pal.warn, background: pal.surface, bold: true })
+                    render_action_pill("drw-cancel", "[x] Cancel", .CancelJob, pal.danger, pal.surface, true, 0u8, mut v)
+                } else {
+                    v.text("●", tui.TextOptions { foreground: pal.ok, background: pal.surface })
+                    v.text("Idle", tui.TextOptions { foreground: pal.text, background: pal.surface })
+                    if !state.last_command_name.is_empty() {
+                        let cmd_disp = format_cmd_display(state.last_command_name)
+                        let suffix = match state.last_exit_code {
+                            .Some(code) => if state.last_elapsed_ms > 0 {
+                                " ($code · ${state.last_elapsed_ms}ms)"
+                            } else {
+                                " (exit $code)"
                             }
-                            v.text_untrusted("last: $cmd_disp$suffix", tui.TextOptions { foreground: pal.muted, background: pal.surface })
+                            .None => ""
                         }
+                        v.text_untrusted("last: $cmd_disp$suffix", tui.TextOptions { foreground: pal.muted, background: pal.surface })
                     }
                 }
             }
@@ -460,19 +462,37 @@ priv fn render_toast_and_status(
     }) { v =>
         let key_style = tui.Style { foreground: pal.title, background: pal.elevated, bold: true }
         let lbl_style = tui.Style { foreground: pal.muted, background: pal.elevated }
-        v.rich(tui.TextOptions { background: pal.elevated }) { v =>
-            v.span("1-6", key_style)
-            v.span(" View  ", lbl_style)
-            v.span("Ctrl+K", key_style)
-            v.span(" Palette  ", lbl_style)
-            v.span("L", key_style)
-            v.span(" Output  ", lbl_style)
-            v.span("t", key_style)
-            v.span(" Theme  ", lbl_style)
-            v.span("r", key_style)
-            v.span(" Refresh  ", lbl_style)
-            v.span("q", key_style)
-            v.span(" Quit", lbl_style)
+        if state.running {
+            let cmd_lbl = match state.active_command {
+                .Some(cmd) => format_cmd_display(cmd)
+                .None => format_cmd_display(state.last_command_name)
+            }
+            v.row(tui.Box { background: pal.elevated, gap: 2 }) { v =>
+                v.text_untrusted("● Running: $cmd_lbl  [x] Cancel", tui.TextOptions { foreground: pal.warn, background: pal.elevated, bold: true })
+                v.rich(tui.TextOptions { background: pal.elevated }) { v =>
+                    v.span("Ctrl+C", key_style)
+                    v.span(" Cancel  ", lbl_style)
+                    v.span("L", key_style)
+                    v.span(" Output  ", lbl_style)
+                    v.span("q", key_style)
+                    v.span(" Quit", lbl_style)
+                }
+            }
+        } else {
+            v.rich(tui.TextOptions { background: pal.elevated }) { v =>
+                v.span("1-6", key_style)
+                v.span(" View  ", lbl_style)
+                v.span("Ctrl+K", key_style)
+                v.span(" Palette  ", lbl_style)
+                v.span("L", key_style)
+                v.span(" Output  ", lbl_style)
+                v.span("t", key_style)
+                v.span(" Theme  ", lbl_style)
+                v.span("r", key_style)
+                v.span(" Refresh  ", lbl_style)
+                v.span("q", key_style)
+                v.span(" Quit", lbl_style)
+            }
         }
         v.text("Rail + Drawer · ${state.theme_mode.label()}", tui.TextOptions { foreground: pal.muted, background: pal.elevated })
     }

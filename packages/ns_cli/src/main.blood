@@ -299,6 +299,7 @@ priv fn dispatch_wired(
     terminal.TermWakeCtlSys,
     std.os.Libc,
     std.os.ExitCleanup,
+    ns.core.ports.SettingsStore,
     ns.core.ports.ProjectScanner,
     ns.core.ports.DeviceBridge,
     ns.core.ports.HookRunner,
