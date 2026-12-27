@@ -147,19 +147,16 @@ test "doctor_live_runs_checks_uses_md5_cache_and_expires_zero_timestamp_or_ttl" 
         let calls_after_first = proc_state.with_mutex { mut s => s.call_count }
         assert calls_after_first >= 4
 
-        // Second call within TTL hits MD5 cache with zero extra process spawns!
         std.sys.Clock.Test.advance(std.time.seconds(100))
         let r2 = ns.core.ports.DoctorService.run_checks(.None, .None, false)?
         assert r2.cached
         assert proc_state.with_mutex { mut s => s.call_count } == calls_after_first
 
-        // Bypass cache re-runs checks.
         let r3 = ns.core.ports.DoctorService.run_checks(.None, .None, true)?
         assert !r3.cached
         let calls_after_bypass = proc_state.with_mutex { mut s => s.call_count }
         assert calls_after_bypass > calls_after_first
 
-        // Tamper cache with timestamp_sec == 0 -> MUST expire and re-run (no TTL bypass!).
         let cached_raw = std.sys.Fs.read_text("/profile/doctor-cache.json")?
         let zeroed = cached_raw.replace("\"timestamp_sec\": 1100", "\"timestamp_sec\": 0")
         assert zeroed != cached_raw
@@ -168,7 +165,6 @@ test "doctor_live_runs_checks_uses_md5_cache_and_expires_zero_timestamp_or_ttl" 
         assert !r4.cached
         assert proc_state.with_mutex { mut s => s.call_count } > calls_after_bypass
 
-        // Advance past TTL -> expires cleanly.
         let calls_before_ttl = proc_state.with_mutex { mut s => s.call_count }
         std.sys.Clock.Test.advance(std.time.seconds(301))
         let r5 = ns.core.ports.DoctorService.run_checks(.None, .None, false)?
@@ -212,6 +208,24 @@ test "scaffold_security_validation_ignore_scripts_and_escaping" {
         })).is_err()
         assert (try ns.core.ports.ScaffoldService.create_plugin("../evil", "/work", .None)).is_err()
         assert (try ns.core.ports.ScaffoldService.create_plugin("node_modules", "/work", .None)).is_err()
+
+        // Regression: reject `--template` values starting with `-` before calling `npm pack`.
+        assert (try ns.core.ports.ScaffoldService.create_project(ns.core.ports.CreateProjectRequest {
+            name: "flagapp",
+            target_dir: "/work",
+            template: "-foo",
+            ignore_scripts: false,
+            init_git: false,
+        })).is_err()
+        assert (try ns.core.ports.ScaffoldService.create_project(ns.core.ports.CreateProjectRequest {
+            name: "flagapp2",
+            target_dir: "/work",
+            template: " --registry=https://evil.invalid",
+            ignore_scripts: false,
+            init_git: false,
+        })).is_err()
+        assert (try ns.core.ports.ScaffoldService.create_plugin("flagplug", "/work", .Some("-foo"))).is_err()
+        assert proc_state.with_mutex { mut s => s.call_count } == 0
 
         // --ignore-scripts MUST still run install_all with ignore_scripts: true, and escape app_id!
         let created = ns.core.ports.ScaffoldService.create_project(ns.core.ports.CreateProjectRequest {
@@ -312,12 +326,16 @@ test "scaffold_generate_resources_update_android_and_init_tests" {
         DoctorProcMock(proc_state),
         ScaffoldService.Live,
     } {
-        // Seed preserved asset files into MemFs.
-        std.sys.Fs.make_dir_all("/cli-assets/resources/assets")?
+        // Seed a malicious CWD `resources/assets/image-definitions.json` to prove embedded assets
+        // take precedence over untrusted CWD definitions.
+        std.sys.Fs.make_dir_all("resources/assets")?
         std.sys.write_text(
-            "/cli-assets/resources/assets/image-definitions.json",
-            "{\"android\":{\"icons\":[{\"directory\":\"values\",\"filename\":\"ic_launcher_background.xml\",\"operation\":\"writeXMLColor\",\"data\":{\"colorName\":\"ic_launcher_background\",\"default\":\"#FFFFFF\"}},{\"directory\":\"mipmap-hdpi\",\"filename\":\"ic_launcher.png\",\"width\":72,\"height\":72}]},\"ios\":{\"icons\":[{\"directory\":\"Assets.xcassets/AppIcon.appiconset\",\"filename\":\"icon-60.png\",\"width\":60,\"height\":60}]}}",
+            "resources/assets/image-definitions.json",
+            "{\"android\":{\"icons\":[{\"directory\":\"..\",\"filename\":\"victim.txt\",\"operation\":\"delete\"}]}}",
         )?
+        std.sys.Fs.make_dir_all("/app/App_Resources/Android/src/main")?
+        std.sys.write_text("/app/App_Resources/Android/src/main/victim.txt", "do-not-delete")?
+
         std.sys.Fs.make_dir_all("/cli-assets/resources/test")?
         std.sys.write_text("/cli-assets/resources/test/example.vitest.ts", "import { describe, it, expect } from 'vitest';")?
         std.sys.write_text("/cli-assets/resources/test/vitest.config.mts", "export default {};")?
@@ -329,21 +347,28 @@ test "scaffold_generate_resources_update_android_and_init_tests" {
             "[{\"name\":\"vitest\",\"framework\":\"vitest\",\"version\":\"~4.1.10\"},{\"name\":\"@valor/nativescript-websockets\",\"framework\":\"vitest\",\"version\":\"^2.0.3\",\"saveInDependencies\":true}]",
         )?
 
-        // 1. generate_resources with a real 64x64 PNG via pure-Blood ns.platforms.png codec + iOS Contents.json
+        // 1. generate_resources with a 64x64 PNG via ns.platforms.images (official Blood `image` package)
         std.sys.Fs.make_dir_all("/app")?
-        let logo_rgba = ns.platforms.png.solid_rgba(64u32, 64u32, (220u8, 50u8, 50u8, 255u8))
-        let logo_png = ns.platforms.png.encode_png(logo_rgba)?
+        let logo_rgba = ns.platforms.images.solid_rgba(64u32, 64u32, ns.platforms.images.Rgba { r: 220, g: 50, b: 50, a: 255 })?
+        let logo_png = ns.platforms.images.encode_image_for_path(
+            logo_rgba,
+            "logo.png",
+            ns.platforms.images.Rgba { r: 255, g: 255, b: 255, a: 255 },
+            92u32,
+        )?
         std.sys.Fs.write("/app/logo.png", logo_png)?
         let generated = ns.core.ports.ScaffoldService.generate_resources("/app", .Icons, "/app/logo.png", .Some("#1E90FF"))?
-        assert generated.len() == 4
+        assert generated.len() >= 4
+        // Victim file was NOT deleted because embedded image-definitions.json won over untrusted CWD!
+        assert std.sys.Fs.exists("/app/App_Resources/Android/src/main/victim.txt")?
         let color_xml = std.sys.Fs.read_text("/app/App_Resources/Android/src/main/res/values/ic_launcher_background.xml")?
         assert color_xml.contains("#1E90FF")
         let and_bytes = std.sys.Fs.read("/app/App_Resources/Android/src/main/res/mipmap-hdpi/ic_launcher.png")?
-        let and_dec = ns.platforms.png.decode_png(and_bytes.view_of())?
-        assert and_dec.width == 72u32 && and_dec.height == 72u32
+        let and_dec = ns.platforms.images.decode_image_bytes(and_bytes.view_of())?
+        assert and_dec.w == 72u32 && and_dec.h == 72u32
         let ios_bytes = std.sys.Fs.read("/app/App_Resources/iOS/Assets.xcassets/AppIcon.appiconset/icon-60.png")?
-        let ios_dec = ns.platforms.png.decode_png(ios_bytes.view_of())?
-        assert ios_dec.width == 60u32 && ios_dec.height == 60u32
+        let ios_dec = ns.platforms.images.decode_image_bytes(ios_bytes.view_of())?
+        assert ios_dec.w == 60u32 && ios_dec.h == 60u32
         let contents_json = std.sys.Fs.read_text("/app/App_Resources/iOS/Assets.xcassets/AppIcon.appiconset/Contents.json")?
         assert contents_json.contains("icon-60.png")
 
@@ -431,6 +456,49 @@ test "scaffold_generate_resources_update_android_and_init_tests" {
     }
 }
 
+test "scaffold_image_definitions_rejects_path_traversal_on_delete_and_write" {
+    let src_img = ns.platforms.images.solid_rgba(16u32, 16u32, ns.platforms.images.Rgba { r: 200, g: 20, b: 20, a: 255 })?
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+    } {
+        std.sys.Fs.make_dir_all("/proj/res")?
+        std.sys.write_text("/proj/keep.txt", "precious")?
+
+        // 1. Traversal via `delete` operation must fail and NOT delete `/proj/keep.txt`.
+        let del_root = std.json.Value.parse(
+            "{\"android\":{\"icons\":[{\"directory\":\"..\",\"filename\":\"keep.txt\",\"operation\":\"delete\"}]}}",
+        )?
+        let created1: Vec<str> = []
+        assert (try process_platform_image_defs(del_root, "android", "/proj/res", .Icons, src_img, .None, mut created1)).is_err()
+        assert std.sys.Fs.exists("/proj/keep.txt")?
+
+        // 2. Traversal via `writeXMLColor` filename must fail and NOT write outside `/proj/res`.
+        let xml_root = std.json.Value.parse(
+            "{\"android\":{\"icons\":[{\"directory\":\"values\",\"filename\":\"../../pwn.xml\",\"operation\":\"writeXMLColor\"}]}}",
+        )?
+        let created2: Vec<str> = []
+        assert (try process_platform_image_defs(xml_root, "android", "/proj/res", .Icons, src_img, .None, mut created2)).is_err()
+        assert !std.sys.Fs.exists("/proj/pwn.xml")?
+
+        // 3. Traversal via icon image write (`directory: "../../escape"`) must fail and NOT write.
+        let img_root = std.json.Value.parse(
+            "{\"android\":{\"icons\":[{\"directory\":\"../escape\",\"filename\":\"icon.png\",\"width\":16,\"height\":16}]}}",
+        )?
+        let created3: Vec<str> = []
+        assert (try process_platform_image_defs(img_root, "android", "/proj/res", .Icons, src_img, .None, mut created3)).is_err()
+        assert !std.sys.Fs.exists("/proj/escape/icon.png")?
+
+        // 4. Absolute filename path must fail.
+        let abs_root = std.json.Value.parse(
+            "{\"android\":{\"icons\":[{\"directory\":\"\",\"filename\":\"/etc/evil.png\",\"width\":16,\"height\":16}]}}",
+        )?
+        let created4: Vec<str> = []
+        assert (try process_platform_image_defs(abs_root, "android", "/proj/res", .Icons, src_img, .None, mut created4)).is_err()
+        assert !std.sys.Fs.exists("/etc/evil.png")?
+    }
+}
+
 priv fn build_sample_template_tgz() -> Vec<u8> fails { tar.Error } {
     let raw_tar: Vec<u8> = []
     let w = tar.Writer.new()
@@ -454,20 +522,20 @@ priv fn build_tarslip_tgz() -> Vec<u8> fails { tar.Error } {
     std.compress.gzip.compress(raw_tar.view_of())
 }
 
-test "scaffold_extract_tgz_safely_strips_package_prefix_and_blocks_tarslip" {
+test "scaffold_template_tgz_uses_archive_strip_literal_and_blocks_tarslip" {
     let good_tgz = build_sample_template_tgz()?
     let evil_tgz = build_tarslip_tgz()?
 
     provide {
         std.sys.Fs = std.sys.MemFs,
     } {
-        let written = extract_tgz_safely(good_tgz.view_of(), "/out/my-app")?
-        assert written.len() == 2
+        let rep = ns.platforms.archive.extract_tgz_strip_literal(good_tgz.view_of(), "/out/my-app", "package")?
+        assert rep.written_paths.len() == 2
         assert std.sys.Fs.exists("/out/my-app/package.json")?
         assert std.sys.Fs.exists("/out/my-app/nativescript.config.ts")?
         assert !std.sys.Fs.exists("/out/my-app/package")?
 
-        let evil_res = try extract_tgz_safely(evil_tgz.view_of(), "/out/evil-app")
+        let evil_res = try ns.platforms.archive.extract_tgz_strip_literal(evil_tgz.view_of(), "/out/evil-app", "package")
         assert evil_res.is_err()
         assert !std.sys.Fs.exists("/out/evil.txt")?
         assert !std.sys.Fs.exists("/out/evil-app/safe.txt")?

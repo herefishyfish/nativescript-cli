@@ -1,0 +1,319 @@
+namespace ns.platforms.scaffold
+
+pub fn render_android_color_xml(color_name: str, hex_color: str) -> str {
+    let safe_name = ns.core.escape_xml_text(color_name)
+    let safe_color = ns.core.escape_xml_text(hex_color)
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <color name=\"$safe_name\">$safe_color</color>\n</resources>\n"
+}
+
+priv const VITEST_ANDROID_NETWORK_SECURITY_XML: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!-- Allows the test runner's cleartext ws:// connection to the host machine\n     (emulator loopback alias and adb-reverse loopback only). -->\n<network-security-config>\n    <domain-config cleartextTrafficPermitted=\"true\">\n        <domain includeSubdomains=\"true\">localhost</domain>\n        <domain includeSubdomains=\"true\">127.0.0.1</domain>\n        <domain includeSubdomains=\"true\">10.0.2.2</domain>\n    </domain-config>\n</network-security-config>\n"
+
+priv fn json_f64_field(obj: std.json.Value, key: str, fallback: f64) -> f64 {
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    let owned = v.to_owned()
+    match owned {
+        .Number { value } => (try std.num.parse_f64(value.text)).ok() ?? fallback
+        .Str { value } => (try std.num.parse_f64(value)).ok() ?? fallback
+        _ => fallback
+    }
+}
+
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'A' + (v - 10u8) }
+}
+
+priv fn format_hex_rgb(c: ns.platforms.images.Rgba) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('#')
+    b.push_byte(hex_digit(c.r >> 4))
+    b.push_byte(hex_digit(c.r & 15u8))
+    b.push_byte(hex_digit(c.g >> 4))
+    b.push_byte(hex_digit(c.g & 15u8))
+    b.push_byte(hex_digit(c.b >> 4))
+    b.push_byte(hex_digit(c.b & 15u8))
+    b.to_str() ?? "#FFFFFF"
+}
+
+/// Loads `image-definitions.json` from embedded CLI assets first so an untrusted
+/// `resources/assets/image-definitions.json` in the current working directory cannot
+/// override trusted definitions or inject arbitrary delete/write paths.
+priv fn read_trusted_image_definitions() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ns.core.error.CliError } {
+    if ns.fs.lookup_embedded_file(ns.fs.ASSET_IMAGE_DEFINITIONS)? is .Some(bytes) {
+        let text = try {
+            std.text.from_utf8(bytes)?
+        } catch {
+            std.Malformed { .. } => fail ns.core.error.io_err(ns.fs.ASSET_IMAGE_DEFINITIONS, "invalid UTF-8")
+        }
+        return ns.core.strip_utf8_bom(text)
+    }
+    ns.fs.read_asset_text(ns.fs.ASSET_IMAGE_DEFINITIONS)?
+}
+
+priv fn resolve_image_def_target(
+    platform_res_dir: str,
+    dir_rel: str,
+    filename: str,
+) -> str fails { ns.core.error.CliError } {
+    let target_dir = if dir_rel.is_empty() {
+        platform_res_dir.clone()
+    } else {
+        ns.fs.resolve_contained_descendant(platform_res_dir, dir_rel)?
+    }
+    ns.fs.resolve_contained_descendant(target_dir, filename)?
+}
+
+priv fn process_image_def_array(
+    defs_val: std.json.Value,
+    platform_key: str,
+    section_key: str,
+    platform_res_dir: str,
+    source_img: view image.Image,
+    explicit_bg: Option<ns.platforms.images.Rgba>,
+    mut ios_sets: Map<str, Vec<ns.platforms.images.IosAssetEntry>>,
+    mut created: Vec<str>,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let is_ios = platform_key == "ios"
+    let default_bg = if section_key == "splashCenterImages" {
+        ns.platforms.images.Rgba { r: 0, g: 0, b: 0, a: 0 }
+    } else {
+        explicit_bg ?? ns.platforms.images.Rgba { r: 255, g: 255, b: 255, a: 255 }
+    }
+
+    match defs_val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = std.buf.get(items, i)
+                let dir_rel = match item.get_view("directory") {
+                    .Some(v) => v.to_owned().as_str() ?? ""
+                    .None => ""
+                }
+                let filename = match item.get_view("filename") {
+                    .Some(v) => v.to_owned().as_str() ?? ""
+                    .None => ""
+                }
+                if filename.is_empty() {
+                    continue
+                }
+                let target_path = resolve_image_def_target(platform_res_dir, dir_rel, filename)?
+                let op = match item.get_view("operation") {
+                    .Some(v) => v.to_owned().as_str() ?? ""
+                    .None => ""
+                }
+                if op == "delete" {
+                    ns.fs.remove_file_if_exists(target_path)?
+                } else if op == "writeXMLColor" {
+                    let color_name = "ic_launcher_background"
+                    let default_color = "#FFFFFF"
+                    if item.get_view("data") is .Some(dv) {
+                        let d = dv.to_owned()
+                        if d.get_view("colorName") is .Some(cn) {
+                            color_name = cn.to_owned().as_str() ?? color_name
+                        }
+                        if d.get_view("default") is .Some(dc) {
+                            default_color = dc.to_owned().as_str() ?? default_color
+                        }
+                    }
+                    let color_val = match explicit_bg {
+                        .Some(bg) => format_hex_rgb(bg)
+                        .None => default_color
+                    }
+                    ns.fs.write_text_atomic(target_path, render_android_color_xml(color_name, color_val))?
+                    created.push(target_path)
+                } else {
+                    let w_pt = json_f64_field(item, "width", 0.0)
+                    let h_pt = json_f64_field(item, "height", 0.0)
+                    if w_pt <= 0.0 || h_pt <= 0.0 {
+                        continue
+                    }
+                    let scale_str = match item.get_view("scale") {
+                        .Some(v) => v.to_owned().as_str() ?? "1x"
+                        .None => "1x"
+                    }
+                    let scale_factor = ns.platforms.images.parse_scale_factor(scale_str)
+                    let resize_op = match item.get_view("resizeOperation") {
+                        .Some(v) => v.to_owned().as_str() ?? "overlayWith"
+                        .None => "overlayWith"
+                    }
+                    let allow_rgba = match item.get_view("rgba") {
+                        .Some(v) => v.to_owned().as_bool() ?? true
+                        .None => true
+                    }
+                    let out_w = if is_ios {
+                        ns.platforms.images.round_pos_u32(w_pt * scale_factor)
+                    } else {
+                        ns.platforms.images.round_pos_u32(w_pt)
+                    }
+                    let out_h = if is_ios {
+                        ns.platforms.images.round_pos_u32(h_pt * scale_factor)
+                    } else {
+                        ns.platforms.images.round_pos_u32(h_pt)
+                    }
+                    let opaque_rgb = !allow_rgba || (is_ios && section_key == "icons")
+                    let bg_for_entry = if opaque_rgb {
+                        explicit_bg ?? ns.platforms.images.Rgba { r: 255, g: 255, b: 255, a: 255 }
+                    } else {
+                        default_bg
+                    }
+                    let rendered = ns.platforms.images.render_resource_image(
+                        source_img,
+                        out_w,
+                        out_h,
+                        resize_op,
+                        scale_factor,
+                        bg_for_entry,
+                        opaque_rgb,
+                    )?
+                    let encoded = ns.platforms.images.encode_image_for_path(
+                        rendered,
+                        target_path,
+                        bg_for_entry,
+                        92u32,
+                    )?
+                    ns.fs.write_bytes_atomic(target_path, encoded)?
+                    created.push(target_path)
+
+                    if is_ios && dir_rel.starts_with("Assets.xcassets/") {
+                        let existing: Vec<ns.platforms.images.IosAssetEntry> = match ios_sets.get_view(dir_rel) {
+                            .Some(ev) => ev.to_owned()
+                            .None => []
+                        }
+                        existing.push(ns.platforms.images.IosAssetEntry {
+                            filename: filename.clone(),
+                            width_pt: w_pt,
+                            height_pt: h_pt,
+                            scale: scale_str.clone(),
+                            is_app_icon: dir_rel.ends_with(".appiconset"),
+                        })
+                        ios_sets.insert(dir_rel.clone(), existing)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn process_platform_image_defs(
+    root: std.json.Value,
+    platform_key: str,
+    platform_res_dir: str,
+    kind: ns.core.ports.ResourceKind,
+    source_img: view image.Image,
+    explicit_bg: Option<ns.platforms.images.Rgba>,
+    mut created: Vec<str>,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let .Some(pv) = root.get_view(platform_key) else { return }
+    let pobj = pv.to_owned()
+    let section_keys: Vec<str> = match kind {
+        .Icons => ["icons"]
+        .Splashes => ["splashBackgrounds", "splashCenterImages"]
+    }
+    let ios_sets: Map<str, Vec<ns.platforms.images.IosAssetEntry>> = Map.new()
+    for sec_key in section_keys {
+        if pobj.get_view(sec_key) is .Some(sv) {
+            process_image_def_array(
+                sv.to_owned(),
+                platform_key,
+                sec_key,
+                platform_res_dir,
+                source_img,
+                explicit_bg,
+                mut ios_sets,
+                mut created,
+            )?
+        }
+    }
+    if platform_key == "ios" {
+        for dir_rel in ios_sets.keys() {
+            if ios_sets.get_view(dir_rel) is .Some(entries_view) {
+                let contents = ns.platforms.images.render_ios_contents_json(
+                    entries_view.to_owned(),
+                    dir_rel.ends_with(".appiconset"),
+                )
+                let contents_path = resolve_image_def_target(platform_res_dir, dir_rel, "Contents.json")?
+                ns.fs.write_text_atomic(contents_path, contents)?
+                created.push(contents_path)
+            }
+        }
+    }
+}
+
+priv fn select_test_dependencies(
+    raw_json: str,
+    framework: str,
+    is_ts: bool,
+) -> (Vec<str>, Vec<str>) fails { ns.core.error.CliError } {
+    let dev_pkgs: Vec<str> = []
+    let prod_pkgs: Vec<str> = []
+    let root = try {
+        std.json.Value.parse(raw_json)?
+    } catch {
+        std.json.Bad { .. } => fail ns.core.error.json_parse("test-dependencies.json", "invalid JSON")
+    }
+    let fw_low = std.text.ascii_lower_str(framework.trim())
+    match root {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = std.buf.get(items, i)
+                let name = match item.get_view("name") {
+                    .Some(v) => v.to_owned().as_str() ?? ""
+                    .None => ""
+                }
+                if name.is_empty() { continue }
+
+                let matches_fw = false
+                if item.get_view("framework") is .Some(fv) {
+                    if fv.to_owned().as_str() is .Some(fs) {
+                        if std.text.ascii_lower_str(fs) == fw_low {
+                            matches_fw = true
+                        }
+                    }
+                }
+                if !matches_fw {
+                    if item.get_view("frameworks") is .Some(fvs) {
+                        match fvs.to_owned() {
+                            .List { items: fw_items } => {
+                                for k in 0..fw_items.len() {
+                                    if std.buf.get(fw_items, k).as_str() is .Some(fs) {
+                                        if std.text.ascii_lower_str(fs) == fw_low {
+                                            matches_fw = true
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !matches_fw { continue }
+
+                if item.get_view("projectType") is .Some(ptv) {
+                    if ptv.to_owned().as_str() is .Some(pt) {
+                        if pt == ".ts" && !is_ts {
+                            continue
+                        }
+                    }
+                }
+
+                let spec = match item.get_view("version") {
+                    .Some(vv) => match vv.to_owned().as_str() {
+                        .Some(ver) if !ver.is_empty() => "$name@$ver"
+                        _ => name.clone()
+                    }
+                    .None => name.clone()
+                }
+                let save_prod = match item.get_view("saveInDependencies") {
+                    .Some(sv) => sv.to_owned().as_bool() ?? false
+                    .None => false
+                }
+                if save_prod {
+                    prod_pkgs.push(spec)
+                } else {
+                    dev_pkgs.push(spec)
+                }
+            }
+        }
+        _ => {}
+    }
+    (dev_pkgs, prod_pkgs)
+}

@@ -26,6 +26,65 @@ priv fn build_tgz_with_traversal() -> Vec<u8> fails { tar.Error } {
     std.compress.gzip.compress(raw_tar.view_of())
 }
 
+priv fn write_ascii(mut blk: Vec<u8>, off: u64, s: str) {
+    for i in 0..s.len() {
+        blk[off + i] = s.byte(i)
+    }
+}
+
+/// Builds a tiny gzipped tar containing a single valid ustar 512-byte header claiming a
+/// 256 MiB (`02000000000` octal = 268,435,456 bytes) regular file followed immediately by EOF.
+priv fn build_truncated_huge_header_tgz() -> Vec<u8> {
+    let hdr: Vec<u8> = Vec.filled(512, 0u8)
+    write_ascii(mut hdr, 0, "package/bomb.bin")
+    write_ascii(mut hdr, 100, "0000644\0")
+    write_ascii(mut hdr, 108, "0000000\0")
+    write_ascii(mut hdr, 116, "0000000\0")
+    // 268_435_456 in 11-digit octal: 02000000000
+    write_ascii(mut hdr, 124, "02000000000\0")
+    write_ascii(mut hdr, 136, "00000000000\0")
+    // Fill checksum field with spaces while computing header checksum
+    for i in 148..156 {
+        hdr[i] = ' '
+    }
+    hdr[156] = '0'
+    write_ascii(mut hdr, 257, "ustar\0")
+    write_ascii(mut hdr, 263, "00")
+
+    let sum: u64 = 0
+    for i in 0..512 {
+        sum += hdr[i].to_u64()
+    }
+    // Encode checksum as 6 octal digits + NUL + space
+    let d5 = ((sum >> 15) & 7).to_u8() + '0'
+    let d4 = ((sum >> 12) & 7).to_u8() + '0'
+    let d3 = ((sum >> 9) & 7).to_u8() + '0'
+    let d2 = ((sum >> 6) & 7).to_u8() + '0'
+    let d1 = ((sum >> 3) & 7).to_u8() + '0'
+    let d0 = (sum & 7).to_u8() + '0'
+    hdr[148] = d5
+    hdr[149] = d4
+    hdr[150] = d3
+    hdr[151] = d2
+    hdr[152] = d1
+    hdr[153] = d0
+    hdr[154] = 0u8
+    hdr[155] = ' '
+
+    std.compress.gzip.compress(hdr.view_of())
+}
+
+priv fn build_tgz_dir_collision() -> Vec<u8> fails { tar.Error } {
+    let raw_tar: Vec<u8> = []
+    let w = tar.Writer.new()
+    let data = std.bytes.of_str("first")
+    w.write_entry(tar.Header.dir("package/newdir"), [], mut raw_tar)?
+    w.write_entry(tar.Header.file("package/newdir/ok.txt", data.len()), data.view_of(), mut raw_tar)?
+    w.write_entry(tar.Header.dir("package/blocked"), [], mut raw_tar)?
+    w.finish(mut raw_tar)?
+    std.compress.gzip.compress(raw_tar.view_of())
+}
+
 test "archive_extract_tgz_strips_top_skips_symlink_and_rejects_traversal" {
     let good_tgz = build_tgz_with_files_and_symlink()?
     let evil_tgz = build_tgz_with_traversal()?
@@ -35,6 +94,7 @@ test "archive_extract_tgz_strips_top_skips_symlink_and_rejects_traversal" {
     } {
         let rep = extract_tgz_strip_top(good_tgz.view_of(), "/dest/app")?
         assert rep.files_written == 2
+        assert rep.written_paths.len() == 2
         assert rep.entries_skipped == 1
         assert rep.rejected_paths.contains("package/link-to-pkg")
         assert std.sys.Fs.exists("/dest/app/package.json")?
@@ -44,6 +104,17 @@ test "archive_extract_tgz_strips_top_skips_symlink_and_rejects_traversal" {
         let pkg_txt = std.sys.Fs.read_text("/dest/app/package.json")?
         assert pkg_txt.contains("tpl-demo")
 
+        // StripMode.Literal("package") strips `package/` and returns written paths.
+        let lit_rep = extract_tgz_strip_literal(good_tgz.view_of(), "/dest/lit", "package")?
+        assert lit_rep.files_written == 2
+        assert lit_rep.written_paths.len() == 2
+        assert std.sys.Fs.exists("/dest/lit/package.json")?
+
+        // StripMode.None preserves `package/`.
+        let raw_rep = extract_tgz_with_mode(good_tgz.view_of(), "/dest/raw", .None, DEFAULT_MAX_TAR_BYTES)?
+        assert raw_rep.files_written == 2
+        assert std.sys.Fs.exists("/dest/raw/package/package.json")?
+
         // Archive containing `../escape.txt` must fail closed and leave no partial files or escaped file!
         let evil_res = try extract_tgz_strip_top(evil_tgz.view_of(), "/dest/evil")
         assert evil_res.is_err()
@@ -51,11 +122,39 @@ test "archive_extract_tgz_strips_top_skips_symlink_and_rejects_traversal" {
         assert !std.sys.Fs.exists("/dest/evil/good.txt")?
     }
 
-    // Direct normalize_entry_path unit checks for traversal, drive prefixes, and stripping.
+    // Direct normalize_entry_path & StripMode unit checks.
     assert normalize_entry_path("package/src/index.ts", true)? == .Some("src/index.ts")
     assert normalize_entry_path("package/", true)? == .None
+    assert normalize_entry_path_with_mode("package/src/index.ts", .Literal("package"))? == .Some("src/index.ts")
+    assert normalize_entry_path_with_mode("other/src/index.ts", .Literal("package"))? == .Some("other/src/index.ts")
+    assert normalize_entry_path_with_mode("package/src/index.ts", .None)? == .Some("package/src/index.ts")
     assert normalize_entry_path("../escape", true).is_err()
     assert normalize_entry_path("package/../../escape", true).is_err()
     assert normalize_entry_path("/etc/passwd", true).is_err()
     assert normalize_entry_path("C:\\Windows\\system32", true).is_err()
+}
+
+test "archive_rejects_truncated_huge_header_without_oom_and_cleans_up_on_ensure_dir_error" {
+    let bomb_tgz = build_truncated_huge_header_tgz()
+    let collide_tgz = build_tgz_dir_collision()?
+
+    provide {
+        std.sys.MemFs(),
+    } {
+        // 1. Truncated 256 MiB header must fail cleanly without pre-allocating 256 MiB.
+        let bomb_res = try extract_tgz_strip_top(bomb_tgz.view_of(), "/dest/bomb")
+        assert bomb_res.is_err()
+        assert !std.sys.Fs.exists("/dest/bomb/bomb.bin")?
+
+        // 2. When ensure_dir fails (e.g., regular file occupies directory path), earlier
+        //    files and created directories from the failed extraction must be cleaned up.
+        std.sys.Fs.make_dir_all("/dest/collide")?
+        std.sys.write_text("/dest/collide/blocked", "file-blocks-dir")?
+        let col_res = try extract_tgz_strip_literal(collide_tgz.view_of(), "/dest/collide", "package")
+        assert col_res.is_err()
+        assert !std.sys.Fs.exists("/dest/collide/newdir/ok.txt")?
+        assert !std.sys.Fs.exists("/dest/collide/newdir")?
+        // Pre-existing file must remain untouched.
+        assert std.sys.Fs.exists("/dest/collide/blocked")?
+    }
 }

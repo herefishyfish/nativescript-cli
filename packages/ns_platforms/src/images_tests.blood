@@ -2,8 +2,8 @@ namespace ns.platforms.images
 
 priv fn make_test_logo_png() -> Vec<u8> fails { ns.core.error.CliError } {
     // 64x64 transparent PNG with a 32x32 opaque red square centered in the middle.
-    let canvas = solid_image(64u32, 64u32, Rgba { r: 0, g: 0, b: 0, a: 0 })?
-    let badge = solid_image(32u32, 32u32, Rgba { r: 220, g: 40, b: 60, a: 255 })?
+    let canvas = solid_rgba(64u32, 64u32, Rgba { r: 0, g: 0, b: 0, a: 0 })?
+    let badge = solid_rgba(32u32, 32u32, Rgba { r: 220, g: 40, b: 60, a: 255 })?
     let composed = composite_centered(move canvas, badge)
     encode_image_for_path(composed, "logo.png", Rgba { r: 255, g: 255, b: 255, a: 255 }, 92u32)?
 }
@@ -18,18 +18,206 @@ priv fn pixel_at(img: view image.Image, x: u32, y: u32) -> Rgba {
     }
 }
 
-test "images_parse_css_colors" {
+priv fn push_png_test_chunk(mut out: std.bytes.Bytes, ctype: [u8; 4], payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let crc_start = out.len()
+    out.push_byte(ctype[0])
+    out.push_byte(ctype[1])
+    out.push_byte(ctype[2])
+    out.push_byte(ctype[3])
+    out.push_bytes(payload)
+    let crc = std.hash.crc32(out.view_range(crc_start, out.len()))
+    out.push_u32_be(crc)
+}
+
+priv fn build_custom_png(
+    w: u32,
+    h: u32,
+    bit_depth: u8,
+    color_type: u8,
+    interlace: u8,
+    plte: [u8],
+    trns: [u8],
+    raw_scanlines: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(137u8)
+    out.push_byte(80u8)
+    out.push_byte(78u8)
+    out.push_byte(71u8)
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+    out.push_byte(26u8)
+    out.push_byte(10u8)
+
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_byte(bit_depth)
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(interlace)
+    push_png_test_chunk(mut out, ['I', 'H', 'D', 'R'], ihdr.view_of())
+
+    if plte.len() > 0 {
+        push_png_test_chunk(mut out, ['P', 'L', 'T', 'E'], plte)
+    }
+    if trns.len() > 0 {
+        push_png_test_chunk(mut out, ['t', 'R', 'N', 'S'], trns)
+    }
+
+    let compressed = std.compress.deflate.deflate_zlib(raw_scanlines)
+    push_png_test_chunk(mut out, ['I', 'D', 'A', 'T'], compressed.view_of())
+    push_png_test_chunk(mut out, ['I', 'E', 'N', 'D'], [])
+    out.into_vec()
+}
+
+test "images_parse_css_colors_and_rejects_nan_alpha" {
     assert parse_css_color("#0F8")? == Rgba { r: 0, g: 255, b: 136, a: 255 }
     assert parse_css_color("#0F88")? == Rgba { r: 0, g: 255, b: 136, a: 136 }
     assert parse_css_color("#1E90FF")? == Rgba { r: 30, g: 144, b: 255, a: 255 }
     assert parse_css_color("#1e90ff80")? == Rgba { r: 30, g: 144, b: 255, a: 128 }
     assert parse_css_color("rgb(12, 34, 56)")? == Rgba { r: 12, g: 34, b: 56, a: 255 }
     assert parse_css_color("rgba(12, 34, 56, 0.5)")? == Rgba { r: 12, g: 34, b: 56, a: 128 }
+    assert parse_css_color("rgba(12, 34, 56, 50%)")? == Rgba { r: 12, g: 34, b: 56, a: 128 }
     assert parse_css_color("dodgerblue")? == Rgba { r: 30, g: 144, b: 255, a: 255 }
     assert parse_css_color("transparent")? == Rgba { r: 0, g: 0, b: 0, a: 0 }
     assert (try parse_css_color("#12345")).is_err()
     assert (try parse_css_color("not-a-color")).is_err()
     assert (try parse_css_color("rgb(300, 0, 0)")).is_err()
+
+    // Regression: NaN / Inf / out-of-range alpha and percentage channels must be rejected.
+    assert (try parse_css_color("rgba(12, 34, 56, NaN)")).is_err()
+    assert (try parse_css_color("rgba(12, 34, 56, nan)")).is_err()
+    assert (try parse_css_color("rgba(12, 34, 56, NaN%)")).is_err()
+    assert (try parse_css_color("rgba(12, 34, 56, inf)")).is_err()
+    assert (try parse_css_color("rgba(12, 34, 56, -inf)")).is_err()
+    assert (try parse_css_color("rgba(12, 34, 56, 150%)")).is_err()
+    assert (try parse_css_color("rgba(12, 34, 56, -5%)")).is_err()
+    assert (try parse_css_color("rgb(NaN%, 0%, 0%)")).is_err()
+    assert (try parse_css_color("rgb(inf%, 0%, 0%)")).is_err()
+    assert clamp_u8_f64(std.f64.NAN) == 0u8
+}
+
+test "images_enforce_max_png_pixels_bounds" {
+    // 10_000 x 10_000 = 100_000_000 > MAX_PNG_PIXELS (67_108_864)
+    assert (try solid_rgba(10_000u32, 10_000u32, Rgba { r: 0, g: 0, b: 0, a: 255 })).is_err()
+    assert (try solid_image(10_000u32, 10_000u32, Rgba { r: 0, g: 0, b: 0, a: 255 })).is_err()
+    assert (try solid_rgba(0u32, 16u32, Rgba { r: 0, g: 0, b: 0, a: 255 })).is_err()
+
+    let tiny = solid_rgba(4u32, 4u32, Rgba { r: 10, g: 20, b: 30, a: 255 })?
+    assert (try resize_rgba(tiny, 10_000u32, 10_000u32)).is_err()
+    assert (try resize_rgba(tiny, 0u32, 4u32)).is_err()
+    assert (try resize_aspect_fit(tiny, 10_000u32, 10_000u32)).is_err()
+    assert (try render_resource_image(tiny, 10_000u32, 10_000u32, "overlayWith", 1.0, Rgba { r: 0, g: 0, b: 0, a: 255 }, true)).is_err()
+
+    // Malicious PNG header declaring dimensions exceeding MAX_PNG_PIXELS must fail before allocating.
+    let bomb_png = build_custom_png(10_000u32, 10_000u32, 8u8, 6u8, 0u8, [], [], [0u8, 0u8, 0u8, 0u8, 0u8])
+    assert (try decode_image_bytes(bomb_png.view_of())).is_err()
+}
+
+test "images_png_decodes_8bit_16bit_palette_grayscale_alpha_filters_and_interlaced" {
+    // 1. Exact 8-bit RGBA round-trip.
+    let w: u32 = 16u32
+    let h: u32 = 12u32
+    let pixels: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8)
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let i = (y * w.to_u64() + x) * 4
+            pixels[i] = ((x * 16) & 255).to_u8()
+            pixels[i + 1] = ((y * 20) & 255).to_u8()
+            pixels[i + 2] = (((x + y) * 9) & 255).to_u8()
+            pixels[i + 3] = if (x + y) % 3 == 0 { 128u8 } else { 255u8 }
+        }
+    }
+    let orig = image.Image { w, h, pixels: move pixels }
+    let encoded = encode_image_for_path(orig, "roundtrip.png", Rgba { r: 0, g: 0, b: 0, a: 0 }, 92u32)?
+    let decoded = decode_image_bytes(encoded.view_of())?
+    assert decoded.w == w && decoded.h == h
+    assert pixel_at(decoded, 3u32, 4u32) == Rgba { r: 48, g: 80, b: 63, a: 255 }
+    assert pixel_at(decoded, 1u32, 2u32) == Rgba { r: 16, g: 40, b: 27, a: 128 }
+
+    // 2. 8-bit Grayscale (CT 0), RGB (CT 2), Palette/Indexed + PLTE + tRNS (CT 3), Gray+Alpha (CT 4).
+    let gray_png = build_custom_png(2u32, 1u32, 8u8, 0u8, 0u8, [], [], [0u8, 50u8, 200u8])
+    let gray_dec = decode_image_bytes(gray_png.view_of())?
+    assert pixel_at(gray_dec, 0u32, 0u32) == Rgba { r: 50, g: 50, b: 50, a: 255 }
+    assert pixel_at(gray_dec, 1u32, 0u32) == Rgba { r: 200, g: 200, b: 200, a: 255 }
+
+    let rgb_png = build_custom_png(2u32, 1u32, 8u8, 2u8, 0u8, [], [], [0u8, 10u8, 20u8, 30u8, 40u8, 50u8, 60u8])
+    let rgb_dec = decode_image_bytes(rgb_png.view_of())?
+    assert pixel_at(rgb_dec, 0u32, 0u32) == Rgba { r: 10, g: 20, b: 30, a: 255 }
+    assert pixel_at(rgb_dec, 1u32, 0u32) == Rgba { r: 40, g: 50, b: 60, a: 255 }
+
+    let plte: Vec<u8> = [1u8, 2u8, 3u8, 9u8, 8u8, 7u8]
+    let trns: Vec<u8> = [100u8]
+    let idx_png = build_custom_png(2u32, 1u32, 8u8, 3u8, 0u8, plte.view_of(), trns.view_of(), [0u8, 0u8, 1u8])
+    let idx_dec = decode_image_bytes(idx_png.view_of())?
+    assert pixel_at(idx_dec, 0u32, 0u32) == Rgba { r: 1, g: 2, b: 3, a: 100 }
+    assert pixel_at(idx_dec, 1u32, 0u32) == Rgba { r: 9, g: 8, b: 7, a: 255 }
+
+    let ga_png = build_custom_png(1u32, 1u32, 8u8, 4u8, 0u8, [], [], [0u8, 77u8, 180u8])
+    let ga_dec = decode_image_bytes(ga_png.view_of())?
+    assert pixel_at(ga_dec, 0u32, 0u32) == Rgba { r: 77, g: 77, b: 77, a: 180 }
+
+    // 3. All 5 PNG scanline filters (None=0, Sub=1, Up=2, Avg=3, Paeth=4).
+    let filt_raw: Vec<u8> = [
+        0u8, 10u8, 30u8,
+        1u8, 20u8, 30u8,
+        2u8, 5u8, 10u8,
+        3u8, 23u8, 33u8,
+        4u8, 10u8, 10u8,
+    ]
+    let filt_png = build_custom_png(2u32, 5u32, 8u8, 0u8, 0u8, [], [], filt_raw.view_of())
+    let filt_dec = decode_image_bytes(filt_png.view_of())?
+    assert pixel_at(filt_dec, 0u32, 0u32).r == 10u8 && pixel_at(filt_dec, 1u32, 0u32).r == 30u8
+    assert pixel_at(filt_dec, 0u32, 4u32).r == 45u8 && pixel_at(filt_dec, 1u32, 4u32).r == 90u8
+
+    // 4. 16-bit RGBA PNG (CT 6, bit_depth 16): high bytes (0xAA, 0xBB, 0xCC, 0xDD).
+    let rgba16_raw: Vec<u8> = [0u8, 0xAAu8, 0x00u8, 0xBBu8, 0x00u8, 0xCCu8, 0x00u8, 0xDDu8, 0x00u8]
+    let rgba16_png = build_custom_png(1u32, 1u32, 16u8, 6u8, 0u8, [], [], rgba16_raw.view_of())
+    let rgba16_dec = decode_image_bytes(rgba16_png.view_of())?
+    assert rgba16_dec.w == 1u32 && rgba16_dec.h == 1u32
+    let p16 = pixel_at(rgba16_dec, 0u32, 0u32)
+    assert p16.r >= 0xA9u8 && p16.r <= 0xABu8
+    assert p16.g >= 0xBAu8 && p16.g <= 0xBCu8
+    assert p16.b >= 0xCBu8 && p16.b <= 0xCDu8
+    assert p16.a >= 0xDCu8 && p16.a <= 0xDEu8
+
+    // 5. Interlaced Adam7 2x2 RGBA PNG (interlace=1):
+    // Pass 1 (x=0,y=0), Pass 5 (x=0,y=1), Pass 6 (x=1,y=0), Pass 7 (x=0..1,y=1 -> wait: for 2x2:
+    // Pass 1: x=0,y=0 (1x1)
+    // Pass 2: none (x=4)
+    // Pass 3: none (y=4)
+    // Pass 4: none (x=2)
+    // Pass 5: none (y=2)
+    // Pass 6: x=1,y=0 (1x1)
+    // Pass 7: x=0..1,y=1 (2x1)
+    let adam7_raw: Vec<u8> = [
+        // Pass 1: (0,0) = red
+        0u8, 255u8, 0u8, 0u8, 255u8,
+        // Pass 6: (1,0) = green
+        0u8, 0u8, 255u8, 0u8, 255u8,
+        // Pass 7: (0,1) = blue, (1,1) = yellow
+        0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 0u8, 255u8,
+    ]
+    let adam7_png = build_custom_png(2u32, 2u32, 8u8, 6u8, 1u8, [], [], adam7_raw.view_of())
+    let adam7_dec = decode_image_bytes(adam7_png.view_of())?
+    assert pixel_at(adam7_dec, 0u32, 0u32) == Rgba { r: 255, g: 0, b: 0, a: 255 }
+    assert pixel_at(adam7_dec, 1u32, 0u32) == Rgba { r: 0, g: 255, b: 0, a: 255 }
+    assert pixel_at(adam7_dec, 0u32, 1u32) == Rgba { r: 0, g: 0, b: 255, a: 255 }
+    assert pixel_at(adam7_dec, 1u32, 1u32) == Rgba { r: 255, g: 255, b: 0, a: 255 }
+
+    // 6. Invalid, corrupt CRC, and truncated PNG inputs are rejected.
+    assert (try decode_image_bytes(b"not a png")).is_err()
+    assert (try decode_image_bytes([])).is_err()
+    let bad_crc = encoded.clone()
+    let last_idx = bad_crc.len() - 1
+    bad_crc[last_idx] = bad_crc[last_idx] ^ 0xFFu8
+    assert (try decode_image_bytes(bad_crc.view_of())).is_err()
+    let truncated: Vec<u8> = []
+    truncated.push_bytes(encoded.view_range(0, encoded.len() - 16))
+    assert (try decode_image_bytes(truncated.view_of())).is_err()
 }
 
 test "images_generate_icon_splash_resize_outer_scale_and_flatten" {

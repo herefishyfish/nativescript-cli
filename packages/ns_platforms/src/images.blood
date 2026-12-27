@@ -1,6 +1,7 @@
 namespace ns.platforms.images
 
-pub const MAX_CANVAS_PIXELS: u64 = 67_108_864
+pub const MAX_PNG_PIXELS: u64 = 67_108_864
+pub const MAX_CANVAS_PIXELS: u64 = MAX_PNG_PIXELS
 
 @derive(Copy, Eq, Show)
 pub struct Rgba {
@@ -24,14 +25,17 @@ pub fn rgba_to_rgb24(c: Rgba) -> u32 {
 }
 
 pub fn round_pos_u32(val: f64) -> u32 {
-    if val <= 0.5 {
+    if !std.f64.is_finite(val) || val <= 0.5 {
         return 1u32
+    }
+    if val >= 4294967295.0 {
+        return 4294967295u32
     }
     (val + 0.5).to_u64().to_u32()
 }
 
 pub fn clamp_u8_f64(val: f64) -> u8 {
-    if val <= 0.0 {
+    if std.f64.is_nan(val) || val <= 0.0 {
         return 0u8
     }
     if val >= 255.0 {
@@ -67,7 +71,10 @@ priv fn parse_rgb_channel(raw: str) -> Option<u8> {
     if t.ends_with("%") {
         let v: view str = t[0..(t.len() - 1)]
         let pct = (try std.num.parse_f64(v.to_owned().trim())).ok()?
-        return .Some(clamp_u8_f64(pct * 2.55))
+        if !std.f64.is_finite(pct) || pct < 0.0 || pct > 100.0 {
+            return .None
+        }
+        return .Some(clamp_u8_f64(pct * 255.0 / 100.0))
     }
     let n = (try std.num.parse_u32(t)).ok()?
     if n > 255u32 {
@@ -84,10 +91,13 @@ priv fn parse_alpha_channel(raw: str) -> Option<u8> {
     if t.ends_with("%") {
         let v: view str = t[0..(t.len() - 1)]
         let pct = (try std.num.parse_f64(v.to_owned().trim())).ok()?
-        return .Some(clamp_u8_f64(pct * 2.55))
+        if !std.f64.is_finite(pct) || pct < 0.0 || pct > 100.0 {
+            return .None
+        }
+        return .Some(clamp_u8_f64(pct * 255.0 / 100.0))
     }
     let f = (try std.num.parse_f64(t)).ok()?
-    if f < 0.0 || f > 1.0 {
+    if !std.f64.is_finite(f) || f < 0.0 || f > 1.0 {
         return .None
     }
     .Some(clamp_u8_f64(f * 255.0))
@@ -198,7 +208,7 @@ pub fn parse_scale_factor(raw: str) -> f64 {
         t
     }
     match (try std.num.parse_f64(clean.trim())).ok() {
-        .Some(f) if f > 0.0 => f
+        .Some(f) if std.f64.is_finite(f) && f > 0.0 => f
         _ => 1.0
     }
 }
@@ -212,15 +222,22 @@ priv fn image_err_to_cli(context: str, err: image.Error) -> ns.core.error.CliErr
     ns.core.error.CliError.new(.Io, "NS_IMAGE_ERROR", msg)
 }
 
-pub fn solid_image(w: u32, h: u32, color: Rgba) -> image.Image fails { ns.core.error.CliError } {
+priv fn check_dimensions(w: u32, h: u32) fails { ns.core.error.CliError } {
     if w == 0u32 || h == 0u32 {
         fail ns.core.error.usage("Image dimensions must be greater than zero.")
     }
-    let count = w.to_u64() * h.to_u64()
-    if count > MAX_CANVAS_PIXELS {
-        fail ns.core.error.CliError.new(.Io, "NS_IMAGE_ERROR", "Image dimensions ${w}x${h} exceed pixel limit")
+    if w.to_u64() * h.to_u64() > MAX_PNG_PIXELS {
+        fail ns.core.error.CliError.new(
+            .Io,
+            "NS_IMAGE_ERROR",
+            "Image dimensions ${w}x${h} exceed pixel limit ($MAX_PNG_PIXELS)",
+        )
     }
-    let n = count * 4
+}
+
+pub fn solid_rgba(w: u32, h: u32, color: Rgba) -> image.Image fails { ns.core.error.CliError } {
+    check_dimensions(w, h)?
+    let n = w.to_u64() * h.to_u64() * 4
     let pixels: Vec<u8> = Vec.filled(n, 0u8)
     let i: u64 = 0
     while i < n {
@@ -233,9 +250,13 @@ pub fn solid_image(w: u32, h: u32, color: Rgba) -> image.Image fails { ns.core.e
     image.Image { w, h, pixels: move pixels }
 }
 
+pub fn solid_image(w: u32, h: u32, color: Rgba) -> image.Image fails { ns.core.error.CliError } {
+    solid_rgba(w, h, color)?
+}
+
 pub fn decode_image_bytes(bytes: [u8]) -> image.Image fails { ns.core.error.CliError } {
     try {
-        image.decode(bytes, image.Caps {})?
+        image.decode(bytes, image.Caps { max_pixels: MAX_PNG_PIXELS })?
     } catch {
         e => fail image_err_to_cli("Failed to decode source image", e)
     }
@@ -255,13 +276,19 @@ pub fn fit_dimensions(src_w: u32, src_h: u32, box_w: u32, box_h: u32) -> (u32, u
     (clamped_w, clamped_h)
 }
 
-pub fn resize_aspect_fit(src: view image.Image, box_w: u32, box_h: u32) -> image.Image fails { ns.core.error.CliError } {
-    let (tw, th) = fit_dimensions(src.w, src.h, box_w, box_h)
+pub fn resize_rgba(src: view image.Image, dst_w: u32, dst_h: u32) -> image.Image fails { ns.core.error.CliError } {
+    check_dimensions(dst_w, dst_h)?
     try {
-        image.resize(src, tw, th)?
+        image.resize_with_cap(src, dst_w, dst_h, MAX_PNG_PIXELS)?
     } catch {
-        e => fail image_err_to_cli("Failed to resize image to ${tw}x${th}", e)
+        e => fail image_err_to_cli("Failed to resize image to ${dst_w}x${dst_h}", e)
     }
+}
+
+pub fn resize_aspect_fit(src: view image.Image, box_w: u32, box_h: u32) -> image.Image fails { ns.core.error.CliError } {
+    check_dimensions(box_w, box_h)?
+    let (tw, th) = fit_dimensions(src.w, src.h, box_w, box_h)
+    resize_rgba(src, tw, th)?
 }
 
 /// Alpha-composites straight RGBA8 `overlay` centered on `canvas` using Porter-Duff source-over.
@@ -336,19 +363,20 @@ pub fn render_resource_image(
     background: Rgba,
     opaque_rgb: bool,
 ) -> image.Image fails { ns.core.error.CliError } {
+    check_dimensions(out_w, out_h)?
     let op = std.text.ascii_lower_str(resize_op.trim())
     let composed = if op == "blank" {
-        solid_image(out_w, out_h, background)?
+        solid_rgba(out_w, out_h, background)?
     } else if op == "outerscale" {
-        let factor = if scale_factor > 1.0 { scale_factor } else { 1.0 }
+        let factor = if std.f64.is_finite(scale_factor) && scale_factor > 1.0 { scale_factor } else { 1.0 }
         let inner_w = round_pos_u32(out_w.to_f64() / factor)
         let inner_h = round_pos_u32(out_h.to_f64() / factor)
         let canvas_bg = if opaque_rgb { background } else { Rgba { r: 0, g: 0, b: 0, a: 0 } }
-        let canvas = solid_image(out_w, out_h, canvas_bg)?
+        let canvas = solid_rgba(out_w, out_h, canvas_bg)?
         let resized = resize_aspect_fit(src, inner_w, inner_h)?
         composite_centered(move canvas, resized)
     } else {
-        let canvas = solid_image(out_w, out_h, background)?
+        let canvas = solid_rgba(out_w, out_h, background)?
         let resized = resize_aspect_fit(src, out_w, out_h)?
         composite_centered(move canvas, resized)
     }

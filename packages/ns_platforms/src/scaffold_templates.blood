@@ -1,0 +1,489 @@
+namespace ns.platforms.scaffold
+
+/// Maps all reserved NativeScript template shorthands to canonical `@nativescript/template-*` npm packages.
+pub fn resolve_template_package(raw: str) -> str {
+    let trimmed = raw.trim()
+    let low = std.text.ascii_lower_str(trimmed)
+    match low {
+        "" | "hello-world" | "js" | "javascript" => "@nativescript/template-hello-world"
+        "hello-world-ts" | "ts" | "typescript" => "@nativescript/template-hello-world-ts"
+        "hello-world-ng" | "ng" | "angular" => "@nativescript/template-hello-world-ng"
+        "blank" => "@nativescript/template-blank"
+        "blank-ts" => "@nativescript/template-blank-ts"
+        "blank-ng" => "@nativescript/template-blank-ng"
+        "blank-vue" | "vue" | "vue-ts" => "@nativescript/template-blank-vue"
+        "blank-react" | "react" | "react-ts" => "@nativescript/template-blank-react"
+        "blank-svelte" | "svelte" | "svelte-ts" => "@nativescript/template-blank-svelte"
+        "blank-solid" | "solid" | "solid-ts" => "@nativescript/template-blank-solid"
+        "drawer-navigation" => "@nativescript/template-drawer-navigation"
+        "drawer-navigation-ts" => "@nativescript/template-drawer-navigation-ts"
+        "drawer-navigation-ng" => "@nativescript/template-drawer-navigation-ng"
+        "tab-navigation" => "@nativescript/template-tab-navigation"
+        "tab-navigation-ts" => "@nativescript/template-tab-navigation-ts"
+        "tab-navigation-ng" => "@nativescript/template-tab-navigation-ng"
+        "vision" => "@nativescript/template-blank-vision"
+        "vision-ts" => "@nativescript/template-blank-vision-ts"
+        "vision-ng" => "@nativescript/template-blank-vision-ng"
+        "vision-vue" => "@nativescript/template-blank-vision-vue"
+        "vision-react" => "@nativescript/template-blank-vision-react"
+        "vision-svelte" => "@nativescript/template-blank-vision-svelte"
+        "vision-solid" => "@nativescript/template-blank-vision-solid"
+        _ => trimmed
+    }
+}
+
+/// Validates a `--template` argument before passing it to `npm pack`, rejecting values
+/// starting with `-` to prevent CLI flag injection.
+priv fn validate_template_spec(raw: str) -> str fails { ns.core.error.CliError } {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("-") {
+        fail ns.core.error.usage(
+            "Invalid --template value '$trimmed'; template name or path must not start with '-'.",
+        )
+    }
+    trimmed
+}
+
+priv fn sanitize_identifier(raw: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if ok {
+            b.push_byte(c)
+        }
+    }
+    let s = b.to_str() ?? "app"
+    if s.is_empty() { "app" } else { s }
+}
+
+priv fn sanitize_app_id(name: str, explicit_app_id: Option<str>) -> str {
+    if explicit_app_id is .Some(id) && !id.trim().is_empty() {
+        return id.trim()
+    }
+    let clean = std.text.ascii_lower_str(sanitize_identifier(name))
+    "org.nativescript.$clean"
+}
+
+priv fn sanitize_class_name(raw: str) -> str fails { ns.core.error.CliError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail ns.core.error.usage("Native class name must not be empty.")
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+        if !ok {
+            fail ns.core.error.usage("Invalid character in native class name '$trimmed'; use alphanumeric characters or '_'.")
+        }
+        out.push_byte(c)
+    }
+    out.to_str() ?? trimmed
+}
+
+priv fn app_id_to_package_path(app_id: str) -> str {
+    if app_id.trim().is_empty() {
+        "org/nativescript/app"
+    } else {
+        app_id.trim().replace(".", "/")
+    }
+}
+
+priv fn render_java_class(pkg: str, class_name: str) -> str {
+    "package $pkg;\n\npublic class $class_name {\n    public static String greet(String name) {\n        return \"Hello from $class_name, \" + name;\n    }\n}\n"
+}
+
+priv fn render_kotlin_class(pkg: str, class_name: str) -> str {
+    "package $pkg\n\nclass $class_name {\n    companion object {\n        @JvmStatic\n        fun greet(name: String): String {\n            return \"Hello from $class_name, $$name\"\n        }\n    }\n}\n"
+}
+
+priv fn render_swift_class(class_name: str) -> str {
+    "import Foundation\n\n@objcMembers\npublic class $class_name: NSObject {\n    public static func greet(_ name: String) -> String {\n        return \"Hello from $class_name, \\(name)\"\n    }\n}\n"
+}
+
+priv fn render_objc_header(class_name: str) -> str {
+    "#import <Foundation/Foundation.h>\n\nNS_ASSUME_NONNULL_BEGIN\n\n@interface $class_name : NSObject\n\n+ (NSString *)greet:(NSString *)name;\n\n@end\n\nNS_ASSUME_NONNULL_END\n"
+}
+
+priv fn render_objc_impl(class_name: str) -> str {
+    "#import \"$class_name.h\"\n\n@implementation $class_name\n\n+ (NSString *)greet:(NSString *)name {\n    return [NSString stringWithFormat:@\"Hello from $class_name, %@\", name];\n}\n\n@end\n"
+}
+
+priv fn is_tarball_path(p: str) -> bool {
+    let low = std.text.ascii_lower_str(p.trim())
+    low.ends_with(".tgz") || low.ends_with(".tar.gz")
+}
+
+priv fn pack_temp_dir(base_dir: str, tag: str, stamp_ms: u64) -> str needs { std.sys.Env } {
+    let root = if std.sys.Env.var("TEMP") is .Some(t) && !t.trim().is_empty() {
+        t.trim()
+    } else if std.sys.Env.var("TMPDIR") is .Some(t) && !t.trim().is_empty() {
+        t.trim()
+    } else if std.sys.Env.var("TMP") is .Some(t) && !t.trim().is_empty() {
+        t.trim()
+    } else {
+        base_dir.clone()
+    }
+    ns.fs.join_path(root, ".ns-pack-$tag-$stamp_ms")
+}
+
+priv fn find_first_tgz(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(entries) = (try ns.fs.list_dir_cli(dir)).ok() else { return .None }
+    for entry in entries {
+        if entry.kind is .File && is_tarball_path(entry.name) {
+            return .Some(ns.fs.join_path(dir, entry.name))
+        }
+    }
+    .None
+}
+
+priv fn replace_json_name_field(raw: str, new_name: str) -> Option<str> {
+    let val = (try std.json.Value.parse(raw)).ok()?
+    match val {
+        .Object { keys, values } => {
+            let new_keys: buf<str> = std.buf.new<str>()
+            let new_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let replaced = false
+            for i in 0..keys.len() {
+                let k = std.buf.get(keys, i).clone()
+                let v = std.buf.get(values, i).clone()
+                std.buf.push(mut new_keys, k.clone())
+                if k == "name" {
+                    std.buf.push(mut new_vals, std.json.Value.Str { value: new_name.clone() })
+                    replaced = true
+                } else {
+                    std.buf.push(mut new_vals, move v)
+                }
+            }
+            if !replaced {
+                std.buf.push(mut new_keys, "name")
+                std.buf.push(mut new_vals, std.json.Value.Str { value: new_name.clone() })
+            }
+            let compact = std.json.encode(std.json.Value.Object { keys: new_keys, values: new_vals })
+            let pretty = (try std.json.format_pretty(compact)).ok() ?? compact
+            .Some("$pretty\n")
+        }
+        _ => .None
+    }
+}
+
+priv fn replace_ns_config_id(src: str, escaped_app_id: str) -> str {
+    let lines = src.split("\n")
+    let out: Vec<str> = []
+    let replaced = false
+    for line in lines {
+        let trim = line.trim()
+        if !replaced && (trim.starts_with("id:") || trim.starts_with("'id':") || trim.starts_with("\"id\":")) {
+            let lead = line.len() - line.trim_start().len()
+            let prefix: view str = line[0..lead]
+            let comma = if trim.ends_with(",") { "," } else { "" }
+            out.push("${prefix.to_owned()}id: '$escaped_app_id'$comma")
+            replaced = true
+        } else {
+            out.push(line.clone())
+        }
+    }
+    if replaced { std.text.join(out, "\n") } else { src.clone() }
+}
+
+priv fn substitute_project_identity(
+    project_dir: str,
+    safe_name: str,
+    escaped_app_id: str,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let pkg_path = ns.fs.join_path(project_dir, "package.json")
+    if ns.fs.read_text_opt(pkg_path) is .Some(raw_pkg) {
+        if replace_json_name_field(raw_pkg, safe_name) is .Some(updated) {
+            ns.fs.write_text_atomic(pkg_path, updated)?
+        }
+    }
+    let cfg_path = ns.fs.join_path(project_dir, "nativescript.config.ts")
+    if ns.fs.read_text_opt(cfg_path) is .Some(raw_cfg) {
+        let updated = replace_ns_config_id(raw_cfg, escaped_app_id)
+        if updated != raw_cfg {
+            ns.fs.write_text_atomic(cfg_path, updated)?
+        }
+    }
+}
+
+priv struct TarballFetchSpec {
+    pub pkg_spec: str
+    pub dest_dir: str
+    pub base_dir: str
+    pub tag: str
+    pub stamp_ms: u64
+}
+
+priv fn try_fetch_and_extract_npm_tarball(
+    spec: TarballFetchSpec,
+) -> bool needs { std.sys.Fs, std.sys.Env, ns.core.ports.ProcessRunner, ns.core.progress.ProgressSink } {
+    let pkg = spec.pkg_spec.trim()
+    if pkg.is_empty() || pkg.starts_with("-") {
+        return false
+    }
+    let .Some(npm_exe) = ns.core.ports.ProcessRunner.which("npm") else {
+        return false
+    }
+    let tmp_dir = pack_temp_dir(spec.base_dir, spec.tag, spec.stamp_ms)
+    if (try ns.fs.ensure_dir(tmp_dir)).is_err() {
+        return false
+    }
+    let packed_res = try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+        program: npm_exe,
+        args: ["pack", pkg.clone(), "--pack-destination", tmp_dir.clone()],
+        cwd: .Some(tmp_dir.clone()),
+        timeout_ms: .Some(60_000u64),
+    })
+    let ok = false
+    if packed_res is .Ok(out) && out.exit_code == 0 {
+        if find_first_tgz(tmp_dir) is .Some(tgz_path) {
+            if (try ns.fs.read_bytes_cli(tgz_path)) is .Ok(bytes) {
+                match try ns.platforms.archive.extract_tgz_strip_literal(bytes.view_of(), spec.dest_dir, "package") {
+                    .Ok(rep) => {
+                        ok = !rep.written_paths.is_empty()
+                    }
+                    .Err(err) => {
+                        ns.core.progress.ProgressSink.emit(.LogLine {
+                            source: "scaffold",
+                            level: .Warn,
+                            text: "Failed extracting template tarball '$pkg': ${err.message}",
+                        })
+                    }
+                }
+            }
+        }
+    }
+    let _ = (try ns.fs.remove_tree_if_exists(tmp_dir)).ok()
+    ok
+}
+
+priv fn classify_template_flavor(template_pkg: str) -> (str, bool) {
+    let low = std.text.ascii_lower_str(template_pkg)
+    let is_vision = low.contains("vision")
+    let fw = if low.ends_with("-ng") || low.contains("-ng-") || low.contains("angular") {
+        "ng"
+    } else if low.ends_with("-vue") || low.contains("-vue-") || low == "vue" {
+        "vue"
+    } else if low.ends_with("-react") || low.contains("-react-") || low == "react" {
+        "react"
+    } else if low.ends_with("-svelte") || low.contains("-svelte-") || low == "svelte" {
+        "svelte"
+    } else if low.ends_with("-solid") || low.contains("-solid-") || low == "solid" {
+        "solid"
+    } else if low.ends_with("-ts") || low.contains("-typescript") {
+        "ts"
+    } else {
+        "js"
+    }
+    (fw, is_vision)
+}
+
+priv struct FrameworkScaffoldSpec {
+    pub project_dir: str
+    pub safe_name: str
+    pub escaped_app_id: str
+    pub template_pkg: str
+}
+
+priv fn write_framework_scaffold(
+    spec: FrameworkScaffoldSpec,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let project_dir = spec.project_dir
+    let safe_name = spec.safe_name
+    let escaped_app_id = spec.escaped_app_id
+    let (fw, is_vision) = classify_template_flavor(spec.template_pkg)
+    let qname = std.json.encode(safe_name)
+    let vision_dep = if is_vision { ",\n    \"@nativescript/visionos\": \"~9.0.0\"" } else { "" }
+    let vision_cfg = if is_vision { "\n  visionos: {\n    displayName: '$escaped_app_id',\n  }," } else { "" }
+
+    let ns_cfg = "import { NativeScriptConfig } from '@nativescript/core';\n\nexport default {\n  id: '$escaped_app_id',\n  appPath: 'src',\n  appResourcesPath: 'App_Resources',\n  android: {\n    v8Flags: '--expose_gc',\n    markingMode: 'none',\n  },$vision_cfg\n} as NativeScriptConfig;\n"
+    ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "nativescript.config.ts"), ns_cfg)?
+    ns.fs.write_text_atomic(
+        ns.fs.join_path(project_dir, "src/app.css"),
+        ".page {\n  background-color: #ffffff;\n}\n",
+    )?
+    ns.fs.ensure_dir(ns.fs.join_path(project_dir, "App_Resources/Android/src/main/res"))?
+    ns.fs.ensure_dir(ns.fs.join_path(project_dir, "App_Resources/iOS"))?
+    if is_vision {
+        ns.fs.ensure_dir(ns.fs.join_path(project_dir, "App_Resources/visionOS"))?
+    }
+
+    match fw {
+        "ng" => {
+            let pkg = "{\n  \"name\": $qname,\n  \"main\": \"src/main.ts\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@angular/common\": \"~19.0.0\",\n    \"@angular/core\": \"~19.0.0\",\n    \"@angular/router\": \"~19.0.0\",\n    \"@nativescript/angular\": \"~19.0.0\",\n    \"@nativescript/core\": \"~9.0.0\",\n    \"rxjs\": \"~7.8.0\",\n    \"zone.js\": \"~0.15.0\"$vision_dep\n  },\n  \"devDependencies\": {\n    \"@nativescript/webpack\": \"~5.0.0\",\n    \"typescript\": \"~5.8.0\"\n  }\n}\n"
+            ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "package.json"), pkg)?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "tsconfig.json"),
+                "{\n  \"compilerOptions\": {\n    \"module\": \"esnext\",\n    \"target\": \"ES2022\",\n    \"moduleResolution\": \"node\",\n    \"experimentalDecorators\": true,\n    \"emitDecoratorMetadata\": true,\n    \"strict\": true\n  }\n}\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/main.ts"),
+                "import { bootstrapApplication, runNativeScriptAngularApp } from '@nativescript/angular';\nimport { AppComponent } from './app/app.component';\n\nrunNativeScriptAngularApp({\n  appModuleBootstrap: () => bootstrapApplication(AppComponent),\n});\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app/app.component.ts"),
+                "import { Component, NO_ERRORS_SCHEMA } from '@angular/core';\n\n@Component({\n  selector: 'ns-app',\n  templateUrl: './app.component.html',\n  schemas: [NO_ERRORS_SCHEMA],\n})\nexport class AppComponent {\n  title = '$escaped_app_id';\n}\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app/app.component.html"),
+                "<Frame>\n  <Page class=\"page\">\n    <ActionBar title=\"$escaped_app_id\"></ActionBar>\n    <StackLayout>\n      <Label text=\"Hello NativeScript Angular\"></Label>\n    </StackLayout>\n  </Page>\n</Frame>\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app/app.routes.ts"),
+                "import { Routes } from '@angular/router';\n\nexport const routes: Routes = [];\n",
+            )?
+        }
+        "vue" => {
+            let pkg = "{\n  \"name\": $qname,\n  \"main\": \"src/app.ts\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@nativescript/core\": \"~9.0.0\",\n    \"nativescript-vue\": \"~3.0.0\"$vision_dep\n  },\n  \"devDependencies\": {\n    \"@nativescript/webpack\": \"~5.0.0\",\n    \"typescript\": \"~5.8.0\"\n  }\n}\n"
+            ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "package.json"), pkg)?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "tsconfig.json"),
+                "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"esnext\",\n    \"moduleResolution\": \"node\",\n    \"strict\": true\n  }\n}\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app.ts"),
+                "import { createApp } from 'nativescript-vue';\nimport Home from './components/Home.vue';\n\ncreateApp(Home).start();\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/components/Home.vue"),
+                "<script lang=\"ts\" setup>\nconst message = 'Hello NativeScript Vue';\n</script>\n\n<template>\n  <Frame>\n    <Page class=\"page\">\n      <ActionBar title=\"Home\" />\n      <StackLayout>\n        <Label :text=\"message\" />\n      </StackLayout>\n    </Page>\n  </Frame>\n</template>\n",
+            )?
+        }
+        "react" => {
+            let pkg = "{\n  \"name\": $qname,\n  \"main\": \"src/app.ts\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@nativescript/core\": \"~9.0.0\",\n    \"react\": \"~18.3.0\",\n    \"react-nativescript\": \"~6.0.0\"$vision_dep\n  },\n  \"devDependencies\": {\n    \"@nativescript/webpack\": \"~5.0.0\",\n    \"@types/react\": \"~18.3.0\",\n    \"typescript\": \"~5.8.0\"\n  }\n}\n"
+            ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "package.json"), pkg)?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "tsconfig.json"),
+                "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"esnext\",\n    \"jsx\": \"react\",\n    \"moduleResolution\": \"node\",\n    \"strict\": true\n  }\n}\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app.ts"),
+                "import * as React from 'react';\nimport * as ReactNativeScript from 'react-nativescript';\nimport { MainStack } from './components/MainStack';\n\nReactNativeScript.start(React.createElement(MainStack, {}, null));\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/components/MainStack.tsx"),
+                "import * as React from 'react';\n\nexport function MainStack() {\n  return (\n    <frame>\n      <page className=\"page\">\n        <actionBar title=\"Home\" />\n        <stackLayout>\n          <label>Hello NativeScript React</label>\n        </stackLayout>\n      </page>\n    </frame>\n  );\n}\n",
+            )?
+        }
+        "svelte" => {
+            let pkg = "{\n  \"name\": $qname,\n  \"main\": \"src/app.ts\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@nativescript/core\": \"~9.0.0\",\n    \"svelte\": \"~4.2.0\",\n    \"svelte-native\": \"~1.0.0\"$vision_dep\n  },\n  \"devDependencies\": {\n    \"@nativescript/webpack\": \"~5.0.0\",\n    \"typescript\": \"~5.8.0\"\n  }\n}\n"
+            ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "package.json"), pkg)?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "tsconfig.json"),
+                "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"esnext\",\n    \"moduleResolution\": \"node\",\n    \"strict\": true\n  }\n}\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app.ts"),
+                "import { svelteNativeNoFrame } from 'svelte-native';\nimport App from './App.svelte';\n\nsvelteNativeNoFrame(App, {});\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/App.svelte"),
+                "<frame>\n  <page class=\"page\">\n    <actionBar title=\"Home\" />\n    <stackLayout>\n      <label text=\"Hello NativeScript Svelte\" />\n    </stackLayout>\n  </page>\n</frame>\n",
+            )?
+        }
+        "solid" => {
+            let pkg = "{\n  \"name\": $qname,\n  \"main\": \"src/app.ts\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@nativescript/core\": \"~9.0.0\",\n    \"@nativescript-community/solid-js\": \"~1.0.0\",\n    \"solid-js\": \"~1.9.0\"$vision_dep\n  },\n  \"devDependencies\": {\n    \"@nativescript/webpack\": \"~5.0.0\",\n    \"typescript\": \"~5.8.0\"\n  }\n}\n"
+            ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "package.json"), pkg)?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "tsconfig.json"),
+                "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"esnext\",\n    \"jsx\": \"preserve\",\n    \"moduleResolution\": \"node\",\n    \"strict\": true\n  }\n}\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app.ts"),
+                "import { render } from '@nativescript-community/solid-js';\nimport { Application } from '@nativescript/core';\nimport App from './App';\n\nApplication.run({ create: () => render(() => <App />) });\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/App.tsx"),
+                "export default function App() {\n  return (\n    <frame>\n      <page class=\"page\">\n        <actionbar title=\"Home\" />\n        <stacklayout>\n          <label text=\"Hello NativeScript Solid\" />\n        </stacklayout>\n      </page>\n    </frame>\n  );\n}\n",
+            )?
+        }
+        "ts" => {
+            let pkg = "{\n  \"name\": $qname,\n  \"main\": \"src/app.ts\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@nativescript/core\": \"~9.0.0\"$vision_dep\n  },\n  \"devDependencies\": {\n    \"@nativescript/webpack\": \"~5.0.0\",\n    \"typescript\": \"~5.8.0\"\n  }\n}\n"
+            ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "package.json"), pkg)?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "tsconfig.json"),
+                "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"esnext\",\n    \"moduleResolution\": \"node\",\n    \"strict\": true\n  },\n  \"include\": [\"src\"]\n}\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "references.d.ts"),
+                "/// <reference path=\"./node_modules/@nativescript/types/index.d.ts\" />\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app.ts"),
+                "import { Application } from '@nativescript/core';\n\nApplication.run({ moduleName: 'app-root' });\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app-root.xml"),
+                "<Frame defaultPage=\"main-page\" />\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/main-page.xml"),
+                "<Page xmlns=\"http://schemas.nativescript.org/tns.xsd\" navigatingTo=\"onNavigatingTo\" class=\"page\">\n  <ActionBar title=\"Home\" />\n  <StackLayout>\n    <Label text=\"Hello NativeScript TypeScript\" />\n  </StackLayout>\n</Page>\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/main-page.ts"),
+                "import { EventData, Page } from '@nativescript/core';\n\nexport function onNavigatingTo(args: EventData) {\n  const page = args.object as Page;\n  page.bindingContext = {};\n}\n",
+            )?
+        }
+        _ => {
+            let pkg = "{\n  \"name\": $qname,\n  \"main\": \"src/app.js\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@nativescript/core\": \"~9.0.0\"$vision_dep\n  },\n  \"devDependencies\": {\n    \"@nativescript/webpack\": \"~5.0.0\"\n  }\n}\n"
+            ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "package.json"), pkg)?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "jsconfig.json"),
+                "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"esnext\",\n    \"moduleResolution\": \"node\"\n  }\n}\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app.js"),
+                "import { Application } from '@nativescript/core';\n\nApplication.run({ moduleName: 'app-root' });\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/app-root.xml"),
+                "<Frame defaultPage=\"main-page\" />\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/main-page.xml"),
+                "<Page xmlns=\"http://schemas.nativescript.org/tns.xsd\" navigatingTo=\"onNavigatingTo\" class=\"page\">\n  <ActionBar title=\"Home\" />\n  <StackLayout>\n    <Label text=\"Hello NativeScript JavaScript\" />\n  </StackLayout>\n</Page>\n",
+            )?
+            ns.fs.write_text_atomic(
+                ns.fs.join_path(project_dir, "src/main-page.js"),
+                "export function onNavigatingTo(args) {\n  const page = args.object;\n  page.bindingContext = {};\n}\n",
+            )?
+        }
+    }
+}
+
+priv fn write_default_plugin_scaffold(
+    plugin_dir: str,
+    safe_name: str,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let pkg_json = "{\n  \"name\": ${std.json.encode(safe_name)},\n  \"version\": \"1.0.0\",\n  \"main\": \"src/index.ts\",\n  \"nativescript\": {\n    \"platforms\": {\n      \"android\": \"9.0.0\",\n      \"ios\": \"9.0.0\"\n    }\n  },\n  \"devDependencies\": {\n    \"typescript\": \"~5.8.0\"\n  }\n}\n"
+    ns.fs.write_text_atomic(ns.fs.join_path(plugin_dir, "package.json"), pkg_json)?
+    ns.fs.write_text_atomic(
+        ns.fs.join_path(plugin_dir, "tsconfig.json"),
+        "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"esnext\",\n    \"moduleResolution\": \"node\",\n    \"declaration\": true,\n    \"strict\": true\n  },\n  \"include\": [\"src\"]\n}\n",
+    )?
+    ns.fs.write_text_atomic(
+        ns.fs.join_path(plugin_dir, "platforms/android/include.gradle"),
+        "android {\n}\n",
+    )?
+    ns.fs.write_text_atomic(
+        ns.fs.join_path(plugin_dir, "platforms/ios/Podfile"),
+        "# Add CocoaPods dependencies here\n",
+    )?
+    ns.fs.write_text_atomic(
+        ns.fs.join_path(plugin_dir, "src/common.ts"),
+        "import { Observable } from '@nativescript/core';\n\nexport class PluginCommon extends Observable {}\n",
+    )?
+    ns.fs.write_text_atomic(
+        ns.fs.join_path(plugin_dir, "src/index.ts"),
+        "export * from './common';\n",
+    )?
+    ns.fs.write_text_atomic(
+        ns.fs.join_path(plugin_dir, "README.md"),
+        "# $safe_name\n\nNativeScript plugin scaffold.\n",
+    )?
+}
