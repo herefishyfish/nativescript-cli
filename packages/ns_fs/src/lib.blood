@@ -670,7 +670,7 @@ pub fn find_asset_file_in_dir(
             }
         }
     }
-    (try find_embedded_file_in_dir(clean_dir, filename)).ok() ?? .None
+    find_embedded_file_in_dir(clean_dir, filename)
 }
 
 /// Resolves a specific preserved runtime asset path (e.g. `ASSET_GRADLE_PLUGIN_DIR`).
@@ -682,7 +682,7 @@ pub fn resolve_asset_path(rel_path: str) -> str needs { std.sys.Fs, std.sys.Env,
     if path_exists(rel_path) {
         return rel_path.clone()
     }
-    if !embedded_asset_exists(rel_path)? {
+    if !embedded_asset_exists(rel_path) {
         fail missing_asset_error(rel_path)
     }
     let cache_root = resolve_embedded_assets_cache_root()?

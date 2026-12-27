@@ -328,7 +328,7 @@ pub fn lookup_embedded_file(rel_path: str) -> Option<Vec<u8>> fails { ns.core.er
     }
 }
 
-pub fn embedded_asset_exists(rel_path: str) -> bool fails { ns.core.error.CliError } {
+pub fn embedded_asset_exists(rel_path: str) -> bool {
     let target = normalize_asset_rel(rel_path)
     if target.is_empty() {
         return false
@@ -345,7 +345,7 @@ pub fn embedded_asset_exists(rel_path: str) -> bool fails { ns.core.error.CliErr
     false
 }
 
-pub fn find_embedded_file_in_dir(dir_prefix: str, filename: str) -> Option<str> fails { ns.core.error.CliError } {
+pub fn find_embedded_file_in_dir(dir_prefix: str, filename: str) -> Option<str> {
     let clean_dir = normalize_asset_rel(dir_prefix)
     let prefix = if clean_dir.is_empty() { "" } else { "$clean_dir/" }
     let target_name = std.text.ascii_lower_str(filename)

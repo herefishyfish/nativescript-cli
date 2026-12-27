@@ -402,7 +402,7 @@ pub fn stage_plugin_aar(
         let has_gradle_plugin = match ns.fs.find_assets_root() {
             .Some(assets_root) => ns.fs.is_dir(ns.fs.join_path(assets_root, ns.fs.ASSET_GRADLE_PLUGIN_DIR))
             .None => false
-        } || ns.fs.embedded_asset_exists(ns.fs.ASSET_GRADLE_PLUGIN_DIR)?
+        } || ns.fs.embedded_asset_exists(ns.fs.ASSET_GRADLE_PLUGIN_DIR)
         if has_gradle_plugin {
             let target_override: Option<str> = if build_in_platforms { .Some(out_dir) } else { .None }
             let built = build_plugin_aar_into(plugin.package_dir, target_override, .None, .None)?
