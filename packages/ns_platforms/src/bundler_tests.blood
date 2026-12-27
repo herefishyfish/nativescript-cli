@@ -248,3 +248,100 @@ test "bundler_npx_program_and_unified_watch_session" {
         assert std.sys.Fs.exists("/p/custom-build/android/app/src/debug/AndroidManifest.xml")?
     }
 }
+
+priv layer RecordingConfigLoader(
+    cfg: ns.core.config.NativeScriptConfig,
+    recorded_override: std.sync.Shared<std.sync.Mutex<Option<str>>>,
+): ns.core.ports.ConfigLoader {
+    fn load_project_config(
+        _project_dir: str,
+        _env: ns.core.config.ConfigEnv,
+        config_override: Option<str>,
+    ) -> ns.core.config.NativeScriptConfig fails { ns.core.error.CliError } {
+        recorded_override.with_mutex { mut ov => ov = config_override.clone() }
+        cfg.clone()
+    }
+    fn set_config_value(_p: str, _k: str, _v: str, _c: Option<str>) fails { ns.core.error.CliError } {}
+}
+
+test "bundler_forwards_validated_extra_env_threads_config_override_and_blocks_cmd_metachars" {
+    let env_vars: Map<str, str> = Map.new()
+    env_vars.insert("VITE_API_URL", "https://api.example.com")
+    env_vars.insert("NODE_OPTIONS", "--require=/evil.js")
+    env_vars.insert("PATH", "/evil/bin")
+
+    let req_vite = ns.core.ports.BundleRequest {
+        project_dir: "/proj",
+        platform: .Android,
+        bundler: .Vite,
+        env_vars: env_vars.clone(),
+    }
+    let req_rspack = ns.core.ports.BundleRequest {
+        project_dir: "/proj",
+        platform: .Android,
+        bundler: .Rspack,
+        env_vars: env_vars.clone(),
+    }
+    let req_wp = ns.core.ports.BundleRequest {
+        project_dir: "/proj",
+        platform: .Android,
+        bundler: .Webpack,
+        env_vars: env_vars.clone(),
+    }
+
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Env.Empty } {
+        let cfg = ns.core.config.NativeScriptConfig {}
+        let s_vite = build_vite_process_spec(req_vite, cfg, "/proj/.ns-vite-build/android", .None, .None)
+        let s_rspack = build_rspack_process_spec(req_rspack, cfg)
+        let s_wp = build_webpack_process_spec(req_wp, cfg)
+
+        for spec in [s_vite, s_rspack, s_wp] {
+            assert spec.env.get_view("VITE_API_URL").map { move v => v.to_owned() } == .Some("https://api.example.com")
+            assert !spec.env.contains("PATH")
+            let node_opts = spec.env.get_view("NODE_OPTIONS").map { move v => v.to_owned() } ?? ""
+            assert !node_opts.contains("/evil.js")
+        }
+    }
+
+    // Windows .cmd metacharacter rejection
+    assert is_windows_batch_program("npx.cmd")
+    assert is_windows_batch_program("C:\\proj\\node_modules\\.bin\\vite.CMD . ")
+    assert !is_windows_batch_program("vite")
+    validate_windows_cmd_args("npx.cmd", ["vite", "build", "--mode", "development"], true)?
+    validate_windows_cmd_args("npx.cmd", ["vite", "a&calc"], false)?
+    validate_windows_cmd_args("vite", ["build", "a&calc"], true)?
+    for bad in ["a&b", "a|b", "a;b", "%PATH%", "!VAR!", "a^b", "a<b", "a>b", "a\rb", "a\nb"] {
+        let res = try validate_windows_cmd_args("npx.cmd", ["vite", bad.clone()], true)
+        assert res.is_err()
+        if res.err() is .Some(err) {
+            assert err.code == "NS_BUNDLER_UNSAFE_ARG"
+        }
+    }
+
+    // Bundler.Live threads req.config_override into ConfigLoader
+    let state = std.sync.Shared.new_mutex(RecordedBundleCalls {})
+    defer std.sync.Shared.release_mutex(move state)
+    let ov_box = std.sync.Shared.new_mutex(Option<str>.None)
+    defer std.sync.Shared.release_mutex(move ov_box)
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Empty,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        ns.core.progress.ProgressSink.Null,
+        RecordingProcessRunner(state),
+        RecordingConfigLoader(ns.core.config.NativeScriptConfig {}, ov_box),
+        NoopHookRunner,
+        Bundler.Live,
+    } {
+        let _ = ns.core.ports.Bundler.compile(ns.core.ports.BundleRequest {
+            project_dir: "/proj",
+            platform: .Android,
+            bundler: .Rspack,
+            config_override: .Some("nativescript.staging.ts"),
+        })?
+    }
+    assert ov_box.with_mutex { mut ov => ov.clone() } == .Some("nativescript.staging.ts")
+}

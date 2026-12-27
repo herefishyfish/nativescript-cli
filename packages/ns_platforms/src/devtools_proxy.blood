@@ -12,19 +12,8 @@ pub const WS_OP_PONG: u8 = 10u8
 
 priv const MAX_WS_PAYLOAD_BYTES: u64 = 67_108_864u64
 priv const MAX_HTTP_HEADER_BYTES: u64 = 16_384u64
-
-priv fn is_ascii_digits(s: str) -> bool {
-    if s.is_empty() {
-        return false
-    }
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if c < '0' || c > '9' {
-            return false
-        }
-    }
-    true
-}
+priv const MAX_WRITE_WOULDBLOCK_RETRIES: u64 = 10_000u64
+priv const DEFAULT_RELAY_IDLE_POLLS: u64 = 32u64
 
 priv fn is_valid_ws_key(val: str) -> bool {
     // RFC 6455 Section 4.2.1: 16-byte nonce encoded with standard Base64 is always 24 chars ending in "==".
@@ -78,7 +67,20 @@ priv fn has_allowed_origin_host(lower: str, prefix: str, allow_port: bool) -> bo
             .None => rest.len()
         }
         let port_v: view str = rest[0..end]
-        return is_ascii_digits(port_v.to_owned())
+        let port_str = port_v.to_owned()
+        if !ns.core.is_ascii_digits(port_str) {
+            return false
+        }
+        let parsed: Option<u64> = try {
+            .Some(std.num.parse_u64(port_str)?)
+        } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+        return match parsed {
+            .Some(p) => p >= 1u64 && p <= 65_535u64
+            .None => false
+        }
     }
     false
 }
@@ -167,6 +169,9 @@ pub fn parse_http_upgrade_request(raw: str) -> Option<(str, Option<str>)> {
             }
             ws_key = .Some(val)
         } else if name == "origin" {
+            if origin.is_some() {
+                return .None
+            }
             origin = .Some(val)
         } else if name == "upgrade" {
             if header_has_token(val, "websocket") {
@@ -496,18 +501,44 @@ priv fn find_header_end(buf: [u8]) -> Option<u64> {
     .None
 }
 
-priv fn send_all_cli(fd: std.os.Fd, data: [u8], code: str) needs { std.sys.Net } fails { ns.core.error.CliError } {
+priv fn write_all_nb(fd: std.os.Fd, data: [u8], code: str) needs { std.sys.Net } fails { ns.core.error.CliError } {
     if data.is_empty() {
         return
     }
-    try {
-        std.sys.Net.send(fd, data)?
-    } catch {
-        std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
-            .DeviceActionFailed,
-            code,
-            "Failed sending DevTools proxy bytes: ${ns.fs.io_kind_label(kind)}",
-        )
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let sent: u64 = 0u64
+    let wb_retries: u64 = 0u64
+    while sent < data.len() {
+        let step: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, tx, sent)
+        match step {
+            .Ok(0u64) => fail ns.core.error.CliError.new(
+                .DeviceActionFailed,
+                code,
+                "DevTools proxy peer closed socket during write",
+            )
+            .Ok(n) => {
+                sent += n
+                wb_retries = 0u64
+            }
+            .Err(std.sys.IoError { kind, .. }) => match kind {
+                .WouldBlock => {
+                    wb_retries += 1u64
+                    if wb_retries > MAX_WRITE_WOULDBLOCK_RETRIES {
+                        fail ns.core.error.CliError.new(
+                            .DeviceActionFailed,
+                            code,
+                            "Timed out waiting for DevTools proxy socket write readiness",
+                        )
+                    }
+                }
+                _ => fail ns.core.error.CliError.new(
+                    .DeviceActionFailed,
+                    code,
+                    "Failed sending DevTools proxy bytes: ${ns.fs.io_kind_label(kind)}",
+                )
+            }
+        }
     }
 }
 
@@ -515,16 +546,24 @@ priv fn send_best_effort(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } {
     if data.is_empty() {
         return
     }
-    let _sent = (try std.sys.Net.send(fd, data)).ok()
+    let _sent = (try write_all_nb(fd, data, "NS_DEVTOOLS_SEND")).ok()
 }
 
-priv fn recv_nonblocking_available(fd: std.os.Fd, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { ns.core.error.CliError } {
-    let _ = (try std.sys.Net.set_nonblocking(fd, true)).ok()
+@derive(Copy)
+priv enum NbRead {
+    Bytes(u64)
+    WouldBlock
+    Closed
+}
+
+priv fn recv_nb(fd: std.os.Fd, mut out: std.bytes.Bytes) -> NbRead needs { std.sys.Net } fails { ns.core.error.CliError } {
     try {
-        std.sys.Net.recv_upto(fd, mut out, 65_536u64)?
+        let n = std.sys.Net.recv_upto(fd, mut out, 65_536u64)?
+        if n == 0u64 { .Closed } else { .Bytes(n) }
     } catch {
         std.sys.IoError { kind, .. } => match kind {
-            .WouldBlock | .UnexpectedEof => 0u64
+            .WouldBlock => .WouldBlock
+            .UnexpectedEof | .BrokenPipe => .Closed
             _ => fail ns.core.error.CliError.new(
                 .DeviceActionFailed,
                 "NS_DEVTOOLS_RECV",
@@ -534,14 +573,64 @@ priv fn recv_nonblocking_available(fd: std.os.Fd, mut out: std.bytes.Bytes) -> u
     }
 }
 
+priv fn append_bytes_into_vec(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        dst.push(src[i])
+    }
+}
+
+priv fn slice_tail_vec(src: Vec<u8>, start: u64) -> Vec<u8> {
+    if start == 0u64 {
+        return src.clone()
+    }
+    if start >= src.len() {
+        return []
+    }
+    let out: Vec<u8> = []
+    for i in start..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn is_malformed_ws_header(slice: [u8]) -> bool {
+    if slice.len() < 2u64 {
+        return false
+    }
+    if (slice[0] & 112u8) != 0u8 {
+        return true
+    }
+    let fin = (slice[0] & 128u8) != 0u8
+    let opcode = slice[0] & 15u8
+    let len_code = slice[1] & 127u8
+    if opcode >= 8u8 && (!fin || len_code > 125u8) {
+        return true
+    }
+    if len_code == 127u8 && slice.len() >= 10u64 {
+        if (slice[2] & 128u8) != 0u8 {
+            return true
+        }
+        let hi = read_u32_be(slice, 2u64)
+        let lo = read_u32_be(slice, 6u64)
+        if ((hi << 32u64) | lo) > MAX_WS_PAYLOAD_BYTES {
+            return true
+        }
+    }
+    false
+}
+
 /// Runs a verified RFC 6455 DevTools WebSocket handshake (strict headers + Origin allowlist),
-/// reassembles fragmented client frames, replies to Ping/Close control frames, and relays
-/// messages between `client` and `upstream` (bridging Apple UTF-16LE inspector packets when
-/// `apple_inspector_mode` is true). Returns `(client_to_upstream_bytes, upstream_to_client_bytes)`.
-pub fn relay_devtools_connection(
+/// reassembles fragmented client frames, replies to Ping/Close control frames, and runs a
+/// bidirectional non-blocking poll loop relaying messages between `client` and `upstream`
+/// (bridging Apple UTF-16LE inspector packets when `apple_inspector_mode` is true, or forwarding
+/// raw upstream WebSocket bytes directly in non-Apple mode).
+/// Runs until either peer closes/errors, or `max_idle_polls` consecutive idle polls elapse.
+/// Returns `(client_to_upstream_bytes, upstream_to_client_bytes)`.
+pub fn relay_devtools_connection_with_limit(
     client: std.os.Fd,
     upstream: std.os.Fd,
     apple_inspector_mode: bool,
+    max_idle_polls: Option<u64>,
 ) -> (u64, u64) needs { std.sys.Net } fails { ns.core.error.CliError } {
     let rx = std.bytes.Bytes.new()
     let header_end: Option<u64> = .None
@@ -589,72 +678,150 @@ pub fn relay_devtools_connection(
     }
 
     let accept = compute_websocket_accept(ws_key)
-    send_all_cli(client, std.bytes.of_str(build_http_upgrade_response(accept)), "NS_DEVTOOLS_HANDSHAKE_SEND")?
+    let _ = (try std.sys.Net.set_nonblocking(client, true)).ok()
+    let _ = (try std.sys.Net.set_nonblocking(upstream, true)).ok()
+    write_all_nb(client, std.bytes.of_str(build_http_upgrade_response(accept)), "NS_DEVTOOLS_HANDSHAKE_SEND")?
 
-    let ws_buf = std.bytes.Bytes.new()
-    for i in hdr_end..raw_all.len() {
-        ws_buf.push_byte(raw_all[i])
-    }
-    let _ = recv_nonblocking_available(client, mut ws_buf)?
-
-    let c2u: u64 = 0u64
+    let client_buf: Vec<u8> = slice_tail_vec(raw_all, hdr_end)
+    let upstream_buf: Vec<u8> = []
     let assembler = WsFragmentAssembler {}
-    let ws_bytes = std.bytes.Bytes.into_vec(move ws_buf)
-    let pos: u64 = 0u64
-    while pos < ws_bytes.len() {
-        let slice: [u8] = ws_bytes[pos..ws_bytes.len()]
-        let .Some(frame) = decode_ws_frame_ex(slice) else { break }
-        pos += frame.consumed
-        match WsFragmentAssembler.feed(mut assembler, frame) {
-            .NeedMore => {}
-            .Control { opcode, payload } => {
-                if opcode == WS_OP_PING {
-                    send_all_cli(client, encode_ws_frame(WS_OP_PONG, true, payload), "NS_DEVTOOLS_SEND")?
-                } else if opcode == WS_OP_CLOSE {
-                    send_all_cli(client, encode_ws_frame(WS_OP_CLOSE, true, []), "NS_DEVTOOLS_SEND")?
-                    break
+    let c2u: u64 = 0u64
+    let u2c: u64 = 0u64
+    let ws_closed = false
+    let client_closed = false
+    let upstream_closed = false
+    let idle_polls: u64 = 0u64
+
+    loop {
+        let made_progress = false
+
+        if !client_closed {
+            let cli_chunk = std.bytes.Bytes.new()
+            match recv_nb(client, mut cli_chunk)? {
+                .Bytes(_) => {
+                    append_bytes_into_vec(mut client_buf, cli_chunk.view_of())
+                    made_progress = true
                 }
-            }
-            .Message { payload, .. } => {
-                let wire: Vec<u8> = if apple_inspector_mode {
-                    let msg_str = std.text.from_utf8(payload) ?? ""
-                    encode_apple_inspector_packet(msg_str)
-                } else {
-                    payload
+                .WouldBlock => {}
+                .Closed => {
+                    client_closed = true
                 }
-                send_all_cli(upstream, wire, "NS_DEVTOOLS_UPSTREAM_SEND")?
-                c2u += wire.len()
-            }
-            .ProtocolError => {
-                send_best_effort(client, encode_ws_frame(WS_OP_CLOSE, true, []))
-                fail ns.core.error.CliError.new(.DeviceActionFailed, "NS_DEVTOOLS_PROTOCOL", "Invalid WebSocket frame sequence received by DevTools proxy")
             }
         }
-    }
 
-    let up_buf = std.bytes.Bytes.new()
-    let _ = recv_nonblocking_available(upstream, mut up_buf)?
-    let up_bytes = std.bytes.Bytes.into_vec(move up_buf)
-    let u2c: u64 = 0u64
-    if !up_bytes.is_empty() {
-        if apple_inspector_mode {
-            let up_pos: u64 = 0u64
-            while up_pos < up_bytes.len() {
-                let rem: [u8] = up_bytes[up_pos..up_bytes.len()]
-                let .Some((json_msg, used)) = decode_apple_inspector_packet(rem) else { break }
-                let ws_out = encode_ws_text_frame(json_msg)
-                send_all_cli(client, ws_out, "NS_DEVTOOLS_CLIENT_SEND")?
-                u2c += ws_out.len()
-                up_pos += used
+        if !client_buf.is_empty() {
+            let pos: u64 = 0u64
+            while pos < client_buf.len() {
+                let slice: [u8] = client_buf[pos..client_buf.len()]
+                let frame_opt = decode_ws_frame_ex(slice)
+                let .Some(frame) = frame_opt else {
+                    if is_malformed_ws_header(slice) {
+                        send_best_effort(client, encode_ws_frame(WS_OP_CLOSE, true, []))
+                        fail ns.core.error.CliError.new(.DeviceActionFailed, "NS_DEVTOOLS_PROTOCOL", "Malformed WebSocket frame header received by DevTools proxy")
+                    }
+                    break
+                }
+                pos += frame.consumed
+                made_progress = true
+                match WsFragmentAssembler.feed(mut assembler, frame) {
+                    .NeedMore => {}
+                    .Control { opcode, payload } => {
+                        if opcode == WS_OP_PING {
+                            write_all_nb(client, encode_ws_frame(WS_OP_PONG, true, payload), "NS_DEVTOOLS_SEND")?
+                        } else if opcode == WS_OP_CLOSE {
+                            send_best_effort(client, encode_ws_frame(WS_OP_CLOSE, true, []))
+                            ws_closed = true
+                            break
+                        }
+                    }
+                    .Message { payload, .. } => {
+                        let wire: Vec<u8> = if apple_inspector_mode {
+                            let .Some(msg_str) = (try std.text.from_utf8(payload)).ok() else {
+                                send_best_effort(client, encode_ws_frame(WS_OP_CLOSE, true, []))
+                                fail ns.core.error.CliError.new(
+                                    .DeviceActionFailed,
+                                    "NS_DEVTOOLS_INVALID_UTF8",
+                                    "Rejected invalid UTF-8 WebSocket payload in Apple inspector mode",
+                                )
+                            }
+                            encode_apple_inspector_packet(msg_str)
+                        } else {
+                            payload
+                        }
+                        write_all_nb(upstream, wire, "NS_DEVTOOLS_UPSTREAM_SEND")?
+                        c2u += wire.len()
+                    }
+                    .ProtocolError => {
+                        send_best_effort(client, encode_ws_frame(WS_OP_CLOSE, true, []))
+                        fail ns.core.error.CliError.new(.DeviceActionFailed, "NS_DEVTOOLS_PROTOCOL", "Invalid WebSocket frame sequence received by DevTools proxy")
+                    }
+                }
             }
+            if pos > 0u64 {
+                client_buf = slice_tail_vec(client_buf, pos)
+            }
+        }
+
+        if !ws_closed && !upstream_closed {
+            let up_chunk = std.bytes.Bytes.new()
+            match recv_nb(upstream, mut up_chunk)? {
+                .Bytes(_) => {
+                    append_bytes_into_vec(mut upstream_buf, up_chunk.view_of())
+                    made_progress = true
+                }
+                .WouldBlock => {}
+                .Closed => {
+                    upstream_closed = true
+                }
+            }
+        }
+
+        if !ws_closed && !upstream_buf.is_empty() {
+            if apple_inspector_mode {
+                let up_pos: u64 = 0u64
+                while up_pos < upstream_buf.len() {
+                    let rem: [u8] = upstream_buf[up_pos..upstream_buf.len()]
+                    let .Some((json_msg, used)) = decode_apple_inspector_packet(rem) else { break }
+                    let ws_out = encode_ws_text_frame(json_msg)
+                    write_all_nb(client, ws_out, "NS_DEVTOOLS_CLIENT_SEND")?
+                    u2c += ws_out.len()
+                    up_pos += used
+                    made_progress = true
+                }
+                if up_pos > 0u64 {
+                    upstream_buf = slice_tail_vec(upstream_buf, up_pos)
+                }
+            } else {
+                write_all_nb(client, upstream_buf, "NS_DEVTOOLS_CLIENT_SEND")?
+                u2c += upstream_buf.len()
+                upstream_buf = []
+                made_progress = true
+            }
+        }
+
+        if ws_closed || client_closed || upstream_closed {
+            break
+        }
+        if made_progress {
+            idle_polls = 0u64
         } else {
-            let ws_out = encode_ws_frame(WS_OP_TEXT, true, up_bytes)
-            send_all_cli(client, ws_out, "NS_DEVTOOLS_CLIENT_SEND")?
-            u2c += ws_out.len()
+            idle_polls += 1u64
+            if max_idle_polls is .Some(limit) && idle_polls >= limit {
+                break
+            }
         }
     }
 
     (c2u, u2c)
+}
+
+/// Runs a verified DevTools WebSocket relay with a bounded idle poll limit for deterministic callers.
+pub fn relay_devtools_connection(
+    client: std.os.Fd,
+    upstream: std.os.Fd,
+    apple_inspector_mode: bool,
+) -> (u64, u64) needs { std.sys.Net } fails { ns.core.error.CliError } {
+    relay_devtools_connection_with_limit(client, upstream, apple_inspector_mode, .Some(DEFAULT_RELAY_IDLE_POLLS))?
 }
 
 /// Binds a localhost-only (`127.0.0.1`) TCP listener for the DevTools WebSocket proxy.

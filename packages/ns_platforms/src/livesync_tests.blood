@@ -504,3 +504,68 @@ test "livesync_os_watch_attaches_tempdir_and_falls_back_when_no_roots" {
     let watch_calls = st.with_mutex { mut s => s.watch_session_calls }
     assert watch_calls == 1u64
 }
+
+priv layer EmptyDevicesBridge: ns.core.ports.DeviceBridge {
+    fn list_devices(_pf: Option<ns.core.model.PlatformKind>, _inc: bool) -> Vec<ns.core.ports.DeviceInfo> fails { ns.core.error.CliError } { [] }
+    fn install_app(_d: str, _p: ns.core.model.PlatformKind, _a: str) fails { ns.core.error.CliError } {}
+    fn run_app(_d: str, _p: ns.core.model.PlatformKind, _a: str, _jl: bool) fails { ns.core.error.CliError } {}
+    fn stop_app(_d: str, _p: ns.core.model.PlatformKind, _a: str) fails { ns.core.error.CliError } {}
+    fn uninstall_app(_d: str, _p: ns.core.model.PlatformKind, _a: str) fails { ns.core.error.CliError } {}
+    fn list_applications(_d: str, _p: ns.core.model.PlatformKind) -> Vec<str> fails { ns.core.error.CliError } { [] }
+    fn list_files(_d: str, _p: ns.core.model.PlatformKind, _a: str, _r: str) -> Vec<str> fails { ns.core.error.CliError } { [] }
+    fn get_file(_d: str, _p: ns.core.model.PlatformKind, _a: str, _r: str, _l: str) fails { ns.core.error.CliError } {}
+    fn put_file(_d: str, _p: ns.core.model.PlatformKind, _a: str, _l: str, _r: str) fails { ns.core.error.CliError } {}
+    fn stream_logs(_d: str, _p: ns.core.model.PlatformKind, _a: Option<str>) fails { ns.core.error.CliError } {}
+    fn start_debug(_d: str, _p: ns.core.model.PlatformKind, _a: str, _pt: u16, _b: bool, _i: bool) -> str fails { ns.core.error.CliError } { "" }
+}
+
+test "livesync_engine_fails_closed_when_no_device_connected" {
+    let st = std.sync.Shared.new_mutex(MockLiveSyncState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Empty,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        MockLiveSyncProgress(st),
+        MockLiveSyncProcess(st),
+        MockLiveSyncConfig,
+        MockLiveSyncBundler(st),
+        MockLiveSyncDriver(st),
+        EmptyDevicesBridge,
+        LiveSyncEngine.Live,
+    } {
+        std.sys.Fs.make_dir_all("/proj/src")?
+        std.sys.write_text("/proj/src/app.ts", "v1")?
+
+        let watch_res = try ns.core.ports.LiveSyncEngine.watch_and_sync(
+            ns.core.ports.LiveSyncRequest {
+                project_dir: "/proj",
+                platform: .Android,
+                device_id: .None,
+                app_id: "org.nativescript.demo",
+            },
+            .Some(1u64),
+        )
+        assert watch_res.is_err()
+        if watch_res.err() is .Some(err) {
+            assert err.code == "NS_NO_DEVICE"
+        }
+
+        let ios_sync_res = try ns.core.ports.LiveSyncEngine.sync_once(
+            ns.core.ports.LiveSyncRequest {
+                project_dir: "/proj",
+                platform: .Ios,
+                device_id: .None,
+                app_id: "org.nativescript.demo",
+            },
+        )
+        assert ios_sync_res.is_err()
+        if ios_sync_res.err() is .Some(err) {
+            assert err.code == "NS_NO_DEVICE"
+        }
+    }
+}

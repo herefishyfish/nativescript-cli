@@ -3,12 +3,18 @@ namespace ns.platforms.run_session
 priv struct SessionMockState {
     pub calls: Vec<str> = []
     pub hooks: Vec<str> = []
+    pub hook_payloads: Vec<str> = []
     pub sim_container: str = "/sim/app-container"
     pub fail_before_livesync_once: bool = false
     pub failed_once: bool = false
     pub sleep_ticks: u64 = 0u64
     pub watch_patterns: Vec<str> = []
     pub skip_check_for_changes: bool = false
+    pub skip_first_check_only: bool = false
+    pub check_calls: u64 = 0u64
+    pub compile_calls: u64 = 0u64
+    pub last_compile_config_override: Option<str> = .None
+    pub last_loaded_config_override: Option<str> = .None
 }
 
 priv layer MutatingWatchClock(state: std.sync.Shared<std.sync.Mutex<SessionMockState>>): std.sys.Clock
@@ -73,14 +79,17 @@ priv layer SessionHookMock(state: std.sync.Shared<std.sync.Mutex<SessionMockStat
     fn run_hook_with_result(
         _project_dir: str,
         hook_name: str,
-        _args: str,
+        args: str,
     ) -> ns.core.ports.HookDirective fails { ns.core.error.CliError } {
         state.with_mutex { mut s =>
             s.hooks.push(hook_name.clone())
+            s.hook_payloads.push(args.clone())
             if hook_name == "before-watchPatterns" {
                 ns.core.ports.HookDirective { extra_watch_patterns: s.watch_patterns.clone() }
             } else if hook_name == "before-checkForChanges" {
-                ns.core.ports.HookDirective { skip: s.skip_check_for_changes }
+                s.check_calls += 1u64
+                let do_skip = s.skip_check_for_changes || (s.skip_first_check_only && s.check_calls == 1u64)
+                ns.core.ports.HookDirective { skip: do_skip }
             } else {
                 ns.core.ports.HookDirective {}
             }
@@ -93,12 +102,16 @@ priv layer SessionHookMock(state: std.sync.Shared<std.sync.Mutex<SessionMockStat
     }
 }
 
-priv layer SessionConfigMock(build_path: str): ns.core.ports.ConfigLoader {
+priv layer SessionConfigMock(
+    build_path: str,
+    state: std.sync.Shared<std.sync.Mutex<SessionMockState>>,
+): ns.core.ports.ConfigLoader {
     fn load_project_config(
         _project_dir: str,
         _env: ns.core.config.ConfigEnv,
-        _config_override: Option<str>,
+        config_override: Option<str>,
     ) -> ns.core.config.NativeScriptConfig fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.last_loaded_config_override = config_override.clone() }
         ns.core.config.NativeScriptConfig {
             id: "org.nativescript.demo",
             build_path: build_path.clone(),
@@ -111,6 +124,43 @@ priv layer SessionConfigMock(build_path: str): ns.core.ports.ConfigLoader {
         _value: str,
         _config_override: Option<str>,
     ) fails { ns.core.error.CliError } {}
+}
+
+priv layer SessionBundlerMock(state: std.sync.Shared<std.sync.Mutex<SessionMockState>>): ns.core.ports.Bundler
+    needs { std.sys.Fs }
+{
+    fn detect_bundler(_project_dir: str, _cfg: ns.core.config.NativeScriptConfig) -> ns.core.model.BundlerKind fails { ns.core.error.CliError } {
+        .Vite
+    }
+    fn compile(req: ns.core.ports.BundleRequest) -> ns.core.ports.BundleResult fails { ns.core.error.CliError } {
+        let n = state.with_mutex { mut s =>
+            s.compile_calls += 1u64
+            s.last_compile_config_override = req.config_override.clone()
+            s.compile_calls
+        }
+        ns.fs.write_text_atomic("/wproj/out/compiled.js", "compiled-$n")?
+        ns.core.ports.BundleResult { bundler: req.bundler.clone(), output_dir: "/wproj/out" }
+    }
+    fn start_watch_session(_req: ns.core.ports.WatchSessionRequest) -> ns.core.ports.WatchSessionReport fails { ns.core.error.CliError } {
+        ns.core.ports.WatchSessionReport {}
+    }
+}
+
+priv layer MutatingBothSrcAndOutClock(state: std.sync.Shared<std.sync.Mutex<SessionMockState>>): std.sys.Clock
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    fn sleep(_dur: std.time.Duration) {
+        let tick = state.with_mutex { mut s =>
+            s.sleep_ticks += 1u64
+            s.sleep_ticks
+        }
+        if tick == 1u64 {
+            let _a = (try std.sys.write_text("/wproj/src/main.ts", "v2-src-edited")).ok()
+            let _b = (try std.sys.write_text("/wproj/out/stale.js", "out-touched")).ok()
+        }
+    }
+
+    ..
 }
 
 test "run_session_snapshot_diff_and_own_write_suppression" {
@@ -166,6 +216,25 @@ test "run_session_cleartext_manifest_and_vite_hmr_origin_routing" {
         let xml = ns.fs.read_text_cli(manifest_path)?
         assert xml.contains("usesCleartextTraffic=\"true\"")
         assert xml.contains("tools:replace=\"android:usesCleartextTraffic\"")
+
+        // M6.9: preserve existing user debug manifest entries instead of overwriting!
+        let perm_only = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n    <uses-permission android:name=\"android.permission.SYSTEM_ALERT_WINDOW\" />\n</manifest>\n"
+        ns.fs.write_text_atomic("/proj2/app/src/debug/AndroidManifest.xml", perm_only)?
+        let p2 = write_android_cleartext_debug_manifest("/proj2")?
+        let xml2 = ns.fs.read_text_cli(p2)?
+        assert xml2.contains("SYSTEM_ALERT_WINDOW")
+        assert xml2.contains("xmlns:tools=\"http://schemas.android.com/tools\"")
+        assert xml2.contains("android:usesCleartextTraffic=\"true\"")
+
+        let custom_app = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" xmlns:tools=\"http://schemas.android.com/tools\">\n    <application android:debuggable=\"true\" android:usesCleartextTraffic=\"false\" tools:replace=\"android:label\">\n        <activity android:name=\".DebugActivity\" />\n    </application>\n</manifest>\n"
+        ns.fs.write_text_atomic("/proj3/app/src/debug/AndroidManifest.xml", custom_app)?
+        let p3 = write_android_cleartext_debug_manifest("/proj3")?
+        let xml3 = ns.fs.read_text_cli(p3)?
+        assert xml3.contains("android:debuggable=\"true\"")
+        assert xml3.contains(".DebugActivity")
+        assert xml3.contains("android:usesCleartextTraffic=\"true\"")
+        assert !xml3.contains("android:usesCleartextTraffic=\"false\"")
+        assert xml3.contains("tools:replace=\"android:label,android:usesCleartextTraffic\"")
 
         let emu_origin = setup_vite_hmr_origin("emulator-5554", .Android, 5173u16, true)?
         assert emu_origin == "http://10.0.2.2:5173"
@@ -242,9 +311,10 @@ test "run_session_watch_loop_uses_resolved_platform_dir_and_recovers_from_transi
         std.sys.Random.Live,
         std.sys.Signals.Live,
         ns.core.progress.ProgressSink.Null,
-        SessionConfigMock("custom-platforms"),
+        SessionConfigMock("custom-platforms", st),
         SessionProcessMock(st),
         SessionHookMock(st),
+        SessionBundlerMock(st),
     } {
         std.sys.Fs.make_dir_all("/wproj/src")?
         std.sys.Fs.make_dir_all("/wproj/out")?
@@ -321,4 +391,58 @@ test "run_session_livesync_forward_and_batch_uid" {
     let calls = st.with_mutex { mut s => s.calls.clone() }
     assert calls.len() == 1
     assert calls[0] == "adb -s emulator-5554 forward tcp:18181 localabstract:org.nativescript.demo-livesync"
+}
+
+test "run_session_skip_preserves_pending_edits_and_recompiles_src_before_out_via_bundler_hooks" {
+    let st = std.sync.Shared.new_mutex(SessionMockState { skip_first_check_only: true })
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Empty,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Clock.Fixed,
+        MutatingBothSrcAndOutClock(st),
+        std.sys.Random.Live,
+        std.sys.Signals.Live,
+        ns.core.progress.ProgressSink.Null,
+        SessionConfigMock("platforms", st),
+        SessionProcessMock(st),
+        SessionHookMock(st),
+        SessionBundlerMock(st),
+        ns.platforms.bundler.Bundler.WithHooks,
+    } {
+        std.sys.Fs.make_dir_all("/wproj/src")?
+        std.sys.Fs.make_dir_all("/wproj/out")?
+        std.sys.write_text("/wproj/src/main.ts", "v1")?
+
+        let report = run_watch_loop(ns.core.ports.WatchSessionRequest {
+            project_dir: "/wproj",
+            platform: .Custom("windows"),
+            bundler: .Vite,
+            device_id: "windows-local",
+            app_id: "org.nativescript.demo",
+            output_dir: "/wproj/out",
+            config_override: .Some("nativescript.watch.ts"),
+            poll_interval_ms: 1u64,
+            settle_ms: 0u64,
+            max_cycles: .Some(2u64),
+        })?
+
+        // Cycle 1: before-checkForChanges returns skip: true -> MUST NOT increment syncs or advance prev_src!
+        // Cycle 2: unpaused -> pending src+out changes detected; src compiled FIRST through Bundler.WithHooks!
+        assert report.cycles == 2u64
+        assert report.syncs == 1u64
+        assert report.files_synced == 2u64
+    }
+
+    let (compile_n, loaded_ov, compile_ov, hooks) = st.with_mutex { mut s =>
+        (s.compile_calls, s.last_loaded_config_override.clone(), s.last_compile_config_override.clone(), s.hooks.clone())
+    }
+    assert compile_n == 1u64
+    assert loaded_ov == .Some("nativescript.watch.ts")
+    assert compile_ov == .Some("nativescript.watch.ts")
+    assert hooks.contains("before-prepareJSApp")
+    assert hooks.contains("after-prepareJSApp")
 }

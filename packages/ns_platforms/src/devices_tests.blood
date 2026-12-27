@@ -180,7 +180,7 @@ test "devices_adb_shell_injection_rejected_and_put_file_cleans_tmp_on_error" {
         ns.core.progress.ProgressSink.Null,
         MockDeviceConfigLoader(st, ns.core.config.NativeScriptConfig {}),
         MockAdbRunner(st),
-        DeviceBridge.Live,
+        DeviceBridge.LiveIn(.None),
     } {
         assert (try ns.core.ports.DeviceBridge.run_app("emulator-5554", .Android, "com.app; id", false)).is_err()
         assert (try ns.core.ports.DeviceBridge.stop_app("emulator-5554", .Android, "com.app$(whoami)")).is_err()
@@ -193,6 +193,7 @@ test "devices_adb_shell_injection_rejected_and_put_file_cleans_tmp_on_error" {
 
         let _ = ns.core.ports.DeviceBridge.list_files("emulator-5554", .Android, "org.nativescript.demo", "files/a;b'c")?
         ns.core.ports.DeviceBridge.get_file("emulator-5554", .Android, "org.nativescript.demo", "files/data.bin", "/local/sub/data.bin")?
+        ns.core.ports.DeviceBridge.get_file("emulator-5554", .Android, "org.nativescript.demo", "files/data.bin", "/local/sub/data2.bin")?
         assert std.sys.Fs.exists("/local/sub")?
 
         std.sys.write_text("/local/upload.txt", "UPLOAD")?
@@ -217,17 +218,24 @@ test "devices_adb_shell_injection_rejected_and_put_file_cleans_tmp_on_error" {
     let put_rm_count: u64 = 0u64
     let saw_logcat_pid = false
     let saw_quoted_broadcast = false
+    let get_tmp_paths: Vec<str> = []
     for c in calls {
         if c.contains("'run-as' 'org.nativescript.demo' 'ls' '-1' 'files/a;b'\\''c'") { saw_quoted_ls = true }
         if c.contains("shell 'run-as' 'org.nativescript.demo' 'cp' 'files/data.bin' '/data/local/tmp/ns-get-") { saw_get_run_as_cp = true }
         if c.contains("-s emulator-5554 pull /data/local/tmp/ns-get-") && c.contains("/local/sub/data.bin") { saw_get_pull = true }
-        if c.contains("shell 'rm' '-f' '/data/local/tmp/ns-get-") { saw_get_rm = true }
+        if c.contains("shell 'rm' '-f' '/data/local/tmp/ns-get-") {
+            saw_get_rm = true
+            get_tmp_paths.push(c.clone())
+        }
         if c.contains("shell 'run-as' 'org.nativescript.demo' 'cp' '/data/local/tmp/ns-put-") { saw_put_run_as = true }
         if c.contains("shell 'rm' '-f' '/data/local/tmp/ns-put-") { put_rm_count += 1u64 }
         if c.contains("logcat -v time --pid=4242") { saw_logcat_pid = true }
         if c.contains("shell 'am' 'broadcast' '-a' 'org.nativescript.demo-debug'") { saw_quoted_broadcast = true }
     }
     assert saw_quoted_ls && saw_get_run_as_cp && saw_get_pull && saw_get_rm && saw_put_run_as && saw_logcat_pid && saw_quoted_broadcast
+    // L6: consecutive get_file calls for the same remote file MUST use distinct temp paths!
+    assert get_tmp_paths.len() == 2u64
+    assert get_tmp_paths[0] != get_tmp_paths[1]
     // Both the succeeding put_file and the failing put_file must have executed `rm -f /data/local/tmp/ns-put-*`!
     assert put_rm_count == 2u64
 }
@@ -419,9 +427,11 @@ test "custom_platform_config_loader_precedence_and_device_bridge_live_in" {
         std.sys.Fs.make_dir_all("/pathproj/platforms/windows")?
         std.sys.write_text(
             "/pathproj/node_modules/@acme/ns-windows/package.json",
-            "{\"name\":\"@acme/ns-windows\",\"nativescript\":{\"runnerBinary\":\"bin/ns-win-runner.exe\",\"buildBinary\":\"bin/ns-win-build.exe\"}}",
+            "{\"name\":\"@acme/ns-windows\",\"nativescript\":{\"runnerBinary\":\"bin/ns-win-runner\",\"buildBinary\":\"bin/ns-win-build\"}}",
         )?
+        std.sys.write_text("/pathproj/node_modules/@acme/ns-windows/bin/ns-win-runner", "BIN")?
         std.sys.write_text("/pathproj/node_modules/@acme/ns-windows/bin/ns-win-runner.exe", "BIN")?
+        std.sys.write_text("/pathproj/node_modules/@acme/ns-windows/bin/ns-win-build", "BIN")?
         std.sys.write_text("/pathproj/node_modules/@acme/ns-windows/bin/ns-win-build.exe", "BIN")?
         // Even when scripts/open.js & scripts/debug.js ALSO exist, runnerBinary wins consistently!
         std.sys.write_text("/pathproj/node_modules/@acme/ns-windows/scripts/open.js", "SCRIPT")?
@@ -457,10 +467,10 @@ test "custom_platform_config_loader_precedence_and_device_bridge_live_in" {
     for c in calls {
         if c.contains("node") && c.contains("scripts") && c.contains("run.js") { saw_fb_run = true }
         if c.contains("node") && c.contains("scripts") && c.contains("open.js") { saw_fb_open = true }
-        if c.contains("ns-win-runner.exe install") { saw_bin_install = true }
-        if c.contains("ns-win-runner.exe run") && c.contains("--justlaunch") { saw_bin_run = true }
-        if c.contains("ns-win-runner.exe open") { saw_bin_open = true }
-        if c.contains("ns-win-runner.exe debug") && c.contains("--debug-brk") { saw_bin_debug = true }
+        if c.contains("ns-win-runner") && c.contains(" install ") { saw_bin_install = true }
+        if c.contains("ns-win-runner") && c.contains(" run ") && c.contains("--justlaunch") { saw_bin_run = true }
+        if c.contains("ns-win-runner") && c.contains(" open ") { saw_bin_open = true }
+        if c.contains("ns-win-runner") && c.contains(" debug ") && c.contains("--debug-brk") { saw_bin_debug = true }
     }
     assert saw_fb_run && saw_fb_open && saw_bin_install && saw_bin_run && saw_bin_open && saw_bin_debug
 }

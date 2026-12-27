@@ -4,7 +4,23 @@ priv struct LifecycleLog {
     pub events: Vec<str> = []
     pub payloads: Vec<str> = []
     pub last_bundle_req: Option<ns.core.ports.BundleRequest> = .None
+    pub last_config_override: Option<str> = .None
     pub directives: Map<str, ns.core.ports.HookDirective> = Map.new()
+}
+
+priv layer LifecycleConfigLoader(
+    build_path: str,
+    state: std.sync.Shared<std.sync.Mutex<LifecycleLog>>,
+): ns.core.ports.ConfigLoader {
+    fn load_project_config(
+        _project_dir: str,
+        _env: ns.core.config.ConfigEnv,
+        config_override: Option<str>,
+    ) -> ns.core.config.NativeScriptConfig fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.last_config_override = config_override.clone() }
+        ns.core.config.NativeScriptConfig { build_path: build_path.clone() }
+    }
+    fn set_config_value(_p: str, _k: str, _v: str, _c: Option<str>) fails { ns.core.error.CliError } {}
 }
 
 priv layer LifecycleHookMock(state: std.sync.Shared<std.sync.Mutex<LifecycleLog>>): ns.core.ports.HookRunner {
@@ -137,6 +153,7 @@ test "Tier 1 PlatformDriver.WithHooks fires platformAdd, cleanApp, and honors be
     defer std.sync.Shared.release_mutex(move log)
 
     provide {
+        LifecycleConfigLoader("platforms", log),
         LifecycleHookMock(log),
         RecordingDriver(log),
         ns.platforms.driver.PlatformDriver.WithHooks,
@@ -165,6 +182,27 @@ test "Tier 1 PlatformDriver.WithHooks fires platformAdd, cleanApp, and honors be
         "hook:after-cleanApp@/proj",
         "hook:before-shouldPrepare@/proj",
     ]
+
+    // Q1.3 regression: custom build_path + config_override honored when before-shouldPrepare returns skip: true!
+    let custom_log = std.sync.Shared.new_mutex(LifecycleLog {})
+    defer std.sync.Shared.release_mutex(move custom_log)
+    custom_log.with_mutex { mut s =>
+        s.directives.insert("before-shouldPrepare", ns.core.ports.HookDirective { skip: true })
+    }
+    provide {
+        LifecycleConfigLoader("custom-platforms", custom_log),
+        LifecycleHookMock(custom_log),
+        RecordingDriver(custom_log),
+        ns.platforms.driver.PlatformDriver.WithHooks,
+    } {
+        let skipped_custom = ns.core.ports.PlatformDriver.prepare(ns.core.ports.PrepareRequest {
+            project_dir: "/proj",
+            platform: .Ios,
+            config_override: .Some("nativescript.custom.ts"),
+        })?
+        assert ns.fs.normalize_slashes(skipped_custom) == "/proj/custom-platforms/ios"
+    }
+    assert custom_log.with_mutex { mut s => s.last_config_override.clone() } == .Some("nativescript.custom.ts")
 }
 
 test "Tier 1 Bundler.WithHooks fires prepareJSApp hooks, merges extra_env/extra_args, and blocks dangerous env overrides" {
@@ -319,31 +357,41 @@ test "Tier 1 ScaffoldService.WithHooks fires after-createProject using the newly
     assert payloads[0].contains("\"my-app\"")
 }
 
-test "Tier 1 run_session merges extra_watch_patterns positive roots and negative excludes" {
+test "Tier 1 run_session merges extra_watch_patterns positive roots and rejects escaped paths" {
     provide { std.sys.Fs = std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/p/src")?
         std.sys.Fs.make_dir_all("/p/generated")?
-        std.sys.Fs.make_dir_all("/p/node_modules/local-kit/dist")?
+        std.sys.Fs.make_dir_all("/p/node_modules/local-kit/dist/node_modules/nested")?
         std.sys.Fs.make_dir_all("/shared-lib")?
         std.sys.write_text("/p/src/main.ts", "v1")?
         std.sys.write_text("/p/generated/noise.ts", "ignore-me")?
         std.sys.write_text("/p/node_modules/local-kit/dist/index.js", "kit-v1")?
+        std.sys.write_text("/p/node_modules/local-kit/dist/node_modules/nested/skip.js", "nested-nm")?
         std.sys.write_text("/shared-lib/util.ts", "util-v1")?
 
         let snap1 = ns.platforms.run_session.snapshot_tree_with_patterns(
             "/p",
             ns.platforms.run_session.default_ignore_dirs(),
-            ["node_modules/local-kit/dist/**", "/shared-lib/**", "!generated/**"],
+            ["node_modules/local-kit/dist/**", "/shared-lib/**", "../shared-lib/**", "!generated/**"],
         )
         assert snap1.entries.contains("src/main.ts")
         assert !snap1.entries.contains("generated/noise.ts")
+        // M6.8: absolute and `..` traversal extraWatchPatterns MUST be rejected, and nested node_modules ignored!
+        let saw_escaped = false
+        let saw_nested_nm = false
+        snap1.entries.for_each { k, _v =>
+            if k.ends_with("util.ts") { saw_escaped = true }
+            if k.ends_with("skip.js") { saw_nested_nm = true }
+        }
+        assert !saw_escaped
+        assert !saw_nested_nm
 
-        // Mutate file inside extra-watched node_modules/local-kit/dist -> diff MUST detect it!
+        // Mutate file inside contained extra-watched node_modules/local-kit/dist -> diff MUST detect it!
         std.sys.write_text("/p/node_modules/local-kit/dist/index.js", "kit-v2-updated")?
         let snap2 = ns.platforms.run_session.snapshot_tree_with_patterns(
             "/p",
             ns.platforms.run_session.default_ignore_dirs(),
-            ["node_modules/local-kit/dist/**", "/shared-lib/**", "!generated/**"],
+            ["node_modules/local-kit/dist/**", "/shared-lib/**", "../shared-lib/**", "!generated/**"],
         )
         let diff = ns.platforms.run_session.diff_snapshots(snap1, snap2, Map.new())
         assert diff.len() == 1

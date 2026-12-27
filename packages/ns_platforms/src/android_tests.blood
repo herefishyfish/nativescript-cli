@@ -421,6 +421,7 @@ test "platform_driver_with_hooks_ordering_forwarding_and_secret_redaction" {
     defer std.sync.Shared.release_mutex(move log)
 
     provide {
+        MockConfigLoader(ns.core.config.NativeScriptConfig {}),
         MockHookRunner(log),
         RecordingInnerDriver(log),
         ns.platforms.driver.PlatformDriver.WithHooks,

@@ -214,11 +214,74 @@ priv fn resolve_config_path(
     .None
 }
 
+/// Returns `true` when `program` resolves to a Windows batch script (`.cmd` or `.bat`),
+/// trimming trailing spaces/dots that Windows path normalization strips.
+pub fn is_windows_batch_program(program: str) -> bool {
+    let trimmed = program.trim()
+    while !trimmed.is_empty() && (trimmed.ends_with(".") || trimmed.ends_with(" ")) {
+        let v: view str = trimmed[0..(trimmed.len() - 1u64)]
+        trimmed = v.to_owned()
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    lower.ends_with(".cmd") || lower.ends_with(".bat")
+}
+
+/// Rejects `cmd.exe` shell metacharacters (`&`, `|`, `;`, `%`, `!`, `^`, `<`, `>`, `\r`, `\n`)
+/// in arguments passed to a Windows `.cmd`/`.bat` bundler shim.
+pub fn validate_windows_cmd_args(
+    program: str,
+    args: Vec<str>,
+    is_windows: bool,
+) fails { ns.core.error.CliError } {
+    if !is_windows || !is_windows_batch_program(program) {
+        return
+    }
+    for arg in args {
+        for i in 0..arg.len() {
+            let b = arg.byte(i)
+            let bad = b == '&'
+                || b == '|'
+                || b == ';'
+                || b == '%'
+                || b == '!'
+                || b == '^'
+                || b == '<'
+                || b == '>'
+                || b == '\r'
+                || b == '\n'
+            if bad {
+                fail ns.core.error.CliError.new(
+                    .Usage,
+                    "NS_BUNDLER_UNSAFE_ARG",
+                    "Refused bundler argument containing cmd.exe metacharacter for Windows batch program '$program'",
+                )
+            }
+        }
+    }
+}
+
 priv fn build_common_bundler_env(
     req: ns.core.ports.BundleRequest,
     bundler_env_json: str,
 ) -> Map<str, str> needs { std.sys.Env } {
     let env: Map<str, str> = Map.new()
+
+    // Forward validated user/hook env vars into `ProcessSpec.env` for ALL bundlers
+    // (Webpack, Rspack, Vite, Custom), filtering out any unsafe keys or NUL values.
+    let env_keys: Vec<str> = []
+    req.env_vars.for_each { k, _v => env_keys.push(k.clone()) }
+    env_keys.sort()
+    for k in env_keys {
+        if (try ns.core.ports.HookDirective.validate_env_key(k)).is_ok() {
+            if req.env_vars.get_view(k) is .Some(v) {
+                let val = v.to_owned()
+                if (try ns.core.ports.HookDirective.validate_no_nul("extraEnv", val)).is_ok() {
+                    env.insert(k.clone(), move val)
+                }
+            }
+        }
+    }
+
     env.insert("NATIVESCRIPT_BUNDLER_ENV", bundler_env_json.clone())
     env.insert("NATIVESCRIPT_CONFIG_ENV", bundler_env_json.clone())
 
@@ -495,6 +558,7 @@ pub fn compile_bundle_with_cfg(
     }
 
     let plan = build_bundler_plan(req, cfg)?
+    validate_windows_cmd_args(plan.spec.program, plan.spec.args, std.os.target() is .Windows)?
     let code = ns.core.ports.ProcessRunner.run_streaming(plan.spec)?
     if code != 0 {
         let elapsed = ns.fs.now_ms() - start_ms
@@ -529,6 +593,63 @@ pub fn compile_bundle_with_cfg(
     }
 }
 
+priv fn compile_bundler_live(
+    req: ns.core.ports.BundleRequest,
+) -> ns.core.ports.BundleResult needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Random,
+    ns.core.ports.ProcessRunner,
+    ns.core.ports.ConfigLoader,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        req.project_dir,
+        ns.core.config.ConfigEnv {
+            command: .Some("prepare"),
+            platform: .Some(req.platform.canonical_name()),
+            release: req.release,
+            is_test: req.unit_testing,
+            env: req.env_vars.clone(),
+            project_dir: req.project_dir.clone(),
+        },
+        req.config_override,
+    )?
+    compile_bundle_with_cfg(req, cfg, .None)?
+}
+
+priv layer BundlerLiveCompile: ns.core.ports.Bundler
+    needs {
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Net,
+        std.sys.Clock,
+        std.sys.Random,
+        ns.core.ports.ProcessRunner,
+        ns.core.ports.ConfigLoader,
+        ns.core.progress.ProgressSink,
+    }
+{
+    fn detect_bundler(
+        project_dir: str,
+        cfg: ns.core.config.NativeScriptConfig,
+    ) -> ns.core.model.BundlerKind fails { ns.core.error.CliError } {
+        detect_project_bundler(project_dir, cfg)
+    }
+
+    fn compile(req: ns.core.ports.BundleRequest) -> ns.core.ports.BundleResult fails { ns.core.error.CliError } {
+        compile_bundler_live(req)?
+    }
+
+    fn start_watch_session(
+        _req: ns.core.ports.WatchSessionRequest,
+    ) -> ns.core.ports.WatchSessionReport fails { ns.core.error.CliError } {
+        ns.core.ports.WatchSessionReport {}
+    }
+}
+
 pub layer Bundler.Live: ns.core.ports.Bundler
     needs {
         std.sys.Fs,
@@ -551,32 +672,20 @@ pub layer Bundler.Live: ns.core.ports.Bundler
     }
 
     fn compile(req: ns.core.ports.BundleRequest) -> ns.core.ports.BundleResult fails { ns.core.error.CliError } {
-        let cfg = ns.core.ports.ConfigLoader.load_project_config(
-            req.project_dir,
-            ns.core.config.ConfigEnv {
-                command: .Some("prepare"),
-                platform: .Some(req.platform.canonical_name()),
-                release: req.release,
-                is_test: req.unit_testing,
-                env: req.env_vars.clone(),
-                project_dir: req.project_dir.clone(),
-            },
-            .None,
-        )?
-        compile_bundle_with_cfg(req, cfg, .None)?
+        compile_bundler_live(req)?
     }
 
     fn start_watch_session(
         req: ns.core.ports.WatchSessionRequest,
     ) -> ns.core.ports.WatchSessionReport fails { ns.core.error.CliError } {
-        provide { std.sys.Signals.Live } {
+        provide { std.sys.Signals.Live, BundlerLiveCompile, Bundler.WithHooks } {
             ns.platforms.run_session.run_watch_loop(req)?
         }
     }
 }
 
 /// Idiomatic Blood `..` forwarding decorator firing `before-prepareJSApp` / `after-prepareJSApp`
-/// around `compile`, safely merging returned `extra_env` and `extra_args` into `BundleRequest`.
+/// around `compile`, safely validating and merging returned `extra_env` and `extra_args` into `BundleRequest`.
 pub layer Bundler.WithHooks: ns.core.ports.Bundler
     needs {
         ns.core.ports.Bundler,
@@ -590,20 +699,17 @@ pub layer Bundler.WithHooks: ns.core.ports.Bundler
             "before-prepareJSApp",
             before_json,
         )?
+        ns.core.ports.HookDirective.validate(directive)?
         let next_req = req.clone()
         let env_keys: Vec<str> = []
         directive.extra_env.for_each { k, _v => env_keys.push(k.clone()) }
         env_keys.sort()
         for k in env_keys {
-            ns.core.ports.HookDirective.validate_env_key(k)?
             if directive.extra_env.get_view(k) is .Some(v) {
-                let val = v.to_owned()
-                ns.core.ports.HookDirective.validate_no_nul("extraEnv", val)?
-                next_req.env_vars.insert(k.clone(), move val)
+                next_req.env_vars.insert(k.clone(), v.to_owned())
             }
         }
         for arg in directive.extra_args {
-            ns.core.ports.HookDirective.validate_no_nul("extraArgs", arg)?
             next_req.extra_args.push(arg.clone())
         }
         let res = ns.core.ports.Bundler.compile(next_req)?

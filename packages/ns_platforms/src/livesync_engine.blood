@@ -7,6 +7,20 @@ pub fn format_devtools_url(bound_port: u16) -> str {
     "devtools://devtools/bundled/inspector.html?ws=127.0.0.1:$bound_port"
 }
 
+priv fn livesync_platform_file(
+    project_dir: str,
+    build_path: str,
+    platform: ns.core.model.PlatformKind,
+    filename: str,
+) -> str fails { ns.core.error.CliError } {
+    let plat_dir = ns.platforms.driver.resolve_platform_dir(
+        project_dir,
+        build_path,
+        platform.canonical_name(),
+    )?
+    ns.fs.join_path(plat_dir, filename)
+}
+
 /// Resolves the LiveSync compiled-output hash manifest path (`.nshashes.livesync`)
 /// inside the prepared platform directory.
 pub fn livesync_hashes_path(
@@ -14,12 +28,7 @@ pub fn livesync_hashes_path(
     build_path: str,
     platform: ns.core.model.PlatformKind,
 ) -> str fails { ns.core.error.CliError } {
-    let plat_dir = ns.platforms.driver.resolve_platform_dir(
-        project_dir,
-        build_path,
-        platform.canonical_name(),
-    )?
-    ns.fs.join_path(plat_dir, ".nshashes.livesync")
+    livesync_platform_file(project_dir, build_path, platform, ".nshashes.livesync")?
 }
 
 priv fn livesync_src_hashes_path(
@@ -27,12 +36,7 @@ priv fn livesync_src_hashes_path(
     build_path: str,
     platform: ns.core.model.PlatformKind,
 ) -> str fails { ns.core.error.CliError } {
-    let plat_dir = ns.platforms.driver.resolve_platform_dir(
-        project_dir,
-        build_path,
-        platform.canonical_name(),
-    )?
-    ns.fs.join_path(plat_dir, ".nshashes.livesync.src")
+    livesync_platform_file(project_dir, build_path, platform, ".nshashes.livesync.src")?
 }
 
 /// Active localhost-only TCP debug proxy listener (`127.0.0.1:<local_port>` -> `127.0.0.1:<target_port>`).
@@ -109,32 +113,43 @@ pub fn forward_debug_pair(
     (c2u, u2c)
 }
 
-/// Accepts one incoming TCP client on `listener`, connects to `127.0.0.1:<target_port>`,
-/// forwards bytes bidirectionally, and returns `(client_to_upstream_bytes, upstream_to_client_bytes)`.
-pub fn forward_debug_once(
+priv fn accept_and_connect_target(
     listener: std.os.Fd,
     target_port: u16,
-) -> (u64, u64) needs { std.sys.Net } fails { ns.core.error.CliError } {
+    role_label: str,
+) -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { ns.core.error.CliError } {
     let client = try {
         std.sys.Net.accept(listener)?
     } catch {
         std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
             .DeviceActionFailed,
             "NS_DEBUG_PROXY_ACCEPT",
-            "Failed to accept DevTools proxy client: ${ns.fs.io_kind_label(kind)}",
+            "Failed to accept $role_label client: ${ns.fs.io_kind_label(kind)}",
         )
     }
-    defer std.sys.Net.close_quiet(move client)
-
     let upstream = try {
         std.sys.Net.connect(std.sys.SocketAddr.localhost(target_port), .None)?
     } catch {
-        std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
-            .DeviceActionFailed,
-            "NS_DEBUG_PROXY_CONNECT",
-            "Failed to connect DevTools proxy to target 127.0.0.1:$target_port: ${ns.fs.io_kind_label(kind)}",
-        )
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move client)
+            fail ns.core.error.CliError.new(
+                .DeviceActionFailed,
+                "NS_DEBUG_PROXY_CONNECT",
+                "Failed to connect $role_label to target 127.0.0.1:$target_port: ${ns.fs.io_kind_label(kind)}",
+            )
+        }
     }
+    (move client, move upstream)
+}
+
+/// Accepts one incoming TCP client on `listener`, connects to `127.0.0.1:<target_port>`,
+/// forwards bytes bidirectionally, and returns `(client_to_upstream_bytes, upstream_to_client_bytes)`.
+pub fn forward_debug_once(
+    listener: std.os.Fd,
+    target_port: u16,
+) -> (u64, u64) needs { std.sys.Net } fails { ns.core.error.CliError } {
+    let (client, upstream) = accept_and_connect_target(listener, target_port, "DevTools proxy")?
+    defer std.sys.Net.close_quiet(move client)
     defer std.sys.Net.close_quiet(move upstream)
 
     let initial = std.bytes.Bytes.new()
@@ -177,26 +192,8 @@ pub fn serve_devtools_relay_once(
     target_port: u16,
     apple_inspector_mode: bool,
 ) -> (u64, u64) needs { std.sys.Net } fails { ns.core.error.CliError } {
-    let client = try {
-        std.sys.Net.accept(listener)?
-    } catch {
-        std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
-            .DeviceActionFailed,
-            "NS_DEBUG_PROXY_ACCEPT",
-            "Failed to accept DevTools relay client: ${ns.fs.io_kind_label(kind)}",
-        )
-    }
+    let (client, upstream) = accept_and_connect_target(listener, target_port, "DevTools relay")?
     defer std.sys.Net.close_quiet(move client)
-
-    let upstream = try {
-        std.sys.Net.connect(std.sys.SocketAddr.localhost(target_port), .None)?
-    } catch {
-        std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
-            .DeviceActionFailed,
-            "NS_DEBUG_PROXY_CONNECT",
-            "Failed to connect DevTools relay to target 127.0.0.1:$target_port: ${ns.fs.io_kind_label(kind)}",
-        )
-    }
     defer std.sys.Net.close_quiet(move upstream)
 
     let counts = ns.platforms.devtools_proxy.relay_devtools_connection(client, upstream, apple_inspector_mode)?
@@ -247,6 +244,19 @@ priv fn resolve_device_info(
     .None
 }
 
+priv fn require_device_info(
+    req: ns.core.ports.LiveSyncRequest,
+) -> ns.core.ports.DeviceInfo needs { ns.core.ports.DeviceBridge } fails { ns.core.error.CliError } {
+    let .Some(dev) = resolve_device_info(req)? else {
+        fail ns.core.error.CliError.new(
+            .DeviceNotFound,
+            "NS_NO_DEVICE",
+            "No connected ${req.platform.canonical_name()} device found for LiveSync.",
+        ).with_hint("Connect a device, start an emulator/simulator, or pass --device <id>.")
+    }
+    dev
+}
+
 priv fn read_manifest_or_empty(path: str) -> (bool, ns.core.hashes.HashManifest) needs { std.sys.Fs } {
     match ns.fs.read_text_opt(path) {
         .Some(raw) => (true, (try ns.core.hashes.decode_nshashes(raw)).ok() ?? ns.core.hashes.HashManifest {})
@@ -289,17 +299,13 @@ priv fn build_watch_session_request(
     } else {
         req.app_id.trim()
     }
-    let dev_opt = resolve_device_info(req)?
-    let (device_id, is_emulator) = match dev_opt {
-        .Some(d) => (d.id, d.is_emulator)
-        .None => ("", false)
-    }
+    let dev = require_device_info(req)?
     ns.core.ports.WatchSessionRequest {
         project_dir: req.project_dir.clone(),
         platform: req.platform.clone(),
         bundler,
-        device_id,
-        is_emulator,
+        device_id: dev.id,
+        is_emulator: dev.is_emulator,
         app_id: effective_app_id,
         output_dir: out_dir,
         config_path: cfg.bundler_config_path.clone(),
@@ -443,13 +449,7 @@ priv fn sync_once_impl(
 
     match req.platform {
         .Android => {
-            let .Some(dev) = resolve_device_info(req)? else {
-                fail ns.core.error.CliError.new(
-                    .DeviceNotFound,
-                    "NS_NO_DEVICE",
-                    "No connected Android device found for LiveSync.",
-                ).with_hint("Connect a device, start an emulator, or pass --device <id>.")
-            }
+            let dev = require_device_info(req)?
             let ls_port = parse_livesync_port(req.env_vars)
             let _ = ns.platforms.run_session.sync_changes_to_android(
                 dev.id,
@@ -467,15 +467,14 @@ priv fn sync_once_impl(
             })
         }
         .Ios | .VisionOs | .Tvos => {
-            if resolve_device_info(req)? is .Some(dev) {
-                let _ = ns.platforms.run_session.sync_changes_to_apple_sim(
-                    dev.id,
-                    effective_app_id,
-                    bundle_res.output_dir,
-                    changes,
-                )?
-                restarts = 1u64
-            }
+            let dev = require_device_info(req)?
+            let _ = ns.platforms.run_session.sync_changes_to_apple_sim(
+                dev.id,
+                effective_app_id,
+                bundle_res.output_dir,
+                changes,
+            )?
+            restarts = 1u64
             ns.core.progress.ProgressSink.emit(.Percent { stage: "livesync", current: total_ops, total: total_ops })
         }
         .Custom(_) => {

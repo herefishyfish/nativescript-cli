@@ -148,6 +148,9 @@ priv fn is_excluded_rel(rel_path: str, excludes: Vec<str>) -> bool {
     false
 }
 
+priv const MAX_WATCH_DEPTH: u64 = 32u64
+priv const MAX_WATCH_FILES: u64 = 50_000u64
+
 priv fn walk_tree_into(
     root: str,
     key_prefix: str,
@@ -155,6 +158,9 @@ priv fn walk_tree_into(
     excludes: Vec<str>,
     mut entries: Map<str, FileFingerprint>,
 ) needs { std.sys.Fs } {
+    if entries.len() >= MAX_WATCH_FILES {
+        return
+    }
     if ns.fs.is_file(root) {
         if (try std.sys.Fs.stat(root)).ok() is .Some(st) {
             let key = ns.fs.normalize_slashes(if key_prefix.is_empty() { ns.fs.file_basename(root) } else { key_prefix.clone() })
@@ -167,12 +173,19 @@ priv fn walk_tree_into(
     if !ns.fs.is_dir(root) {
         return
     }
-    let stack: Vec<(str, str)> = [(root.clone(), key_prefix.clone())]
+    let stack: Vec<(str, str, u64)> = [(root.clone(), key_prefix.clone(), 0u64)]
     while (try stack.pop()).ok() is .Some(frame) {
+        if entries.len() >= MAX_WATCH_FILES {
+            return
+        }
         let cur_dir = frame.0
         let rel_dir = frame.1
+        let depth = frame.2
         let items = (try std.sys.Fs.list(cur_dir)).ok() ?? []
         for entry in items {
+            if entries.len() >= MAX_WATCH_FILES {
+                return
+            }
             let full = ns.fs.join_path(cur_dir, entry.name)
             let rel = if rel_dir.is_empty() {
                 entry.name.clone()
@@ -184,8 +197,8 @@ priv fn walk_tree_into(
                 continue
             }
             if entry.kind is .Dir {
-                if !is_ignored_dir(entry.name, ignore_dirs) {
-                    stack.push((full, norm_rel))
+                if !is_ignored_dir(entry.name, ignore_dirs) && depth < MAX_WATCH_DEPTH {
+                    stack.push((full, norm_rel, depth + 1u64))
                 }
             } else if entry.kind is .File {
                 if (try std.sys.Fs.stat(full)).ok() is .Some(st) {
@@ -207,8 +220,8 @@ pub fn snapshot_tree(root: str, ignore_dirs: Vec<str>) -> TreeSnapshot needs { s
 }
 
 /// Snapshots `project_dir` merged with any `extra_watch_patterns` returned by `before-watchPatterns` hooks.
-/// Supports both positive watch paths/globs (including paths inside default-ignored dirs or sibling dirs)
-/// and `!`-prefixed exclusion patterns.
+/// Enforces `ns.fs.resolve_contained_descendant(project_dir, ...)` on positive watch patterns (rejecting
+/// absolute paths and `..` traversal), caps depth/file count, and ignores `node_modules`/`.git`/`platforms` by default.
 pub fn snapshot_tree_with_patterns(
     project_dir: str,
     ignore_dirs: Vec<str>,
@@ -237,10 +250,8 @@ pub fn snapshot_tree_with_patterns(
         if base.is_empty() || base == "." {
             continue
         }
-        let resolved = if std.path.is_abs_in(std.path.host_flavor(), base) {
-            base.clone()
-        } else {
-            ns.fs.join_path(project_dir, base)
+        let .Some(resolved) = (try ns.fs.resolve_contained_descendant(project_dir, base)).ok() else {
+            continue
         }
         let norm_key = ns.fs.normalize_slashes(resolved)
         if !seen_extra.contains(norm_key) {
@@ -251,9 +262,12 @@ pub fn snapshot_tree_with_patterns(
 
     let entries: Map<str, FileFingerprint> = Map.new()
     walk_tree_into(project_dir, "", ignore_dirs, excludes, mut entries)
-    let extra_ignore: Vec<str> = [".git"]
+    let extra_ignore: Vec<str> = ["node_modules", ".git", "platforms"]
     let idx: u64 = 0u64
     for extra_root in extra_paths {
+        if entries.len() >= MAX_WATCH_FILES {
+            break
+        }
         let prefix = "__watch_extra_${idx}__"
         walk_tree_into(extra_root, prefix, extra_ignore, excludes, mut entries)
         idx += 1u64
@@ -311,12 +325,109 @@ pub fn diff_snapshots(
     changes
 }
 
-/// Atomically writes `app/src/debug/AndroidManifest.xml` allowing cleartext HTTP traffic for Vite HMR debug builds.
+priv fn find_tag_close(xml: str, start: u64) -> Option<u64> {
+    let i = start
+    let in_quote: u8 = 0u8
+    while i < xml.len() {
+        let b = xml.byte(i)
+        if in_quote != 0u8 {
+            if b == in_quote {
+                in_quote = 0u8
+            }
+        } else if b == '"' || b == '\'' {
+            in_quote = b
+        } else if b == '>' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn insert_before_index(s: str, idx: u64, insertion: str) -> str {
+    let before_v: view str = s[0..idx]
+    let after_v: view str = s[idx..s.len()]
+    "${before_v.to_owned()}$insertion${after_v.to_owned()}"
+}
+
+priv fn merge_cleartext_into_application_tag(app_tag: str) -> str {
+    let out = app_tag.clone()
+    if out.contains("android:usesCleartextTraffic=\"false\"") {
+        out = out.replace("android:usesCleartextTraffic=\"false\"", "android:usesCleartextTraffic=\"true\"")
+    } else if out.contains("android:usesCleartextTraffic='false'") {
+        out = out.replace("android:usesCleartextTraffic='false'", "android:usesCleartextTraffic=\"true\"")
+    } else if !out.contains("android:usesCleartextTraffic=") {
+        let ins_pos = if out.ends_with("/>") { out.len() - 2u64 } else { out.len() - 1u64 }
+        out = insert_before_index(out, ins_pos, " android:usesCleartextTraffic=\"true\"")
+    }
+    if (try out.find("tools:replace=\"")).ok() is .Some(tr_pos) {
+        let val_start = tr_pos + 15u64
+        let rest_v: view str = out[val_start..out.len()]
+        let rest = rest_v.to_owned()
+        if (try rest.find("\"")).ok() is .Some(rel_end) {
+            let val_v: view str = rest[0..rel_end]
+            let val_str = val_v.to_owned()
+            if !val_str.contains("android:usesCleartextTraffic") {
+                let sep = if val_str.trim().is_empty() { "" } else { "," }
+                out = insert_before_index(out, val_start + rel_end, "${sep}android:usesCleartextTraffic")
+            }
+        }
+    } else if !out.contains("tools:replace=") {
+        let ins_pos = if out.ends_with("/>") { out.len() - 2u64 } else { out.len() - 1u64 }
+        out = insert_before_index(out, ins_pos, " tools:replace=\"android:usesCleartextTraffic\"")
+    }
+    out
+}
+
+priv fn merge_android_cleartext_manifest(existing: str) -> str {
+    let default_xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"\n    xmlns:tools=\"http://schemas.android.com/tools\">\n    <application\n        android:usesCleartextTraffic=\"true\"\n        tools:replace=\"android:usesCleartextTraffic\" />\n</manifest>\n"
+    let .Some(man_start) = (try existing.find("<manifest")).ok() else {
+        return default_xml
+    }
+    let .Some(man_close) = find_tag_close(existing, man_start) else {
+        return default_xml
+    }
+    let xml = existing.clone()
+    let man_tag_v: view str = xml[man_start..(man_close + 1u64)]
+    let man_tag = man_tag_v.to_owned()
+    let ns_add = ""
+    if !man_tag.contains("xmlns:android=") {
+        ns_add = "$ns_add xmlns:android=\"http://schemas.android.com/apk/res/android\""
+    }
+    if !man_tag.contains("xmlns:tools=") {
+        ns_add = "$ns_add xmlns:tools=\"http://schemas.android.com/tools\""
+    }
+    if !ns_add.is_empty() {
+        xml = insert_before_index(xml, man_close, ns_add)
+    }
+
+    if (try xml.find("<application")).ok() is .Some(app_start) {
+        if find_tag_close(xml, app_start) is .Some(app_close) {
+            let before_v: view str = xml[0..app_start]
+            let tag_v: view str = xml[app_start..(app_close + 1u64)]
+            let after_v: view str = xml[(app_close + 1u64)..xml.len()]
+            let merged_tag = merge_cleartext_into_application_tag(tag_v.to_owned())
+            return "${before_v.to_owned()}$merged_tag${after_v.to_owned()}"
+        }
+    }
+
+    let app_block = "    <application\n        android:usesCleartextTraffic=\"true\"\n        tools:replace=\"android:usesCleartextTraffic\" />\n"
+    if (try xml.find("</manifest>")).ok() is .Some(end_pos) {
+        return insert_before_index(xml, end_pos, app_block)
+    }
+    default_xml
+}
+
+/// Atomically writes or merges `app/src/debug/AndroidManifest.xml` allowing cleartext HTTP traffic
+/// for Vite HMR debug builds while preserving any existing user debug manifest entries.
 pub fn write_android_cleartext_debug_manifest(
     platform_dir: str,
 ) -> str needs { std.sys.Fs } fails { ns.core.error.CliError } {
     let manifest_path = ns.fs.join_path(platform_dir, "app/src/debug/AndroidManifest.xml")
-    let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"\n    xmlns:tools=\"http://schemas.android.com/tools\">\n    <application\n        android:usesCleartextTraffic=\"true\"\n        tools:replace=\"android:usesCleartextTraffic\" />\n</manifest>\n"
+    let xml = match ns.fs.read_text_opt(manifest_path) {
+        .Some(existing) if !existing.trim().is_empty() => merge_android_cleartext_manifest(existing)
+        _ => merge_android_cleartext_manifest("")
+    }
     ns.fs.write_text_atomic(manifest_path, xml)?
     manifest_path
 }
@@ -453,7 +564,16 @@ pub fn sync_changes_to_apple_sim(
 }
 
 priv fn build_hook_json(req: ns.core.ports.WatchSessionRequest, files_count: u64) -> str {
-    "{\"projectDir\":${std.json.encode(req.project_dir)},\"platform\":${std.json.encode(req.platform.canonical_name())},\"deviceId\":${std.json.encode(req.device_id)},\"appId\":${std.json.encode(req.app_id)},\"hmr\":${req.hmr},\"files\":$files_count}"
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("projectDir", req.project_dir)
+    w.field_str("platform", req.platform.canonical_name())
+    w.field_str("deviceId", req.device_id)
+    w.field_str("appId", req.app_id)
+    w.field_bool("hmr", req.hmr)
+    w.field_u64("files", files_count)
+    w.end_object()
+    w.finish()
 }
 
 priv fn sync_platform_changes(
@@ -470,22 +590,25 @@ priv fn sync_platform_changes(
     }
 }
 
+priv enum WatchCycleOutcome {
+    Skipped
+    NoOutputChanges { updated_out: TreeSnapshot }
+    Synced { pushed: u64, updated_out: TreeSnapshot }
+}
+
 priv fn execute_watch_sync_cycle(
     req: ns.core.ports.WatchSessionRequest,
-    cfg: ns.core.config.NativeScriptConfig,
     src_changes: Vec<SyncChange>,
     out_changes: Vec<SyncChange>,
     prev_out: TreeSnapshot,
     own_writes: Map<str, i64>,
-) -> (u64, TreeSnapshot) needs {
+) -> WatchCycleOutcome needs {
     std.sys.Fs,
-    std.sys.Env,
     std.sys.Net,
-    std.sys.Clock,
     std.sys.Random,
+    ns.core.ports.Bundler,
     ns.core.ports.ProcessRunner,
     ns.core.ports.HookRunner,
-    ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
     let check_payload = build_hook_json(req, src_changes.len() + out_changes.len())
     let check_dir = ns.core.ports.HookRunner.run_hook_with_result(
@@ -493,58 +616,56 @@ priv fn execute_watch_sync_cycle(
         "before-checkForChanges",
         check_payload,
     )?
+    ns.core.ports.HookDirective.validate(check_dir)?
     if check_dir.skip {
-        return (0u64, prev_out.clone())
+        return .Skipped
     }
 
     let final_out_snap = snapshot_tree(req.output_dir, [])
-    let to_sync: Vec<SyncChange> = if !out_changes.is_empty() {
-        out_changes
-    } else if !src_changes.is_empty() {
-        // Recompile when sources changed and push ONLY compiled artifacts from `req.output_dir`.
-        let _ = ns.platforms.bundler.compile_bundle_with_cfg(
-            ns.core.ports.BundleRequest {
-                project_dir: req.project_dir.clone(),
-                platform: req.platform.clone(),
-                bundler: req.bundler.clone(),
-                config_path: req.config_path.clone(),
-                release: false,
-                watch: true,
-                hmr: req.hmr,
-                env_vars: req.env_vars.clone(),
-            },
-            cfg,
-            .Some(req.output_dir.clone()),
-        )?
+    let to_sync: Vec<SyncChange> = if !src_changes.is_empty() {
+        // Recompile FIRST whenever sources changed (even if out_changes was also non-empty),
+        // routing through `Bundler.compile` so `Bundler.WithHooks` runs consistently.
+        let _ = ns.core.ports.Bundler.compile(ns.core.ports.BundleRequest {
+            project_dir: req.project_dir.clone(),
+            platform: req.platform.clone(),
+            bundler: req.bundler.clone(),
+            config_path: req.config_path.clone(),
+            config_override: req.config_override.clone(),
+            release: false,
+            watch: true,
+            hmr: req.hmr,
+            env_vars: req.env_vars.clone(),
+        })?
         final_out_snap = snapshot_tree(req.output_dir, [])
         diff_snapshots(prev_out, final_out_snap, own_writes)
+    } else if !out_changes.is_empty() {
+        out_changes
     } else {
         []
     }
 
     if to_sync.is_empty() {
-        return (0u64, final_out_snap)
+        return .NoOutputChanges { updated_out: final_out_snap }
     }
 
     let sync_payload = build_hook_json(req, to_sync.len())
     ns.core.ports.HookRunner.run_hook(req.project_dir, "before-liveSync", sync_payload)?
     let pushed = sync_platform_changes(req, to_sync)?
     ns.core.ports.HookRunner.run_hook(req.project_dir, "after-liveSync", sync_payload)?
-    (pushed, final_out_snap)
+    .Synced { pushed, updated_out: final_out_snap }
 }
 
 priv fn run_watch_loop_inner(
     req: ns.core.ports.WatchSessionRequest,
-    cfg: ns.core.config.NativeScriptConfig,
     extra_watch_patterns: Vec<str>,
     mut report: ns.core.ports.WatchSessionReport,
 ) needs {
     std.sys.Fs,
-    std.sys.Env,
     std.sys.Net,
     std.sys.Clock,
     std.sys.Random,
     std.sys.Signals,
+    ns.core.ports.Bundler,
     ns.core.ports.ProcessRunner,
     ns.core.ports.HookRunner,
     ns.core.progress.ProgressSink,
@@ -588,9 +709,14 @@ priv fn run_watch_loop_inner(
                 out_changes = diff_snapshots(prev_out, next_out, own_writes)
             }
 
-            let step_res = try execute_watch_sync_cycle(req, cfg, src_changes, out_changes, prev_out, own_writes)
+            let step_res = try execute_watch_sync_cycle(req, src_changes, out_changes, prev_out, own_writes)
             match step_res {
-                .Ok((pushed, updated_out)) => {
+                .Ok(.Skipped) => {}
+                .Ok(.NoOutputChanges { updated_out }) => {
+                    prev_src = next_src
+                    prev_out = updated_out
+                }
+                .Ok(.Synced { pushed, updated_out }) => {
                     report.syncs += 1u64
                     report.files_synced += pushed
                     if pushed > 0u64 {
@@ -617,21 +743,40 @@ priv fn run_watch_loop_inner(
     }
 }
 
+priv fn relative_subpath_under(root: str, candidate: str) -> Option<str> {
+    let norm_root = ns.fs.normalize_slashes(root.trim())
+    while norm_root.len() > 1u64 && norm_root.ends_with("/") {
+        let v: view str = norm_root[0..(norm_root.len() - 1u64)]
+        norm_root = v.to_owned()
+    }
+    let norm_cand = ns.fs.normalize_slashes(candidate.trim())
+    while norm_cand.len() > 1u64 && norm_cand.ends_with("/") {
+        let v: view str = norm_cand[0..(norm_cand.len() - 1u64)]
+        norm_cand = v.to_owned()
+    }
+    let prefix = if norm_root == "/" { "/" } else { "$norm_root/" }
+    if norm_cand.starts_with(prefix) && norm_cand.len() > prefix.len() {
+        let rv: view str = norm_cand[prefix.len()..norm_cand.len()]
+        return .Some(rv.to_owned())
+    }
+    .None
+}
+
 /// Runs the unified LiveSync + HMR watch loop (`--watch` and `--hmr`):
 /// - Runs upfront HMR setup (resolved platform dir for Android cleartext manifest + `adb reverse`)
-/// - Runs lifecycle hooks (`before-watch`, `before-liveSync`, `after-liveSync`)
+/// - Runs lifecycle hooks (`before-watch`, `before-watchPatterns`, `before-checkForChanges`, `before-liveSync`, `after-liveSync`)
 /// - Uses shared `SIGINT`/`SIGTERM` signal watcher
-/// - Recompiles on source edits and pushes ONLY compiled output artifacts from `req.output_dir`
+/// - Recompiles on source edits via `Bundler.compile` and pushes ONLY compiled output artifacts from `req.output_dir`
 /// - Recovers cleanly from transient compile/sync errors instead of aborting on the first failure.
 pub fn run_watch_loop(
     req: ns.core.ports.WatchSessionRequest,
 ) -> ns.core.ports.WatchSessionReport needs {
     std.sys.Fs,
-    std.sys.Env,
     std.sys.Net,
     std.sys.Clock,
     std.sys.Random,
     std.sys.Signals,
+    ns.core.ports.Bundler,
     ns.core.ports.ConfigLoader,
     ns.core.ports.ProcessRunner,
     ns.core.ports.HookRunner,
@@ -652,7 +797,7 @@ pub fn run_watch_loop(
             env: req.env_vars.clone(),
             project_dir: req.project_dir.clone(),
         },
-        .None,
+        req.config_override,
     )?
 
     let report = ns.core.ports.WatchSessionReport {}
@@ -667,6 +812,7 @@ pub fn run_watch_loop(
         "before-watchPatterns",
         watch_payload,
     )?
+    ns.core.ports.HookDirective.validate(patterns_directive)?
 
     ns.core.progress.ProgressSink.emit(.LogLine {
         source: "watch",
@@ -674,7 +820,16 @@ pub fn run_watch_loop(
         text: "Watching ${req.project_dir} for ${req.platform.canonical_name()} LiveSync...",
     })
 
-    run_watch_loop_inner(req, cfg, patterns_directive.extra_watch_patterns, mut report)
+    let watch_patterns = patterns_directive.extra_watch_patterns.clone()
+    if relative_subpath_under(req.project_dir, req.output_dir) is .Some(rel_out) {
+        watch_patterns.push("!$rel_out/**")
+    }
+    let build_dir = ns.fs.join_path(req.project_dir, cfg.build_path)
+    if relative_subpath_under(req.project_dir, build_dir) is .Some(rel_build) {
+        watch_patterns.push("!$rel_build/**")
+    }
+
+    run_watch_loop_inner(req, watch_patterns, mut report)
 
     let elapsed = ns.fs.now_ms() - start_ms
     ns.core.progress.ProgressSink.emit(.StageDone { stage: "watch", elapsed_ms: elapsed, ok: true })
