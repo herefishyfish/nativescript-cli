@@ -14,7 +14,9 @@ Run the POSIX installer script from a repository checkout or downloaded release 
 sh scripts/install.sh
 ```
 
-By default, `scripts/install.sh` downloads `ns-<os>-<arch>.tar.gz` and `SHA256SUMS.txt` from `NativeScript/nativescript-cli` (latest release), verifies the archive SHA-256 digest, installs `ns` atomically into `$HOME/.local/bin`, and creates `tns` and `nativescript` symlinks.
+By default, `scripts/install.sh` resolves `latest` to a concrete release tag, downloads `ns-<os>-<arch>.tar.gz` and `SHA256SUMS.txt` from that exact tag on `NativeScript/nativescript-cli`, verifies the archive SHA-256 digest, installs `ns` atomically into `$HOME/.local/bin`, and creates `tns` and `nativescript` symlinks.
+
+Prebuilt releases publish 4 targets (`windows-x86_64`, `macos-arm64`, `linux-x86_64`, and `linux-arm64`). If you run `scripts/install.sh` on `macos-x86_64` (Intel macOS), the script exits cleanly with an error listing the 4 supported targets.
 
 Supported flags and environment variables:
 
@@ -28,13 +30,13 @@ Supported flags and environment variables:
 
 ### Windows (`scripts/install.ps1`)
 
-Run the PowerShell installer on Windows (`x86_64` or `arm64`):
+Run the PowerShell installer on Windows (`windows-x86_64` is published on GitHub Releases; `install.ps1` also detects `arm64` for local or custom archives):
 
 ```powershell
 .\scripts\install.ps1 -AddToPath
 ```
 
-By default, `scripts/install.ps1` downloads `ns-windows-<arch>.zip` and `SHA256SUMS.txt`, verifies the SHA-256 digest, stages and moves `ns.exe` into `%LOCALAPPDATA%\NativeScript\bin`, and writes `tns.cmd` and `nativescript.cmd` shims. Pass `-AddToPath` to prepend the install directory to your User `PATH`.
+By default, `scripts/install.ps1` resolves `latest` to a concrete release tag, downloads `ns-windows-<arch>.zip` and `SHA256SUMS.txt` from that tag, verifies the SHA-256 digest, validates every zip entry against Zip-Slip before extraction, stages and moves `ns.exe` into `%LOCALAPPDATA%\NativeScript\bin`, and writes `tns.cmd` and `nativescript.cmd` shims. Pass `-AddToPath` to prepend the install directory to your User `PATH`.
 
 Supported parameters and environment variables:
 
@@ -56,7 +58,7 @@ Install the thin Node.js (`>= 18.0.0`) wrapper package defined in `packaging/npm
 npm install -g @nativescript/cli-blood
 ```
 
-The package registers four bin shims (`ns`, `tns`, `nativescript`, and `nsc`) pointing to `packaging/npm/bin/ns.js`. On first run, `ns.js` resolves the target release tag, downloads the matching platform archive and `SHA256SUMS.txt`, verifies the SHA-256 digest, extracts the binary atomically into a versioned per-user cache, and spawns it with inherited stdio.
+The package registers four bin shims (`ns`, `tns`, `nativescript`, and `nsc`) pointing to `packaging/npm/bin/ns.js`. On first run, `ns.js` resolves the target release tag, downloads the matching platform archive and `SHA256SUMS.txt`, verifies the SHA-256 digest, extracts the binary atomically into a versioned per-user cache, and spawns it with inherited stdio. Like `scripts/install.sh`, `ns.js` rejects `macos-x86_64` (Intel macOS) cleanly because only `windows-x86_64`, `macos-arm64`, `linux-x86_64`, and `linux-arm64` archives are published.
 
 #### Repo-scoped, tag-resolved cache layout
 
@@ -78,8 +80,10 @@ The cache path isolates repositories, tags, and targets:
 
 All three installers (`scripts/install.sh`, `scripts/install.ps1`, and `packaging/npm/bin/ns.js`) enforce the same download and verification controls:
 
+- **Tag-pinned `latest` resolution.** Before fetching any file for `latest`, all three installers resolve `https://github.com/<repo>/releases/latest` to a concrete semver tag (with a GitHub API fallback in `ns.js`) and fetch both the archive and `SHA256SUMS.txt` from `https://github.com/<repo>/releases/download/<tag>/`. Pinning the tag first eliminates the split-version race where a new release published between the two requests would cause mismatched checksums.
 - **Fail-closed SHA-256 verification.** Remote downloads always fetch `SHA256SUMS.txt`, locate the matching archive filename, validate that the digest is 64 hex characters, and abort on missing files, missing entries, or digest mismatches. Local installs verify automatically if an adjacent `SHA256SUMS.txt` exists or if `--checksums` (`-ChecksumFile`) is supplied.
-- **HTTPS-only and TLS 1.2+ enforcement.** `install.sh` passes `--proto '=https' --tlsv1.2 --max-redirs 5` to `curl` (or `--https-only --secure-protocol=TLSv1_2 --max-redirect=5` to `wget`). `install.ps1` forces `Tls12` and `Tls13` on Windows PowerShell 5.1, disables automatic redirects, and manually verifies that every redirect hop (up to 5) remains `https://`. `ns.js` enforces `minVersion: 'TLSv1.2'`, `https:` on every URL and redirect target, and at most 5 redirects.
+- **HTTPS-only and TLS 1.2+ enforcement.** `install.sh` passes `--proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs 5` to `curl`, or checks for GNU `wget` (`--https-only --secure-protocol=TLSv1_2 --max-redirect=5`) and rejects BusyBox `wget` cleanly. `install.ps1` forces `Tls12` and `Tls13` on Windows PowerShell 5.1, disables automatic redirects, and manually verifies that every redirect hop (up to 5) remains `https://`. `ns.js` enforces `minVersion: 'TLSv1.2'`, `https:` on every URL and redirect target, and at most 5 redirects.
+- **Zip-Slip archive validation on Windows.** `Expand-ZipArchiveSafe` in `scripts/install.ps1` inspects every entry in a `.zip` archive with `System.IO.Compression.ZipFile.OpenRead` before calling `Expand-Archive`, rejecting rooted paths, Windows drive prefixes, `..` traversal segments, and any entry whose resolved path escapes the extraction directory.
 - **Strict repository and version validation.** Every installer rejects repository names outside `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$` (including `.` or `..` segments) and rejects version tags outside `^(latest|v?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?)$`.
 
 ## Offline and air-gapped overrides
@@ -153,26 +157,26 @@ The compiled `ns` binary runs as a standalone executable with no external asset 
 
 `scripts/embed-assets.mjs` sorts all discovered paths lexicographically, compresses each file individually with `zlib.deflateSync(buf, { level: 9 })`, base64-encodes each payload into a `match` arm in `lookup_embedded_entry`, and computes a 12-character SHA-256 manifest digest (`EMBEDDED_ASSETS_HASH`).
 
-At the current tree, `packages/ns_fs/src/embedded_assets.blood` embeds `125` files totaling `412,459` uncompressed bytes (`EMBEDDED_ASSETS_HASH = "dbba6c193202"`). Regenerate it whenever you edit any file under the 7 asset roots:
+At the current tree, `packages/ns_fs/src/embedded_assets.blood` embeds `125` files totaling `413,639` uncompressed bytes (`EMBEDDED_ASSETS_HASH = "8620705da539"`). Regenerate it whenever you edit any file under the 7 asset roots:
 
 ```sh
 node scripts/embed-assets.mjs
 ```
 
-### Runtime asset resolution and cache materialization
+### Runtime asset resolution and atomic staged cache materialization
 
 `packages/ns_fs/src/lib.blood` exposes two resolution paths:
 
 - **Embedded-first (`read_embedded_asset_bytes` and `resolve_embedded_asset_text`).** Used for internal executable scripts (`resources/scripts/config_eval_shim.js` and `resources/scripts/hook_shim.js`). Reads from the compiled-in archive first and falls back only to an explicit `NS_CLI_ASSETS_DIR` override so untrusted files in the current working directory can never hijack internal shims.
-- **Disk-first with lazy materialization (`read_asset_bytes` and `resolve_asset_path`).** Checks `NS_CLI_ASSETS_DIR`, walks upward from `self_path()` and `PWD`, and falls back to the embedded archive. When an external tool needs a real directory on disk (such as `vendor/gradle-plugin`), `materialize_embedded_assets` inflates and writes files atomically under `<cacheRoot>/<EMBEDDED_ASSETS_HASH>/` with a `.complete` marker. `resolve_embedded_assets_cache_root` checks `LOCALAPPDATA`, `XDG_CACHE_HOME`, `HOME`, and `USERPROFILE` and fails closed with `NS_CACHE_DIR_MISSING` if none are set (never falling back to `/tmp`).
+- **Disk-first with atomic staged materialization (`read_asset_bytes` and `resolve_asset_path`).** Checks `NS_CLI_ASSETS_DIR`, walks upward from `self_path()` (never trusting `PWD` or the current working directory), and falls back to the embedded archive. When an external tool needs a real directory on disk (such as `vendor/gradle-plugin`), `materialize_embedded_assets` allocates an exclusive mode-`0700` staging directory (`<target_dir>.tmp-<pid>-<seq>`), inflates and writes all `125` files via `resolve_contained_descendant` and `write_bytes_atomic`, writes `.complete`, and atomically renames the staging directory to `<cacheRoot>/<EMBEDDED_ASSETS_HASH>/` (cleaning up on error or concurrent-writer races). `resolve_embedded_assets_cache_root` checks `LOCALAPPDATA`, `XDG_CACHE_HOME`, `HOME`, and `USERPROFILE` and fails closed with `NS_CACHE_DIR_MISSING` if none are set (never falling back to `/tmp`).
 
 ## Pinned CI and release workflows
 
-Both Blood GitHub Actions workflows pin third-party Actions by full commit SHA, pin Blood to `0.0.23`, and verify the Blood compiler archive SHA-256 over HTTPS TLS 1.2+ before extraction.
+Both Blood GitHub Actions workflows pin third-party Actions by full commit SHA, pin Blood to `0.0.23`, and verify the Blood compiler archive SHA-256 over HTTPS TLS 1.2+ (`curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs 5`) before extraction.
 
 ### Continuous integration (`.github/workflows/blood_ci.yml`)
 
-Runs on pushes to `main` and `blood*`, on pull requests, and via `workflow_dispatch` with `permissions: contents: read`.
+Runs on pushes to `main`, `blood*`, and `feat/blood*`, on pull requests, and via `workflow_dispatch` with `permissions: contents: read`.
 
 | Matrix target | Runner | Pinned Blood archive |
 |---|---|---|
@@ -184,7 +188,7 @@ Each target installs Node 22 and Blood `0.0.23`, runs `blood check`, `blood lint
 
 ### Release automation (`.github/workflows/blood_release.yml`)
 
-Runs on tag pushes matching `v*` or manual `workflow_dispatch` with an optional `tag` input.
+Runs on tag pushes matching `v*` or manual `workflow_dispatch` with an optional `tag` input. The 4-target release matrix publishes `windows-x86_64`, `macos-arm64`, `linux-x86_64`, and `linux-arm64` (`macos-x86_64` is not published and is rejected cleanly by the Unix and npm installers).
 
 | Matrix target | Runner | Published archive |
 |---|---|---|

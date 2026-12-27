@@ -22,28 +22,64 @@ export default {
 	appResourcesPath: 'App_Resources',
 	windows: {
 		runtimePackageName: '@acme/ns-windows',
+		runners: {
+			windows: 'tools/ns-windows-runner.exe',
+			'macos-arm64': 'tools/ns-windows-runner-macos-arm64',
+			linux: 'tools/ns-windows-runner-linux',
+		},
 	},
 } as NativeScriptConfig;
 ```
 
-If you omit `runtimePackageName`, `resolve_custom_runtime_package` defaults to `@nativescript/<platformName>`.
+If you omit `runtimePackageName`, `resolve_custom_runtime_package` defaults to `@nativescript/<platformName>`. The optional `<custom_platform>.runners` or `<custom_platform>.runner` field accepts either a single relative path string or a `{ <host-platform>: <path> }` host map and is resolved relative to the project root first, then inside `node_modules/<runtimePackageName>`.
 
 ### Step 2. Package runner binaries or scripts
 
-Place your runtime package at `node_modules/<runtimePackageName>` (installed by `ns platform add <platform>`). `discover_custom_runners` reads `package.json` inside that package and checks two manifest keys plus four fallback Node scripts:
+Place your runtime package at `node_modules/<runtimePackageName>` (installed by `ns platform add <platform>`). `discover_custom_runners_for_host` in `packages/ns_platforms/src/custom_platform.blood` reads `package.json` inside that package and supports either a single path string or a `{ <host-platform>: <path> }` host map on `nativescript.runners`, `nativescript.runnerBinary`, and `nativescript.buildBinary`, alongside four fallback Node scripts (`scripts/build.js`, `scripts/run.js`, `scripts/debug.js`, and `scripts/open.js`):
 
 ```json
 {
 	"name": "@acme/ns-windows",
 	"version": "1.0.0",
 	"nativescript": {
-		"buildBinary": "bin/ns-windows-build.exe",
-		"runnerBinary": "bin/ns-windows-runner.exe"
+		"buildBinary": {
+			"windows": "bin/ns-windows-build.exe",
+			"macos-arm64": "bin/ns-windows-build-macos-arm64",
+			"macos": "bin/ns-windows-build-macos",
+			"linux": "bin/ns-windows-build-linux",
+			"default": "bin/ns-windows-build"
+		},
+		"runners": {
+			"windows": "bin/ns-windows-runner.exe",
+			"macos-arm64": "bin/ns-windows-runner-macos-arm64",
+			"macos": "bin/ns-windows-runner-macos",
+			"linux": "bin/ns-windows-runner-linux",
+			"default": "bin/ns-windows-runner"
+		}
 	}
 }
 ```
 
-Every relative path in `buildBinary`, `runnerBinary`, and `scripts/*.js` is checked by `ns.fs.resolve_contained_descendant`. Absolute paths and `..` path traversal outside `node_modules/<runtimePackageName>` fail closed before execution.
+### Host map keys and cross-platform `.exe` handling
+
+Every relative path in `nativescript.config.*`, `buildBinary`, `runners`, `runnerBinary`, and `scripts/*.js` is validated first by `ns.fs.resolve_contained_descendant`. Absolute paths and `..` traversal outside the project or `node_modules/<runtimePackageName>` fail closed on every OS before any disk or extension check runs.
+
+`ns.core.model.resolve_host_runner` selects the host map entry in this order:
+
+1. Host OS and CPU architecture (`<os>-<arch>`), such as `macos-arm64`, `macos-x86_64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, and `windows-arm64` (plus aliases `darwin`, `osx`, `win32`, `win`, `x64`, `amd64`, and `aarch64`).
+2. Host OS (`macos`, `linux`, `windows`, plus `darwin`, `osx`, `win32`, and `win`).
+3. Fallback key `default` or `*`.
+
+`resolve_contained_binary_for_host` handles `.exe` extensions across operating systems:
+
+- **On Windows.** If a configured binary path has no file extension (for example `bin/ns-windows-runner`), the CLI checks `bin/ns-windows-runner.exe` first and falls back to the exact path.
+- **On macOS and Linux.** If a configured binary path ends with `.exe`, the CLI skips it automatically so execution falls back cleanly to `scripts/*.js` (or to another host-matched runner) instead of failing with `ENOEXEC`.
+
+For `runner_binary`, `discover_custom_runners_for_host` selects the first existing binary in this order:
+
+1. `<custom_platform>.runners` or `<custom_platform>.runner` from `nativescript.config.*`.
+2. `nativescript.runners` from `node_modules/<runtimePackageName>/package.json`.
+3. `nativescript.runnerBinary` from `node_modules/<runtimePackageName>/package.json`.
 
 ### Runner discovery and precedence
 
@@ -100,15 +136,19 @@ Every runner hook runs with `cwd` set to the resolved project directory and stre
 4. `PWD` environment variable.
 5. Current working directory (`.`).
 
-### Windows desktop runner example
+### Cross-platform Windows desktop runner example
 
-This minimal runtime package provides both a build script and a runner script that you can replace with a compiled Rust, Go, C#, or Blood executable at `bin/ns-windows-runner.exe`.
+This runtime package ships native per-OS binaries through a multi-OS `runners` map and keeps cross-platform Node fallback scripts (`scripts/build.js` and `scripts/run.js`) for hosts where no prebuilt binary is present.
 
 Directory layout inside `node_modules/@acme/ns-windows/`:
 
 ```text
 node_modules/@acme/ns-windows/
 	package.json
+	bin/
+		ns-windows-runner-macos-arm64
+		ns-windows-runner-linux
+		ns-windows-runner.exe
 	framework/
 		host.json
 	scripts/
@@ -124,7 +164,15 @@ node_modules/@acme/ns-windows/
 {
 	"name": "@acme/ns-windows",
 	"version": "0.1.0",
-	"nativescript": {}
+	"nativescript": {
+		"runners": {
+			"macos-arm64": "bin/ns-windows-runner-macos-arm64",
+			"macos": "bin/ns-windows-runner-macos",
+			"linux": "bin/ns-windows-runner-linux",
+			"windows": "bin/ns-windows-runner.exe",
+			"default": "bin/ns-windows-runner"
+		}
+	}
 }
 ```
 
@@ -183,7 +231,7 @@ ns build windows --release
 ns run windows --no-watch
 ```
 
-To replace `scripts/run.js` with a native binary in Go, Rust, C#, or Blood, compile the executable to `bin/ns-windows-runner.exe`, set `"nativescript": { "runnerBinary": "bin/ns-windows-runner.exe" }` in `package.json`, and handle the `install`, `run`, `open`, and `debug` subcommands in `argv[1]`.
+Any compiled native runner binary (in Go, Rust, C#, or Blood) placed at the matching `runners` path receives `install`, `run`, `open`, or `debug` in `argv[1]`. On Windows, an extensionless entry such as `"default": "bin/ns-windows-runner"` resolves `bin/ns-windows-runner.exe` automatically. On macOS or Linux, if only a Windows `.exe` binary is configured, `ns` skips it and runs `scripts/run.js`, `scripts/open.js`, or `scripts/debug.js` through Node.js.
 
 ## Implement a native in-process Blood platform adapter (Path B)
 

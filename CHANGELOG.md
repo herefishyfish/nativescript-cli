@@ -1,3 +1,22 @@
+## [9.2.2-blood] (2026-12-27)
+
+
+### Features
+
+* **rewrite:** Rewrote `ns` in Blood `0.0.23` as a single self-contained native executable across a 6-package SOLID workspace (`ns_core`, `ns_fs`, `ns_infra`, `ns_platforms`, `ns_tui`, and `ns_cli`) with compile-time host capabilities, a pure `ns_core` domain package (`caps: []`, `deps: []`), `15` `ns.core.ports` service contracts, `110` registered CLI commands plus `6` dynamic custom platform routes, and `224` native Blood tests (`56` pure VM tests in `ns_core`). The legacy Node.js and TypeScript v9.2.2 CLI remains preserved on the `legacy-ts-v9.2.2` branch.
+* **cli and tui:** Added TTY-aware Noir monochrome styling (`--no-color`, `NO_COLOR`, `FORCE_COLOR`), structured `--json` output envelopes, shell completions (`bash`, `zsh`, `fish`, `powershell`), and the 6-view Model-View-Update terminal workspace (`ns tui`) with persisted themes (**Noir**, **Blue**, and **Light**), a dynamically sized docked output drawer, non-blocking live command streaming, `--no-hooks` background refreshes, `TuiLaunchOptions` flag forwarding (`--path`, `--profile-dir`, `--config`, `--no-hooks`), and process-tree termination (`taskkill /T /F` on Windows and process-group `-pid` `SIGTERM` and `SIGKILL` on Unix).
+* **hooks:** Implemented 3-tier hooks across `5` Blood `..` forwarding layers (`Bundler.WithHooks`, `PlatformDriver.WithHooks`, `DeviceBridge.WithHooks`, `ScaffoldService.WithHooks`, and `CommandExecutor.WithHooks`) plus watch and native prepare stages. Added `platform: runner` host maps (`macos-arm64`, `macos`, `linux`, `windows`, `default`) on inline `nativescript.config` hook entries, `pwsh` execution for `.ps1` scripts on macOS and Linux, `NS_HOOK_UNSUPPORTED_OS` for `.bat`, `.cmd`, and `.exe` hooks on Unix, exclusive `NS_HOOK_RESULT_FILE` temp files with column-0 stdout fallback, `HookDirective.notes` emission via `ProgressSink`, error-path `after-*` middleware hooks with `errorCode`, and unregistered command bypass.
+* **custom platforms:** Added cross-platform `platform: runner` host maps on `nativescript.runners`, `runnerBinary`, `buildBinary`, and `<custom_platform>.runner` or `runners` in `nativescript.config.*`, automatic `.exe` resolution on Windows, automatic `.exe` skipping with `scripts/*.js` fallback on macOS and Linux, and `--config` propagation across build, prepare, watch, and hook pipelines.
+* **installers and ci:** Added hardened `scripts/install.sh`, `scripts/install.ps1`, and `@nativescript/cli-blood` (`packaging/npm/bin/ns.js`) installers with HTTPS-only TLS 1.2+ downloads (`--proto-redir '=https'`), tag-pinned `latest` resolution, fail-closed `SHA256SUMS.txt` verification, Zip-Slip validation in `install.ps1`, atomic staged materialization of `125` embedded runtime assets (`413,639` uncompressed bytes, hash `8620705da539`), and SHA-pinned GitHub Actions workflows for a 4-target release matrix (`windows-x86_64`, `macos-arm64`, `linux-x86_64`, and `linux-arm64`).
+
+
+### Security
+
+* Enforced `resolve_contained_descendant` and `validate_single_segment` path containment across archive extraction, clean targets, platform removal, extensions, custom runners, and Apple simulator file operations, and routed config, manifest, cache, and lockfile writes through `std.sys.Fs.write_atomic`.
+* Redacted `key_store_password` and `key_store_alias_password` via `HookBuildPayload`, enforced `.ns-hooks.lock.json` SHA-256 verification before hook execution, added `NS_HOOK_DEPTH` and `NS_HOOK_MAX_DEPTH` recursion guards, expanded the `HookDirective.extraEnv` denylist, verified `bundletool` JAR SHA-256 digests, generated `NS_HMR_TOKEN` from `std.sys.Random`, POSIX-quoted `adb shell` arguments with validated `app_id` values, and enforced localhost-only `Origin` checks in `devtools_proxy.blood`.
+
+
+
 ## [9.0.5](https://github.com/NativeScript/nativescript-cli/compare/v9.0.4...v9.0.5) (2026-03-06)
 
 

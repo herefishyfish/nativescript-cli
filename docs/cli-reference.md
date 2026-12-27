@@ -186,7 +186,7 @@ This reference covers every command, flag, output contract, exit code, environme
 | Flag | Short form | Argument | Behavior |
 |---|---|---|---|
 | `--path` | `-p` | `<dir>` | Sets the project directory root. |
-| `--config` | `-c` | `<name>` | Overrides the `nativescript.config` filename. |
+| `--config` | `-c` | `<name>` | Overrides the `nativescript.config` filename and propagates across `ProjectScanner.inspect_project`, `HookRunnerLive.WithConfig`, `BundleRequest`, `PrepareRequest`, `BuildRequest` (`HookBuildPayload`), `WatchSessionRequest`, `CustomAppTarget`, and `TuiLaunchOptions`. |
 | `--profile-dir` | None | `<dir>` | Overrides the CLI profile directory for settings, extensions, and cache files. |
 | `--json` | None | None | Switches output mode to structured JSON envelopes on stdout and JSONL progress on stderr. |
 | `--no-color` | None | None | Disables ANSI monochrome styling on stdout and stderr. |
@@ -205,7 +205,7 @@ This reference covers every command, flag, output contract, exit code, environme
 `parse_command_args` in `packages/ns_core/src/command_router.blood` and `resolve_watch_flags` in `packages/ns_cli/src/cmd_build_run.blood` enforce the following rules:
 
 - **Watch flag precedence.** `--watch` and `--no-watch` follow last-flag-wins order before `--`. `--watch --no-watch` disables watching, and `--no-watch --watch` enables watching. Passing `--release` or `--justlaunch` always disables both watching and HMR. Passing `--json` disables the interactive watch loop during `ns run`. When neither `--watch` nor `--no-watch` is present, `--hmr` enables watch mode unless `--release` or `--justlaunch` is set.
-- **Flags before delegated commands.** Place `-p`, `--path`, `-c`, or `--config` before `preview`, `live`, or `generate` when targeting the NativeScript CLI. Any `-p`, `--path`, `-c`, or `--config` token after `preview`, `live`, or `generate` passes through unmodified to `@nativescript/preview-cli`, `@nativescript/edge-cli@latest`, or `@angular/cli`.
+- **Flags before delegated commands.** Place `-p`, `--path`, `-c`, `--config`, or `--no-hooks` before `preview`, `live`, or `generate` when targeting the NativeScript CLI. Any `-p`, `--path`, `-c`, `--config`, or `--no-hooks` token after `preview`, `live`, or `generate` passes through unmodified to `@nativescript/preview-cli`, `@nativescript/edge-cli@latest`, or `@angular/cli`.
 - **Passthrough separator.** Every token after `--` is kept verbatim and is never parsed as a global or command flag.
 - **Short flag aliases.** Command argument parsing expands `-r` to `--release`, `-f` to `--force`, `-d` to `--debug`, `-p` to `--path`, `-c` to `--config`, `-v` to `--version`, `-h` to `--help`, and `-k` to `--insecure`.
 - **Case normalization and negation.** Camel-case flags such as `--forDevice` normalize to kebab-case (`--for-device`). Negated flags such as `--no-hmr` set the boolean flag (`hmr`) to `false`, except `--no-local-cli` and `--no-tui`.
@@ -285,7 +285,12 @@ The tables below list every environment variable read by the Blood CLI binary, i
 | `NATIVESCRIPT_CONFIG_NAME` | Overrides the `nativescript.config` filename when `--config` is not passed. Setting `false` disables the override. |
 | `NATIVESCRIPT_PROFILE_DIR` | Overrides the per-user profile directory when `--profile-dir` is not passed. |
 | `NS_CLI_ASSETS_DIR` | Overrides the directory searched for runtime assets before falling back to compiled-in embedded assets. |
-| `NS_PROJECT_DIR` | Fallback project directory used by `DeviceBridge.LiveIn` when `--path` is not provided, and exported to CLI extensions. |
+| `NS_PROJECT_DIR` | Fallback project directory used by `DeviceBridge.LiveIn` when `--path` is not provided, and exported to hooks and CLI extensions. |
+| `NS_HOOK_DEPTH` | Current nested hook execution depth exported by `HookRunnerLive` (`current_depth + 1`). Nested calls with depth `>= 1` skip hooks by default unless `NS_HOOK_MAX_DEPTH` allows deeper nesting. |
+| `NS_HOOK_MAX_DEPTH` | Optional maximum hook nesting depth (`2` to `4`, hard-capped at `4`) before failing with `NS_HOOK_RECURSION`. |
+| `NS_HOOK_RESULT_FILE` | Exclusive per-hook temporary file path exported by `HookRunnerLive` for Tier 3 `HookDirective` JSON returns. |
+| `NS_APP_ID` | Resolved application `id` from `nativescript.config.*` exported to hook subprocesses when non-empty. |
+| `NS_APP_PATH` | Resolved `appPath` from `nativescript.config.*` exported to hook subprocesses when non-empty. |
 | `CI` | Disables automatic TUI launch when set to a value other than `0` or `false`. |
 | `NO_COLOR` | Disables ANSI styling on stdout and stderr when non-empty. |
 | `FORCE_COLOR` | Enables ANSI styling on non-TTY streams when set to `1` or `true` (unless disabled by `--no-color`, `NO_COLOR`, or `--json`). |
@@ -363,7 +368,7 @@ When `parse_static_config_with_env` encounters runtime code it cannot evaluate s
 | `discardUncaughtJsExceptions` | `boolean` | None | Discards uncaught JavaScript exceptions in native runtimes. |
 | `nativeDependencies` | `string[]` | None | Explicit allowlist of native plugin packages to include. |
 | `ignoredNativeDependencies` | `string[]` | `[]` | Native plugin packages excluded from native builds. |
-| `hooks` | `{ type, script }[]` | `[]` | Inline lifecycle hooks in addition to `<projectDir>/hooks/<hookType>/`. |
+| `hooks` | `{ type, script \| runner \| runners }[]` | `[]` | Inline lifecycle hooks in addition to `<projectDir>/hooks/<hookType>/`. `script`, `runner`, and `runners` accept either a path string or a `{ macos-arm64, macos, linux, windows, default }` host map. |
 | `cli` | `object` | `{}` | CLI settings including `packageManager`, `pathsToClean`, and `additionalPathsToClean`. |
 | `embed` | `object` | `{}` | Native host embedding settings including `hostProjectPath` and `hostProjectModuleName`. |
 | `runtimeOptions` | `object` | None | Arbitrary JSON object preserved in `runtimeOptionsRawJson`. |
@@ -372,7 +377,7 @@ When `parse_static_config_with_env` encounters runtime code it cannot evaluate s
 
 - **`android`.** Supports `id`, `runtimePackageName`, `pluginBuildLocation`, `suppressCallJSMethodExceptions`, `v8Flags`, `markingMode`, `codeCache`, `forceLog`, `maxLogcatObjectSize`, `gcThrottleTime`, `memoryCheckInterval`, `freeMemoryRatio`, `handleTimeZoneChanges`, `enableLineBreakpoints`, and `enableMultithreadedJavascript`. Any extra keys under `android` are preserved in `extra_raw_json` and remain readable via `ns config get android.<path>`.
 - **`ios`, `visionos`, and `tvos`.** Share `ApplePlatformConfig` with `id`, `runtimePackageName`, `discardUncaughtJsExceptions`, `SPMPackages` (`name`, `libs`, `targets`, `embed`, `repositoryURL`, `version`, `path`), and `NativeSource` (`name`, `path`).
-- **Custom platform blocks.** Any unknown top-level key (such as `windows` or `linux`) is captured in `custom_blocks_raw_json` and inspected by `ns.platforms.custom_platform` for `runtimePackageName`.
+- **Custom platform blocks.** Any unknown top-level key (such as `windows` or `linux`) is captured in `custom_blocks_raw_json` and inspected by `ns.platforms.custom_platform` for `runtimePackageName`, `runner`, and `runners` (string or host map).
 
 ### Bundler detection order
 

@@ -12,12 +12,13 @@ ns start
 ns
 ```
 
-Global flags apply before the TUI starts:
+Global flags apply before the TUI starts and propagate through `TuiLaunchOptions` in `packages/ns_tui/src/app.blood` into `TuiState` and every command or refresh spawned by the workspace:
 
 ```bash
 ns tui --path /path/to/ns-app
 ns tui --config nativescript.staging.config.ts
 ns tui --profile-dir /path/to/profile
+ns tui --no-hooks
 ns tui --no-local-cli
 ```
 
@@ -55,31 +56,36 @@ The sidebar rail exposes `6` views defined by `TuiTab` in `packages/ns_tui/src/s
 
 `packages/ns_tui/src/app.blood` runs a single `terminal.Host` event loop with a 50ms tick interval (`16ms` while subprocess output is actively streaming).
 
-### Live command streaming and global flags before `--`
+### Live command streaming and `TuiLaunchOptions` flag forwarding
+
+`packages/ns_cli/src/main.blood` passes `TuiLaunchOptions` (`project_dir`, `profile_dir`, `config_name`, `no_hooks`, and `initial_tab`) into `run_tui_with_options`.
 
 Commands launched from quick actions, **Devices**, or the command palette spawn a non-blocking `LiveCommandJob` (`std.sys.IoChild`) in its own process group (`own_group = true`) with stdin closed by re-invoking the current `ns` binary (`std.sys.Process.self_path()`).
 
-`build_cli_args_with_globals` in `packages/ns_tui/src/runner.blood` prepends `--no-local-cli`, `--no-tui`, `--no-color`, any extra global flags, and `--path <projectDir>` before the subcommand words and command arguments. Placing global flags first prevents a `--` passthrough separator inside command arguments from swallowing global CLI flags.
+`build_cli_subcommand_args_for_state` and `build_cli_args_with_globals` in `packages/ns_tui/src/runner.blood` prepend `--no-local-cli`, `--no-tui`, `--no-color`, `--no-hooks` (when set), `--profile-dir <dir>` (when set), `--config <name>` (when set), and `--path <projectDir>` before the subcommand words and command arguments. Placing global flags first prevents a `--` passthrough separator inside command arguments from swallowing global CLI flags. When `self_path()` is unavailable, `build_fallback_command_request` preserves the same `project_path`, `profile_dir`, `config_name`, and `no_hooks` options on the in-process `CommandRequest`.
 
 Each loop tick polls stdout and stderr non-blockingly (`STREAM_POLL_TIMEOUT_NS = 2_000_000`, 2ms per stream). `flush_stream_bytes_to_state` strips ANSI escapes with `strip_ansi_str`, splits on `\n`, and force-flushes runaway partial lines at `MAX_STREAM_LINE_BYTES = 4096` on valid UTF-8 character boundaries (`safe_utf8_chunk_end`).
 
-### Async background refreshes
+### Async background refreshes (`--no-hooks`)
 
-Startup loads persisted preferences and fast local project metadata (`load_project_and_related`) so frame 1 renders immediately without waiting on external probes.
+Startup loads persisted preferences and fast local project metadata (`load_project_and_related`, passing `state.config_name` to `ProjectScanner.inspect_project`) so frame 1 renders immediately without waiting on external probes.
 
-Slow environment probes run asynchronously as non-blocking `AsyncRefreshJob` `IoChild` subprocesses (`ns --no-local-cli --no-tui --no-color --json [--profile-dir <dir>] [--path <dir>] ...`):
+Slow environment probes run asynchronously as non-blocking `AsyncRefreshJob` `IoChild` subprocesses constructed by `build_refresh_cli_args` (`ns --no-local-cli --no-tui --no-color --json --no-hooks [--profile-dir <dir>] [--config <name>] [--path <dir>] ...`). Background refreshes always pass `--no-hooks` so visiting **Devices** or **Doctor** never silently executes project hooks:
 
 - **Visiting Devices or refreshing devices (`RefreshDevices`).** Runs `device list --available-devices` in the background and decodes the JSON envelope into `TuiState.devices`.
 - **Visiting Doctor (`LoadDoctorCached`) or clicking Re-run Doctor (`RefreshDoctor`).** Runs `doctor all` (or `doctor all --force` to bypass the 5-minute cache) and decodes the JSON envelope into `TuiState.doctor`.
 - **Pressing `r` (`RefreshAll`).** Reloads local project metadata and runs both device and cached doctor refreshes concurrently without freezing input.
 
-Async refresh output is capped at `MAX_REFRESH_OUTPUT_BYTES = 2_097_152` (2 MiB). If `std.sys.Process.self_path()` is unavailable (for example, during in-process unit tests), `app.blood` falls back to in-process `DeviceBridge`, `DoctorService`, and `CommandExecutor` calls backed by `BufferedProgressSink`.
+Async refresh output is capped at `MAX_REFRESH_OUTPUT_BYTES = 2_097_152` (2 MiB). If a refresh subprocess hits that cap, `poll_async_refresh_job` terminates its process tree immediately so the pipe never deadlocks, and `finish_async_refresh_job` logs a warning. If `std.sys.Process.self_path()` is unavailable (for example, during in-process unit tests), `app.blood` falls back to in-process `DeviceBridge`, `DoctorService`, and `CommandExecutor` calls backed by `BufferedProgressSink`.
 
-### Clean child termination (`SIGTERM`)
+### Process-tree termination on cancel or exit
 
 Press `x` (or `Ctrl+C` while a command is running) to cancel the active command or `device|log` stream without exiting the TUI. Press `q` (or `Ctrl+C` when idle) to exit.
 
-On cancellation or exit, `terminate_io_child` (`packages/ns_tui/src/runner.blood`) sends `SIGTERM` to the active command and any in-flight refresh child processes, waits up to `25ms` (`wait_within(25_000_000)`), and calls `std.sys.IoChild.abort` so no orphan subprocesses remain.
+On cancellation or exit, `terminate_io_child` and `kill_io_child_tree` in `packages/ns_tui/src/runner.blood` terminate the full descendant process tree for the active command and any in-flight refresh jobs before calling `std.sys.IoChild.abort`:
+
+- **On Windows.** Runs `taskkill /T /F /PID <pid>` to terminate the child and any Gradle, Webpack, Vite, or Node grandchildren.
+- **On macOS and Linux.** Signals the child's own process group with `kill -s TERM -- -<pid>`, waits up to `50ms` (`wait_within(50_000_000)`), and escalates to `kill -s KILL -- -<pid>` if the process group is still running.
 
 ## Keyboard shortcuts
 
@@ -130,9 +136,9 @@ Bracketed paste events while the command palette is open strip ANSI escapes and 
 - `TuiState.logs` retains up to `LOG_MAX_LINES = 4096` sanitized entries and trims in batches of `LOG_TRIM_BATCH = 256` while preserving manual scroll offsets.
 - The in-process fallback `BufferedProgressSink` stores up to `PROGRESS_BUFFER_CAP = 4096` `ProgressEvent` values in a `ProgressBuffer` ring and logs a warning showing how many earliest head events were omitted if overflow occurs.
 
-### Headless and visual tests
+### Headless, runner, and visual tests
 
-`packages/ns_tui/src/tui_tests.blood` and `packages/ns_tui/src/tui_visual_tests.blood` exercise all `6` views, theme cycling, drawer resizing and scrolling, Unicode palette cursor editing, `build_cli_args_with_globals` flag placement, async refresh JSON decoding, `ProgressBuffer` wraparound, ANSI sanitization, and color hygiene using `tui.TestApp.new<ns.tui.state.TuiMsg>`. Run the TUI test suite with:
+`packages/ns_tui/src/tui_tests.blood`, `packages/ns_tui/src/tui_visual_tests.blood`, and `packages/ns_tui/src/tui_runner_tests.blood` exercise all `6` views, theme cycling, drawer resizing and scrolling, Unicode palette cursor editing, `TuiLaunchOptions` and `build_cli_args_with_globals` flag forwarding, `--no-hooks` async refresh arguments and JSON decoding, refresh size-cap termination, process-tree cleanup, `ProgressBuffer` wraparound, ANSI sanitization, and color hygiene using `tui.TestApp.new<ns.tui.state.TuiMsg>`. Run the TUI test suite with:
 
 ```powershell
 .\scripts\blood.ps1 test -k ns.tui
