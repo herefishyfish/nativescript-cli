@@ -82,8 +82,8 @@ pub fn detect_color_policy(
     resolve_color_policy(ColorProbe {
         output_mode,
         no_color_flag,
-        no_color_env: std.sys.Env.var("NO_COLOR"),
-        force_color_env: std.sys.Env.var("FORCE_COLOR"),
+        no_color_env: ns.fs.env_var_ci("NO_COLOR"),
+        force_color_env: ns.fs.env_var_ci("FORCE_COLOR"),
         stdout_is_tty: std.sys.Stdio.is_tty(1i32),
         stderr_is_tty: std.sys.Stdio.is_tty(2i32),
     })

@@ -2,6 +2,13 @@ namespace ns.cli.tests
 
 priv struct RecordingFlowState {
     pub events: Vec<str> = []
+    pub last_bundle_cfg: Option<str> = .None
+    pub last_prepare_cfg: Option<str> = .None
+    pub last_build_cfg: Option<str> = .None
+    pub last_watch_cfg: Option<str> = .None
+    pub last_livesync_port: u16 = 0u16
+    pub last_config_env: Map<str, str> = Map.new()
+    pub skip_prepare: bool = false
 }
 
 priv layer RecordingBundler(
@@ -12,7 +19,10 @@ priv layer RecordingBundler(
     }
 
     fn compile(req: ns.core.ports.BundleRequest) -> ns.core.ports.BundleResult fails { ns.core.error.CliError } {
-        state.with_mutex { mut s => s.events.push("compile:${req.platform.canonical_name()}:${req.watch}:${req.hmr}") }
+        state.with_mutex { mut s =>
+            s.events.push("compile:${req.platform.canonical_name()}:${req.watch}:${req.hmr}")
+            s.last_bundle_cfg = req.config_override.clone()
+        }
         ns.core.ports.BundleResult { bundler: .Webpack, output_dir: "/work/flow/platforms/out" }
     }
 
@@ -20,6 +30,8 @@ priv layer RecordingBundler(
         let cyc = req.max_cycles ?? 1u64
         state.with_mutex { mut s =>
             s.events.push("watch_session:${req.platform.canonical_name()}:${req.hmr}:${req.poll_interval_ms}:${req.settle_ms}:$cyc")
+            s.last_watch_cfg = req.config_override.clone()
+            s.last_livesync_port = req.livesync_port
         }
         ns.core.ports.WatchSessionReport {
             cycles: cyc,
@@ -40,12 +52,18 @@ priv layer RecordingPlatformDriver(
     fn clean_platform(_project_dir: str, _platform: ns.core.model.PlatformKind, _framework_path: Option<str>) fails { ns.core.error.CliError } {}
 
     fn prepare(req: ns.core.ports.PrepareRequest) -> str fails { ns.core.error.CliError } {
-        state.with_mutex { mut s => s.events.push("prepare:${req.platform.canonical_name()}") }
+        state.with_mutex { mut s =>
+            s.events.push("prepare:${req.platform.canonical_name()}")
+            s.last_prepare_cfg = req.config_override.clone()
+        }
         "/work/flow/platforms/${req.platform.canonical_name()}"
     }
 
     fn build(req: ns.core.ports.BuildRequest) -> ns.core.ports.BuildResult fails { ns.core.error.CliError } {
-        state.with_mutex { mut s => s.events.push("build:${req.platform.canonical_name()}:${req.release}") }
+        state.with_mutex { mut s =>
+            s.events.push("build:${req.platform.canonical_name()}:${req.release}")
+            s.last_build_cfg = req.config_override.clone()
+        }
         ns.core.ports.BuildResult {
             platform: req.platform.clone(),
             artifact_path: "/work/flow/platforms/${req.platform.canonical_name()}/artifact",
@@ -778,4 +796,124 @@ test "cli_stderr_color_tty_independence_and_typed_error_suggestion" {
     assert plain_lines[1] == "  Did you mean: ns run android ?"
     let err_json = ns.cli.output.format_json_err(custom_err)
     assert err_json.contains("\"suggestion\": \"ns run android\"")
+}
+
+priv layer RecordingConfigLoader(
+    state: std.sync.Shared<std.sync.Mutex<RecordingFlowState>>,
+): ns.core.ports.ConfigLoader {
+    fn load_project_config(_p: str, env: ns.core.config.ConfigEnv, _c: Option<str>) -> ns.core.config.NativeScriptConfig fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.last_config_env = env.env.clone() }
+        ns.core.config.NativeScriptConfig { id: "org.nativescript.demo", build_path: "custom-platforms" }
+    }
+    fn set_config_value(_p: str, _k: str, _v: str, _c: Option<str>) fails { ns.core.error.CliError } {}
+}
+
+priv layer RecordingHookRunner(
+    state: std.sync.Shared<std.sync.Mutex<RecordingFlowState>>,
+): ns.core.ports.HookRunner {
+    fn list_hooks(_p: str) -> Vec<ns.core.ports.DiscoveredHook> fails { ns.core.error.CliError } { [] }
+    fn run_hook(_p: str, hook_name: str, _a: str) fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("hook:$hook_name") }
+    }
+    fn run_hook_with_result(_p: str, hook_name: str, _a: str) -> ns.core.ports.HookDirective fails { ns.core.error.CliError } {
+        let do_skip = state.with_mutex { mut s =>
+            s.events.push("hook:$hook_name")
+            s.skip_prepare && hook_name == "before-shouldPrepare"
+        }
+        ns.core.ports.HookDirective { skip: do_skip }
+    }
+    fn install_plugin_hooks(_p: str) fails { ns.core.error.CliError } {}
+    fn lock_hooks(_p: str) -> u64 fails { ns.core.error.CliError } { 0u64 }
+    fn verify_hooks(_p: str) -> ns.core.ports.HookVerifyResult fails { ns.core.error.CliError } {
+        ns.core.ports.HookVerifyResult { ok: true, matched: 0u64 }
+    }
+}
+
+test "R3 config propagation, env into ConfigEnv, before-shouldPrepare skip, livesyncPort, unmatched --device, delegated --no-hooks, and dev cmds" {
+    // 1. --no-hooks after delegated commands (preview/live/generate) is preserved, not stripped
+    let pre_del = ns.cli.extract_global_options(["preview", "--no-hooks", "-p", "3000"])
+    assert !pre_del.global.no_hooks && pre_del.remaining == ["preview", "--no-hooks", "-p", "3000"]
+
+    let fake = std.sync.Shared.new_mutex(make_test_fake())
+    defer release_fake(move fake)
+    let flow = std.sync.Shared.new_mutex(RecordingFlowState {})
+    defer std.sync.Shared.release_mutex(move flow)
+    let ls_env = std.sys.EnvMap.empty().set("ns_livesync_port", "19292")?
+
+    provide {
+        std.sys.MemFs(), std.sys.Env.Fixed(move ls_env), std.sys.Clock.Fixed,
+        std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Net.Live, std.sys.Random.Live,
+        ns.core.progress.ProgressSink.Null, ns.infra.process.ProcessRunnerFake(fake),
+        ns.infra.settings.SettingsStoreLive(.Some("/profile-r3")), RecordingConfigLoader(flow),
+        ns.infra.package_manager.PackageManagerLive, RecordingHookRunner(flow),
+        ns.infra.extensions.ExtensionHostLive, ns.infra.scanner.ProjectScannerLive,
+        RecordingBundler(flow), RecordingPlatformDriver(flow), RecordingDeviceBridge(flow),
+        ns.platforms.doctor.DoctorService.Live, ns.platforms.scaffold.ScaffoldService.Live,
+        ns.platforms.appstore.AppStoreService.Live, ns.cli.dispatch.CommandExecutor.Live,
+    } {
+        seed_sample_project("/work/flow")?
+        let g = ns.core.model.GlobalOptions {
+            project_path: .Some("/work/flow"),
+            profile_dir: .Some("/profile-r3"),
+            config_name: .Some("staging.config.ts"),
+        }
+
+        // 2. --config propagates into Bundle/Prepare/Build/Watch requests, --env.* reaches ConfigEnv, livesyncPort resolves
+        let run_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "run|android",
+            args: ["--watch", "--watch-cycles", "1", "--env.flavor=canary", "--env.livesyncPort=19191"],
+            global: g.clone(),
+        })?
+        assert run_out.exit_code == 0
+        assert ns.cli.cmd_build_run.resolve_livesync_port(ns.core.command.parse_command_args([]))? == 19292u16
+        flow.with_mutex { mut s =>
+            assert s.last_bundle_cfg == .Some("staging.config.ts")
+            assert s.last_prepare_cfg == .Some("staging.config.ts")
+            assert s.last_build_cfg == .Some("staging.config.ts")
+            assert s.last_watch_cfg == .Some("staging.config.ts")
+            assert s.last_livesync_port == 19191u16
+            assert s.last_config_env.get_view("flavor").map { move v => v.to_owned() } == .Some("canary")
+            s.events.clear()
+            s.skip_prepare = true
+        }
+
+        // 3. before-shouldPrepare skip:true returns resolved cfg.build_path dir & skips Bundler.compile + prepareNativeApp
+        let prep_skip = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "prepare",
+            args: ["android"],
+            global: g.clone(),
+        })?
+        assert prep_skip.exit_code == 0
+        assert ns.fs.normalize_slashes(prep_skip.summary).contains("/work/flow/custom-platforms/android")
+        flow.with_mutex { mut s => assert s.events == ["hook:before-shouldPrepare"] }
+
+        // 4. cmd_devices rejects unmatched --device without platform hint (never defaults to .Android)
+        let bad_dev = try ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "device|log", args: ["--device", "ghost-999"], global: g.clone(),
+        })
+        assert bad_dev.is_err()
+        if bad_dev.err() is .Some(err) {
+            assert (err.kind is .DeviceNotFound) && err.code == "NS_DEVICE_NOT_FOUND"
+        }
+        let ok_dev = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "device|log", args: ["--device", "ghost-999", "--platform", "ios"], global: g.clone(),
+        })?
+        assert ok_dev.exit_code == 0
+
+        // 5. autocomplete rejects unknown shell (exit 2), curated help & dev-generate-* report real data
+        let bad_sh = try ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "autocomplete|enable", args: ["tcsh"], global: g.clone(),
+        })
+        assert bad_sh.is_err()
+        if bad_sh.err() is .Some(err) { assert err.exit_code == 2u8 }
+
+        let curated = ns.cli.cmd_env_misc.render_help(.Curated, false)
+        assert curated.contains("visionOS") && curated.contains("tvOS") && curated.contains("custom")
+
+        let dgh = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest { command_id: "dev-generate-help", global: g.clone() })?
+        assert (dgh.data_json ?? "").contains("\"manPagesFound\"") && (dgh.data_json ?? "").contains("\"commandCount\":110")
+
+        let dgm = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest { command_id: "dev-generate-messages", global: g })?
+        assert (dgm.data_json ?? "").contains("\"errorKindCount\":23") && (dgm.data_json ?? "").contains("NS_HOOK_VERIFY_FAILED")
+    }
 }

@@ -82,7 +82,7 @@ pub layer CommandExecutor.Styled(use_color: bool): ns.core.ports.CommandExecutor
     }
 }
 
-/// Plain (non-ANSI) `CommandExecutor` routing all 110 registered commands.
+/// Plain (non-ANSI) `CommandExecutor` delegating cleanly to `CommandExecutor.Styled(false)`.
 pub layer CommandExecutor.Live: ns.core.ports.CommandExecutor
     needs {
         std.sys.Fs,
@@ -104,7 +104,9 @@ pub layer CommandExecutor.Live: ns.core.ports.CommandExecutor
     }
 {
     fn execute(req: ns.core.ports.CommandRequest) -> ns.core.ports.CommandOutcome fails { ns.core.error.CliError } {
-        execute_command(req, false)?
+        provide { CommandExecutor.Styled(false) } {
+            ns.core.ports.CommandExecutor.execute(req)?
+        }
     }
 }
 
@@ -142,19 +144,24 @@ priv fn build_command_hook_payload(
     command_id: str,
     args: Vec<str>,
     exit_code: u8,
+    error_code: Option<str>,
 ) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("commandId", command_id)
     w.field("args", args)
     w.field_u64("exitCode", exit_code.to_u64())
+    if error_code is .Some(ec) {
+        w.field_str("errorCode", ec)
+    }
     w.end_object()
     w.finish()
 }
 
 /// Idiomatic Blood `..` forwarding middleware executing generic command lifecycle hooks
 /// (`before-command`, `before-<slug>`, `after-<slug>`, `after-command`) whenever inside a project,
-/// skipping `hooks|*` commands to prevent infinite recursion and honoring `--no-hooks`.
+/// skipping unknown/unregistered commands and `hooks|*` commands, honoring `--no-hooks`,
+/// and firing `after-*` cleanup hooks even when the wrapped command returns `Err(CliError)`.
 pub layer CommandExecutor.WithHooks: ns.core.ports.CommandExecutor
     needs {
         ns.core.ports.CommandExecutor,
@@ -166,22 +173,42 @@ pub layer CommandExecutor.WithHooks: ns.core.ports.CommandExecutor
         if req.global.no_hooks || is_hooks_command(req.command_id) {
             return ns.core.ports.CommandExecutor.execute(req)?
         }
+        let reg = ns.core.command.default_registry()
+        if ns.core.command.find_spec_by_id(reg, req.command_id).is_none() {
+            return ns.core.ports.CommandExecutor.execute(req)?
+        }
         let .Some(project_dir) = ns.cli.output.optional_project_dir(req.global) else {
             return ns.core.ports.CommandExecutor.execute(req)?
         }
         let slug = command_hook_slug(req.command_id)
-        let before_payload = build_command_hook_payload(req.command_id, req.args, 0u8)
+        let before_payload = build_command_hook_payload(req.command_id, req.args, 0u8, .None)
         ns.core.ports.HookRunner.run_hook(project_dir, "before-command", before_payload)?
         if !slug.is_empty() {
             ns.core.ports.HookRunner.run_hook(project_dir, "before-$slug", before_payload)?
         }
-        let outcome = ns.core.ports.CommandExecutor.execute(req)?
-        let after_payload = build_command_hook_payload(req.command_id, req.args, outcome.exit_code)
-        if !slug.is_empty() {
-            ns.core.ports.HookRunner.run_hook(project_dir, "after-$slug", after_payload)?
+        match try ns.core.ports.CommandExecutor.execute(req) {
+            .Ok(outcome) => {
+                let after_payload = build_command_hook_payload(req.command_id, req.args, outcome.exit_code, .None)
+                if !slug.is_empty() {
+                    ns.core.ports.HookRunner.run_hook(project_dir, "after-$slug", after_payload)?
+                }
+                ns.core.ports.HookRunner.run_hook(project_dir, "after-command", after_payload)?
+                outcome
+            }
+            .Err(err) => {
+                let after_payload = build_command_hook_payload(
+                    req.command_id,
+                    req.args,
+                    err.exit_code,
+                    .Some(err.code.clone()),
+                )
+                if !slug.is_empty() {
+                    let _ = (try ns.core.ports.HookRunner.run_hook(project_dir, "after-$slug", after_payload)).ok()
+                }
+                let _ = (try ns.core.ports.HookRunner.run_hook(project_dir, "after-command", after_payload)).ok()
+                fail err
+            }
         }
-        ns.core.ports.HookRunner.run_hook(project_dir, "after-command", after_payload)?
-        outcome
     }
 
     ..

@@ -220,16 +220,10 @@ priv fn handle_proxy(
     }
 }
 
-priv fn parse_shell_choice(raw: Option<str>) -> ns.core.command.CompletionShell {
+priv fn parse_shell_choice(raw: Option<str>) -> ns.core.command.CompletionShell fails { ns.core.error.CliError } {
     match raw {
-        .Some(s) => match std.text.ascii_lower_str(s.trim()) {
-            "bash" => .Bash
-            "zsh" => .Zsh
-            "fish" => .Fish
-            "powershell" | "pwsh" | "ps" => .PowerShell
-            _ => if std.os.target() is .Windows { .PowerShell } else { .Bash }
-        }
-        .None => if std.os.target() is .Windows { .PowerShell } else { .Bash }
+        .Some(s) if !s.trim().is_empty() => ns.cli.parse_complete_shell_strict(s)?
+        _ => if std.os.target() is .Windows { .PowerShell } else { .Bash }
     }
 }
 
@@ -249,7 +243,7 @@ priv fn handle_autocomplete(
             }
         }
         "autocomplete|enable" => {
-            let shell = parse_shell_choice(parsed.positional(0))
+            let shell = parse_shell_choice(parsed.positional(0))?
             let script = ns.core.command.generate_completion_script(ns.core.command.default_registry(), shell)
             ns.core.ports.SettingsStore.set_setting("AutoCompletionEnabled", "true")?
             ns.core.ports.CommandOutcome {
@@ -267,7 +261,7 @@ priv fn handle_autocomplete(
             }
         }
         _ => {
-            let shell = parse_shell_choice(parsed.positional(0))
+            let shell = parse_shell_choice(parsed.positional(0))?
             let script = ns.core.command.generate_completion_script(ns.core.command.default_registry(), shell)
             ns.core.ports.CommandOutcome {
                 exit_code: 0,
@@ -393,6 +387,7 @@ priv fn handle_appstore(
                     let build_res = ns.core.ports.PlatformDriver.build(ns.core.ports.BuildRequest {
                         project_dir,
                         platform: .Ios,
+                        config_override: global.config_name.clone(),
                         release: true,
                         for_device: true,
                         for_appstore: true,
@@ -547,7 +542,7 @@ pub fn render_help(
         return (b.to_str() ?? "").trim()
     }
 
-    push_help_header(mut b, "Native iOS & Android apps with JS/TS.", use_color)
+    push_help_header(mut b, "Native iOS, Android, visionOS, tvOS & custom platform apps with JS/TS.", use_color)
 
     b.push_str("\n${ns.cli.output.bold_white("DEVELOP", use_color)}\n")
     push_help_row(mut b, "run <platform>", "Build, run & live-sync on device", 20, use_color)
@@ -564,7 +559,7 @@ pub fn render_help(
 
     b.push_str("\n${ns.cli.output.bold_white("MANAGE", use_color)}\n")
     push_help_row(mut b, "plugin <action>", "Add, remove or inspect plugins", 20, use_color)
-    push_help_row(mut b, "platform <action>", "Manage android / ios runtimes", 20, use_color)
+    push_help_row(mut b, "platform <action>", "Manage android, ios, visionOS, tvOS & custom platforms", 20, use_color)
     push_help_row(mut b, "create <name>", "Scaffold a new NativeScript app", 20, use_color)
     push_help_row(mut b, "config", "View or update nsconfig values", 20, use_color)
 
@@ -578,6 +573,93 @@ pub fn render_help(
     b.push_str("${ns.cli.output.zinc("Run", use_color)} ${ns.cli.output.bold_white("ns help --all", use_color)} ${ns.cli.output.zinc("for all $total commands", use_color)}\n")
     b.push_str("${ns.cli.output.zinc("Run", use_color)} ${ns.cli.output.bold_white("ns tui", use_color)} ${ns.cli.output.zinc("for the interactive monochrome workspace", use_color)}")
     (b.to_str() ?? "").trim()
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ErrorCatalogEntry {
+    pub kind: ns.core.error.ErrorKind
+    pub code: str
+    pub exit_code: u8
+}
+
+priv fn error_kind_entry(kind: ns.core.error.ErrorKind) -> ErrorCatalogEntry {
+    match kind {
+        .Usage => ErrorCatalogEntry { kind, code: "NS_USAGE", exit_code: 2u8 }
+        .UnknownCommand => ErrorCatalogEntry { kind, code: "NS_UNKNOWN_COMMAND", exit_code: 2u8 }
+        .NotInProject => ErrorCatalogEntry { kind, code: "NS_NOT_IN_PROJECT", exit_code: 1u8 }
+        .ConfigInvalid => ErrorCatalogEntry { kind, code: "NS_CONFIG_INVALID", exit_code: 1u8 }
+        .ConfigDynamicRequired => ErrorCatalogEntry { kind, code: "NS_CONFIG_DYNAMIC_REQUIRED", exit_code: 1u8 }
+        .Io => ErrorCatalogEntry { kind, code: "NS_IO", exit_code: 1u8 }
+        .JsonParse => ErrorCatalogEntry { kind, code: "NS_JSON_PARSE", exit_code: 1u8 }
+        .ProcessFailed => ErrorCatalogEntry { kind, code: "NS_PROCESS_FAILED", exit_code: 1u8 }
+        .ToolMissing => ErrorCatalogEntry { kind, code: "NS_TOOL_MISSING", exit_code: 1u8 }
+        .PlatformUnsupported => ErrorCatalogEntry { kind, code: "NS_PLATFORM_UNSUPPORTED", exit_code: 1u8 }
+        .PlatformNotInstalled => ErrorCatalogEntry { kind, code: "NS_PLATFORM_NOT_INSTALLED", exit_code: 1u8 }
+        .BundlerFailed => ErrorCatalogEntry { kind, code: "NS_BUNDLER_FAILED", exit_code: 1u8 }
+        .BuildFailed => ErrorCatalogEntry { kind, code: "NS_BUILD_FAILED", exit_code: 1u8 }
+        .DeviceNotFound => ErrorCatalogEntry { kind, code: "NS_DEVICE_NOT_FOUND", exit_code: 1u8 }
+        .DeviceActionFailed => ErrorCatalogEntry { kind, code: "NS_DEVICE_ACTION_FAILED", exit_code: 1u8 }
+        .PluginError => ErrorCatalogEntry { kind, code: "NS_PLUGIN_ERROR", exit_code: 1u8 }
+        .HookFailed => ErrorCatalogEntry { kind, code: "NS_HOOK_FAILED", exit_code: 1u8 }
+        .HookVerifyFailed => ErrorCatalogEntry { kind, code: "NS_HOOK_VERIFY_FAILED", exit_code: 1u8 }
+        .ExtensionError => ErrorCatalogEntry { kind, code: "NS_EXTENSION_ERROR", exit_code: 1u8 }
+        .DoctorFailed => ErrorCatalogEntry { kind, code: "NS_DOCTOR_FAILED", exit_code: 1u8 }
+        .Cancelled => ErrorCatalogEntry { kind, code: "NS_CANCELLED", exit_code: 1u8 }
+        .UnsupportedOnHostOs => ErrorCatalogEntry { kind, code: "NS_UNSUPPORTED_HOST_OS", exit_code: 1u8 }
+        .Internal => ErrorCatalogEntry { kind, code: "NS_INTERNAL", exit_code: 1u8 }
+    }
+}
+
+priv fn handle_dev_generate_help() -> ns.core.ports.CommandOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let reg = ns.core.command.default_registry()
+    let total = reg.commands.len()
+    let visible: u64 = 0
+    let hidden: u64 = 0
+    let man_found: u64 = 0
+    for c in reg.commands {
+        if c.hidden { hidden += 1 } else { visible += 1 }
+        if find_man_page_text(c.display.replace(" ", "-")).is_some() {
+            man_found += 1
+        }
+    }
+    let man_missing = total - man_found
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("commandCount", total)
+    w.field_u64("visibleCount", visible)
+    w.field_u64("hiddenCount", hidden)
+    w.field_u64("manPagesFound", man_found)
+    w.field_u64("manPagesMissing", man_missing)
+    w.end_object()
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Verified help registry: $total registered command(s) ($visible visible, $hidden hidden; $man_found/$total man page(s) present).",
+        data_json: .Some(w.finish()),
+    }
+}
+
+priv fn handle_dev_generate_messages() -> ns.core.ports.CommandOutcome {
+    let all_kinds: Vec<ns.core.error.ErrorKind> = [
+        .Usage, .UnknownCommand, .NotInProject, .ConfigInvalid, .ConfigDynamicRequired,
+        .Io, .JsonParse, .ProcessFailed, .ToolMissing, .PlatformUnsupported,
+        .PlatformNotInstalled, .BundlerFailed, .BuildFailed, .DeviceNotFound, .DeviceActionFailed,
+        .PluginError, .HookFailed, .HookVerifyFailed, .ExtensionError, .DoctorFailed,
+        .Cancelled, .UnsupportedOnHostOs, .Internal,
+    ]
+    let entries: Vec<ErrorCatalogEntry> = []
+    for k in all_kinds {
+        entries.push(error_kind_entry(k))
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("errorKindCount", entries.len())
+    w.field("kinds", entries)
+    w.end_object()
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: "Verified CliError catalog: ${entries.len()} ErrorKind variant(s) registered.",
+        data_json: .Some(w.finish()),
+    }
 }
 
 pub fn dispatch(
@@ -628,21 +710,8 @@ pub fn dispatch(
                 data_json: .Some("{\"help\":${std.json.encode(text)}}"),
             }
         }
-        "dev-generate-help" => {
-            let reg = ns.core.command.default_registry()
-            ns.core.ports.CommandOutcome {
-                exit_code: 0,
-                summary: "Generated help metadata for ${reg.commands.len()} commands.",
-                data_json: .Some("{\"commandCount\":${reg.commands.len()}}"),
-            }
-        }
-        "dev-generate-messages" => {
-            ns.core.ports.CommandOutcome {
-                exit_code: 0,
-                summary: "Validated structured CliError code catalog.",
-                data_json: .Some("{\"status\":\"ok\"}"),
-            }
-        }
+        "dev-generate-help" => handle_dev_generate_help()
+        "dev-generate-messages" => handle_dev_generate_messages()
         _ => fail ns.core.error.unknown_command(command_id, .None)
     }
 }

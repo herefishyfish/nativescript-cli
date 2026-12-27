@@ -64,7 +64,7 @@ pub fn extract_global_options(raw_args: Vec<str>) -> PreparsedCli {
                 global.log_level = .Trace
                 i += 1
             }
-            "--no-hooks" => {
+            "--no-hooks" if !in_delegated_args => {
                 global.no_hooks = true
                 i += 1
             }
@@ -167,7 +167,7 @@ pub fn strip_leading_command_words(remaining: Vec<str>, attempted: str) -> Vec<s
 }
 
 priv fn env_flag_set(name: str) -> bool needs { std.sys.Env } {
-    match std.sys.Env.var(name) {
+    match ns.fs.env_var_ci(name) {
         .Some(v) => {
             let low = std.text.ascii_lower_str(v.trim())
             !low.is_empty() && low != "0" && low != "false"
@@ -351,7 +351,13 @@ priv fn dispatch_wired(
             if maybe_delegate_local_cli(raw_args, pre.global) is .Some(code) {
                 return code
             }
-            ns.tui.app.run_tui(pre.global.project_path, .Overview)
+            ns.tui.app.run_tui_with_options(ns.tui.app.TuiLaunchOptions {
+                project_dir: pre.global.project_path.clone(),
+                profile_dir: pre.global.profile_dir.clone(),
+                config_name: pre.global.config_name.clone(),
+                no_hooks: pre.global.no_hooks,
+                initial_tab: .Overview,
+            })
         }
         .Matched { command_id, remaining_args } => {
             if maybe_delegate_local_cli(raw_args, pre.global) is .Some(code) {
@@ -400,6 +406,7 @@ priv fn run_with_live_layers(
 } {
     let profile_override = pre.global.profile_dir.clone()
     let path_override = pre.global.project_path.clone()
+    let config_override = pre.global.config_name.clone()
     let no_hooks = pre.global.no_hooks
     let verbose = pre.global.verbose
     let output_mode = pre.global.output_mode
@@ -410,7 +417,7 @@ priv fn run_with_live_layers(
         ns.infra.settings.SettingsStoreLive(profile_override),
         ns.infra.config_loader.ConfigLoaderLive,
         ns.infra.package_manager.PackageManagerLive,
-        ns.infra.hooks.HookRunnerLive(no_hooks),
+        ns.infra.hooks.HookRunnerLive.WithConfig(no_hooks, config_override),
         ns.infra.extensions.ExtensionHostLive,
         ns.infra.scanner.ProjectScannerLive,
         ns.platforms.bundler.Bundler.Live,
@@ -423,7 +430,6 @@ priv fn run_with_live_layers(
         ns.platforms.scaffold.ScaffoldService.Live,
         ns.platforms.scaffold.ScaffoldService.WithHooks,
         ns.platforms.appstore.AppStoreService.Live,
-        ns.platforms.livesync_engine.LiveSyncEngine.Live,
         ns.cli.dispatch.CommandExecutor.Styled(colors.stdout),
         ns.cli.dispatch.CommandExecutor.WithHooks,
     } {

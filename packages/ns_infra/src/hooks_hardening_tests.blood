@@ -402,3 +402,107 @@ module.exports = function($$projectData) {
         assert !ns.fs.path_exists(rf_path)
     }
 }
+
+test "R3 inline hooks resolve platform:runner host maps, skip unmatched OS cleanly, and lock/verify all contained runners" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    let host_os = ns.core.model.HostOs.current()
+    let expected_name = match host_os {
+        .Windows => "win-arm64.ps1"
+        .MacOs => "mac-arm64.sh"
+        .Linux => "lin-arm64.sh"
+        .Other => "fallback.js"
+    }
+    let other_runner_path = match host_os {
+        .Windows => "/hmap/scripts/mac-arm64.sh"
+        _ => "/hmap/scripts/win-arm64.ps1"
+    }
+    let unmatched_config_runners = match host_os {
+        .Windows => "{ macos: 'scripts/only-mac.sh', linux: 'scripts/only-lin.sh' }"
+        .MacOs => "{ windows: 'scripts/only-win.ps1', linux: 'scripts/only-lin.sh' }"
+        _ => "{ windows: 'scripts/only-win.ps1', macos: 'scripts/only-mac.sh' }"
+    }
+
+    let arch_env = std.sys.EnvMap.empty()
+        .set("PROCESSOR_ARCHITECTURE", "ARM64")?
+        .set("HOSTTYPE", "aarch64")?
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Fixed(move arch_env),
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(false),
+    } {
+        std.sys.Fs.make_dir_all("/hmap/scripts")?
+        std.sys.write_text("/hmap/scripts/win-arm64.ps1", "Write-Output 'win-arm64'\n")?
+        std.sys.write_text("/hmap/scripts/mac-arm64.sh", "#!/bin/sh\necho mac-arm64\n")?
+        std.sys.write_text("/hmap/scripts/lin-arm64.sh", "#!/bin/sh\necho lin-arm64\n")?
+        std.sys.write_text("/hmap/scripts/fallback.js", "module.exports = () => {};\n")?
+        std.sys.write_text("/outside.sh", "#!/bin/sh\necho escape\n")?
+
+        std.sys.write_text(
+            "/hmap/nativescript.config.ts",
+            """
+export default {
+  id: 'org.host.runners',
+  hooks: [
+    {
+      type: 'before-prepare',
+      runners: {
+        'windows-arm64': 'scripts/win-arm64.ps1',
+        'macos-arm64': 'scripts/mac-arm64.sh',
+        'linux-arm64': 'scripts/lin-arm64.sh',
+        default: 'scripts/fallback.js',
+        other: '../outside.sh'
+      }
+    },
+    {
+      type: 'after-prepare',
+      runners: $unmatched_config_runners
+    }
+  ]
+};
+""",
+        )?
+
+        // 1. list_hooks resolves only the active OS+arch runner and cleanly skips the unmatched OS entry
+        let listed = ns.core.ports.HookRunner.list_hooks("/hmap")?
+        assert listed.len() == 1
+        assert listed[0].hook_type == "before-prepare"
+        assert listed[0].name == expected_name
+
+        // 2. Running the unmatched-OS hook type is a clean no-op (zero errors, zero process calls)
+        ns.core.ports.HookRunner.run_hook("/hmap", "after-prepare", "{}")?
+
+        // 3. lock_hooks hashes ALL 4 existing contained runners (and ignores ../outside.sh!)
+        let locked = ns.core.ports.HookRunner.lock_hooks("/hmap")?
+        assert locked == 4u64
+        let lock_text = ns.fs.read_text_cli("/hmap/.ns-hooks.lock.json")?
+        assert lock_text.contains("scripts/win-arm64.ps1")
+        assert lock_text.contains("scripts/mac-arm64.sh")
+        assert lock_text.contains("scripts/lin-arm64.sh")
+        assert lock_text.contains("scripts/fallback.js")
+        assert !lock_text.contains("outside.sh")
+
+        // 4. verify_hooks succeeds cleanly across all 4 locked runners
+        let ver_ok = ns.core.ports.HookRunner.verify_hooks("/hmap")?
+        assert ver_ok.ok
+        assert ver_ok.matched == 4u64
+
+        // 5. Running the active resolved hook passes lockfile verification and invokes the right runner
+        ns.core.ports.HookRunner.run_hook("/hmap", "before-prepare", "{}")?
+
+        // 6. Tampering with an OTHER-OS runner is caught by verify_hooks as mismatched!
+        std.sys.write_text(other_runner_path, "# tampered other-os runner\n")?
+        let ver_bad = ns.core.ports.HookRunner.verify_hooks("/hmap")?
+        assert !ver_bad.ok
+        assert ver_bad.mismatched.len() == 1
+    }
+
+    let ran_count = std.sync.Shared.with_mutex(shared_proc, |mut st| st.calls.len())
+    assert ran_count == 1
+}

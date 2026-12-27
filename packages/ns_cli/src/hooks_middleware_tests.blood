@@ -4,14 +4,20 @@ priv struct MiddlewareTrace {
     pub events: Vec<str> = []
     pub payloads: Vec<str> = []
     pub next_exit_code: u8 = 0u8
+    pub fail_with: Option<ns.core.error.CliError> = .None
+    pub fail_hook_name: Option<str> = .None
 }
 
 priv layer TraceHookRunner(state: std.sync.Shared<std.sync.Mutex<MiddlewareTrace>>): ns.core.ports.HookRunner {
     fn list_hooks(_project_dir: str) -> Vec<ns.core.ports.DiscoveredHook> fails { ns.core.error.CliError } { [] }
     fn run_hook(project_dir: str, hook_name: str, hook_args_json: str) fails { ns.core.error.CliError } {
-        state.with_mutex { mut s =>
+        let should_fail = state.with_mutex { mut s =>
             s.events.push("hook:$hook_name@$project_dir")
             s.payloads.push(hook_args_json.clone())
+            s.fail_hook_name == .Some(hook_name.clone())
+        }
+        if should_fail {
+            fail ns.core.error.CliError.new(.HookFailed, "NS_HOOK_FAILED", "cleanup hook failed")
         }
     }
     fn run_hook_with_result(
@@ -34,9 +40,12 @@ priv layer TraceHookRunner(state: std.sync.Shared<std.sync.Mutex<MiddlewareTrace
 
 priv layer TraceCommandExecutor(state: std.sync.Shared<std.sync.Mutex<MiddlewareTrace>>): ns.core.ports.CommandExecutor {
     fn execute(req: ns.core.ports.CommandRequest) -> ns.core.ports.CommandOutcome fails { ns.core.error.CliError } {
-        let code = state.with_mutex { mut s =>
+        let (code, err_opt) = state.with_mutex { mut s =>
             s.events.push("exec:${req.command_id}")
-            s.next_exit_code
+            (s.next_exit_code, s.fail_with.clone())
+        }
+        if err_opt is .Some(err) {
+            fail err
         }
         ns.core.ports.CommandOutcome { exit_code: code, summary: "ok:${req.command_id}" }
     }
@@ -106,7 +115,7 @@ test "Tier 2 CommandExecutor.WithHooks fires onion middleware hooks, guards hook
 
         // 3. --no-hooks skips all command hooks
         let _ = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "doctor",
+            command_id: "doctor|*all",
             global: ns.core.model.GlobalOptions { project_path: .Some("/app"), no_hooks: true },
         })?
     }
@@ -123,7 +132,7 @@ test "Tier 2 CommandExecutor.WithHooks fires onion middleware hooks, guards hook
         "exec:hooks|install",
         "exec:hooks|lock",
         "exec:hooks|verify",
-        "exec:doctor",
+        "exec:doctor|*all",
     ]
     assert payloads.len() == 4
     // Before payload carries commandId + args + exitCode 0
@@ -146,13 +155,77 @@ test "Tier 2 CommandExecutor.WithHooks fires onion middleware hooks, guards hook
         ns.cli.dispatch.CommandExecutor.WithHooks,
     } {
         let _ = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "doctor",
+            command_id: "doctor|*all",
             global: ns.core.model.GlobalOptions {},
         })?
     }
 
     let out_events = out_trace.with_mutex { mut s => s.events.clone() }
-    assert out_events == ["exec:doctor"]
+    assert out_events == ["exec:doctor|*all"]
+}
+
+test "Q1.3 CommandExecutor.WithHooks skips unknown typo commands and fires after-* with errorCode on Err(CliError)" {
+    // 1. Unknown typo command `dcotro` MUST NOT fire before-command or after-command hooks!
+    let typo_trace = std.sync.Shared.new_mutex(MiddlewareTrace {})
+    defer std.sync.Shared.release_mutex(move typo_trace)
+
+    provide {
+        TraceProjectScanner(.Some("/app")),
+        TraceHookRunner(typo_trace),
+        TraceCommandExecutor(typo_trace),
+        ns.cli.dispatch.CommandExecutor.WithHooks,
+    } {
+        let _ = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "dcotro",
+            global: ns.core.model.GlobalOptions { project_path: .Some("/app") },
+        })?
+    }
+    let typo_events = typo_trace.with_mutex { mut s => s.events.clone() }
+    assert typo_events == ["exec:dcotro"]
+
+    // 2. Registered command returning Err(CliError) STILL fires after-<slug> and after-command
+    //    with exitCode + errorCode, and preserves/returns the original CliError even if after-<slug> fails!
+    let orig_err = ns.core.error.CliError.new(.BuildFailed, "NS_BUILD_BOOM", "gradle failed").with_exit(7u8)
+    let err_trace = std.sync.Shared.new_mutex(MiddlewareTrace {
+        fail_with: .Some(orig_err.clone()),
+        fail_hook_name: .Some("after-build-android"),
+    })
+    defer std.sync.Shared.release_mutex(move err_trace)
+
+    provide {
+        TraceProjectScanner(.Some("/app")),
+        TraceHookRunner(err_trace),
+        TraceCommandExecutor(err_trace),
+        ns.cli.dispatch.CommandExecutor.WithHooks,
+    } {
+        let res = try ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "build|android",
+            args: ["--release"],
+            global: ns.core.model.GlobalOptions { project_path: .Some("/app") },
+        })
+        assert res.is_err()
+        if res.err() is .Some(returned) {
+            assert returned.code == "NS_BUILD_BOOM"
+            assert returned.exit_code == 7u8
+            assert returned.kind is .BuildFailed
+        }
+    }
+
+    let err_events = err_trace.with_mutex { mut s => s.events.clone() }
+    let err_payloads = err_trace.with_mutex { mut s => s.payloads.clone() }
+    assert err_events == [
+        "hook:before-command@/app",
+        "hook:before-build-android@/app",
+        "exec:build|android",
+        "hook:after-build-android@/app",
+        "hook:after-command@/app",
+    ]
+    assert err_payloads.len() == 4
+    assert !err_payloads[0].contains("\"errorCode\"")
+    assert err_payloads[2].contains("\"exitCode\":7")
+    assert err_payloads[2].contains("\"errorCode\":\"NS_BUILD_BOOM\"")
+    assert err_payloads[3].contains("\"exitCode\":7")
+    assert err_payloads[3].contains("\"errorCode\":\"NS_BUILD_BOOM\"")
 }
 
 test "Tier 2 + Tier 3 live HookRunnerLive integration enforces lockfile and --no-hooks through CommandExecutor.WithHooks" {
@@ -173,23 +246,23 @@ test "Tier 2 + Tier 3 live HookRunnerLive integration enforces lockfile and --no
         TraceCommandExecutor(exec_trace),
         ns.cli.dispatch.CommandExecutor.WithHooks,
     } {
-        std.sys.Fs.make_dir_all("/liveproj/hooks/before-doctor")?
+        std.sys.Fs.make_dir_all("/liveproj/hooks/before-doctor-all")?
         std.sys.Fs.make_dir_all("/liveproj/hooks/after-command")?
         std.sys.write_text("/liveproj/package.json", "{\"name\":\"live-demo\",\"version\":\"1.0.0\"}")?
         std.sys.write_text("/liveproj/nativescript.config.ts", "export default { id: 'org.demo.live' };\n")?
-        std.sys.write_text("/liveproj/hooks/before-doctor/01.js", "module.exports = () => {};\n")?
+        std.sys.write_text("/liveproj/hooks/before-doctor-all/01.js", "module.exports = () => {};\n")?
         std.sys.write_text("/liveproj/hooks/after-command/01.js", "module.exports = () => {};\n")?
 
         let _ = ns.core.ports.HookRunner.lock_hooks("/liveproj")?
         let _ = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "doctor",
+            command_id: "doctor|*all",
             global: ns.core.model.GlobalOptions { project_path: .Some("/liveproj") },
         })?
 
-        // Tamper before-doctor hook -> lockfile verification blocks command BEFORE inner executor runs
-        std.sys.write_text("/liveproj/hooks/before-doctor/01.js", "module.exports = () => { /* evil */ };\n")?
+        // Tamper before-doctor-all hook -> lockfile verification blocks command BEFORE inner executor runs
+        std.sys.write_text("/liveproj/hooks/before-doctor-all/01.js", "module.exports = () => { /* evil */ };\n")?
         let blocked = try ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "doctor",
+            command_id: "doctor|*all",
             global: ns.core.model.GlobalOptions { project_path: .Some("/liveproj") },
         })
         assert blocked.is_err()
@@ -201,5 +274,5 @@ test "Tier 2 + Tier 3 live HookRunnerLive integration enforces lockfile and --no
     let proc_calls = fake.with_mutex { mut s => s.calls.len() }
     assert proc_calls == 2
     let exec_events = exec_trace.with_mutex { mut s => s.events.clone() }
-    assert exec_events == ["exec:doctor"]
+    assert exec_events == ["exec:doctor|*all"]
 }

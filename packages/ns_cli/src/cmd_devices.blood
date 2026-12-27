@@ -4,8 +4,15 @@ priv fn resolve_target_device(
     parsed: ns.core.model.ParsedArgs,
     platform_hint: Option<ns.core.model.PlatformKind>,
 ) -> ns.core.ports.DeviceInfo needs { ns.core.ports.DeviceBridge } fails { ns.core.error.CliError } {
+    let effective_hint: Option<ns.core.model.PlatformKind> = match platform_hint {
+        .Some(ph) => .Some(ph.clone())
+        .None => match parsed.flag_str("platform") {
+            .Some(raw) if !raw.trim().is_empty() => .Some(ns.core.model.PlatformKind.parse(raw))
+            _ => .None
+        }
+    }
     if parsed.flag_str("device") is .Some(id) {
-        if platform_hint is .Some(ph) {
+        if effective_hint is .Some(ph) {
             return ns.core.ports.DeviceInfo {
                 id: id.clone(),
                 name: id,
@@ -23,16 +30,13 @@ priv fn resolve_target_device(
                 }
             }
         }
-        return ns.core.ports.DeviceInfo {
-            id: id.clone(),
-            name: id,
-            platform: .Android,
-            os_version: "",
-            is_emulator: false,
-            state: .Connected,
-        }
+        fail ns.core.error.CliError.new(
+            .DeviceNotFound,
+            "NS_DEVICE_NOT_FOUND",
+            "Device '$id' was not found among connected devices or simulators, and no platform was specified.",
+        ).with_hint("Verify the device ID with `ns device list --available-devices`, or pass `--platform <platform>` explicitly.")
     }
-    let devs = ns.core.ports.DeviceBridge.list_devices(platform_hint, false)?
+    let devs = ns.core.ports.DeviceBridge.list_devices(effective_hint, false)?
     if devs.is_empty() {
         fail ns.core.error.CliError.new(
             .DeviceNotFound,
