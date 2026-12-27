@@ -1,0 +1,476 @@
+namespace ns.platforms.apple
+
+priv fn parse_platform_version_line(line: str, platform_sym: str) -> Option<str> {
+    let t = line.trim()
+    if !t.starts_with("platform") {
+        return .None
+    }
+    let colon_pos = (try t.find(":")).ok()
+    let .Some(cp) = colon_pos else { return .None }
+    let after_colon_v: view str = t[(cp + 1)..]
+    let after_colon = after_colon_v.to_owned()
+    if !after_colon.starts_with(platform_sym) {
+        return .None
+    }
+    let sym_len = platform_sym.len()
+    if after_colon.len() > sym_len {
+        let nxt = after_colon.byte(sym_len)
+        if nxt != ',' && nxt != ' ' && nxt != '\t' {
+            return .None
+        }
+    }
+    let comma_pos = (try after_colon.find(",")).ok()
+    let .Some(cmp) = comma_pos else { return .None }
+    let rest_v: view str = after_colon[(cmp + 1)..]
+    extract_quoted_value(rest_v.to_owned())
+}
+
+priv fn pick_higher_version(current: str, candidate: str) -> str {
+    let cur_ver = ns.platforms.doctor.extract_semver_token(current)
+    let cand_ver = ns.platforms.doctor.extract_semver_token(candidate)
+    match (cur_ver, cand_ver) {
+        (.Some(cv), .Some(nv)) => {
+            if semver.Version.cmp_precedence(nv, cv) is .Greater {
+                candidate.clone()
+            } else {
+                current.clone()
+            }
+        }
+        (.None, .Some(_)) => candidate.clone()
+        _ => current.clone()
+    }
+}
+
+priv fn line_starts_keyword(trimmed: str, kw: str) -> bool {
+    if !trimmed.starts_with(kw) {
+        return false
+    }
+    if trimmed.len() == kw.len() {
+        return true
+    }
+    let nxt = trimmed.byte(kw.len())
+    nxt == ' ' || nxt == '\t' || nxt == '(' || nxt == ';'
+}
+
+priv fn is_ruby_word_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_ruby_word_byte(c: u8) -> bool {
+    is_ruby_word_start(c) || (c >= '0' && c <= '9')
+}
+
+priv enum RubyTok {
+    Word(str)
+    Punct(str)
+    Atom
+}
+
+/// Tokenizes a single Ruby line, stripping `#` comments and replacing string literals with `.Atom`.
+priv fn tokenize_ruby_line(raw_line: str) -> Vec<RubyTok> {
+    let toks: Vec<RubyTok> = []
+    let n = raw_line.len()
+    let i: u64 = 0
+    while i < n {
+        let c = raw_line.byte(i)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+            continue
+        }
+        if c == '#' {
+            break
+        }
+        if c == '\'' || c == '"' {
+            let q = c
+            i += 1
+            while i < n {
+                if raw_line.byte(i) == '\\' && i + 1 < n {
+                    i += 2
+                } else if raw_line.byte(i) == q {
+                    i += 1
+                    break
+                } else {
+                    i += 1
+                }
+            }
+            toks.push(.Atom)
+            continue
+        }
+        if is_ruby_word_start(c) {
+            let start = i
+            i += 1
+            while i < n && is_ruby_word_byte(raw_line.byte(i)) {
+                i += 1
+            }
+            // Suffix `?` or `!` makes a method name (e.g. `end?`, `if!`), not a Ruby keyword.
+            if i < n && (raw_line.byte(i) == '?' || raw_line.byte(i) == '!') {
+                i += 1
+                toks.push(.Atom)
+                continue
+            }
+            // Trailing single `:` (not `::`) is a Ruby hash-key symbol label (e.g. `if: true`), not a keyword.
+            if i < n && raw_line.byte(i) == ':' && !(i + 1 < n && raw_line.byte(i + 1) == ':') {
+                i += 1
+                toks.push(.Punct(":"))
+                continue
+            }
+            let wv: view str = raw_line[start..i]
+            toks.push(.Word(wv.to_owned()))
+            continue
+        }
+        if c >= '0' && c <= '9' {
+            while i < n && ((raw_line.byte(i) >= '0' && raw_line.byte(i) <= '9') || raw_line.byte(i) == '_' || raw_line.byte(i) == '.') {
+                i += 1
+            }
+            toks.push(.Atom)
+            continue
+        }
+        // Multi-character operators we care about (`::`, `=>`, `==`, `!=`, `<=`, `>=`, `||`, `&&`, `||=`, `&&=`, `+=`, `-=`).
+        if i + 2 < n && ((c == '|' && raw_line.byte(i + 1) == '|' && raw_line.byte(i + 2) == '=')
+            || (c == '&' && raw_line.byte(i + 1) == '&' && raw_line.byte(i + 2) == '='))
+        {
+            let pv: view str = raw_line[i..(i + 3)]
+            toks.push(.Punct(pv.to_owned()))
+            i += 3
+            continue
+        }
+        if i + 1 < n {
+            let nxt = raw_line.byte(i + 1)
+            let is_two = (c == ':' && nxt == ':')
+                || (c == '=' && (nxt == '>' || nxt == '='))
+                || (c == '!' && nxt == '=')
+                || (c == '<' && nxt == '=')
+                || (c == '>' && nxt == '=')
+                || (c == '|' && nxt == '|')
+                || (c == '&' && nxt == '&')
+                || ((c == '+' || c == '-' || c == '*' || c == '/') && nxt == '=')
+            if is_two {
+                let pv: view str = raw_line[i..(i + 2)]
+                toks.push(.Punct(pv.to_owned()))
+                i += 2
+                continue
+            }
+        }
+        let sv: view str = raw_line[i..(i + 1)]
+        toks.push(.Punct(sv.to_owned()))
+        i += 1
+    }
+    toks
+}
+
+priv fn prev_allows_block_keyword(prev: Option<RubyTok>) -> bool {
+    match prev {
+        .None => true
+        .Some(.Punct(p)) => {
+            p == ";"
+                || p == "("
+                || p == "["
+                || p == ","
+                || p == "="
+                || p == "||="
+                || p == "&&="
+                || p == "+="
+                || p == "-="
+                || p == "*="
+                || p == "/="
+                || p == "=>"
+                || p == "|"
+                || p == "||"
+                || p == "&&"
+                || p == "!"
+                || p == "?"
+                || p == ":"
+        }
+        .Some(.Word(w)) => {
+            w == "then"
+                || w == "else"
+                || w == "elsif"
+                || w == "do"
+                || w == "and"
+                || w == "or"
+                || w == "not"
+        }
+        .Some(.Atom) => false
+    }
+}
+
+priv fn prev_is_member_or_symbol(prev: Option<RubyTok>) -> bool {
+    match prev {
+        .Some(.Punct(p)) => p == "." || p == "::" || p == ":"
+        _ => false
+    }
+}
+
+/// Advances Ruby block `depth` across `raw_line`, distinguishing block `if`/`unless`/`while`/`until`
+/// from inline statement modifiers (`expr if cond`, `next unless cond`, single-line `if cond; a; end`).
+/// Returns `true` if `depth` reached `0` during this line (closing the active `post_install` block).
+priv fn advance_ruby_hook_depth(raw_line: str, mut depth: u64) -> bool {
+    let toks = tokenize_ruby_line(raw_line)
+    let prev: Option<RubyTok> = .None
+    for tok in toks {
+        if tok is .Word(w) && !prev_is_member_or_symbol(prev) {
+            if w == "end" {
+                if depth > 0 {
+                    depth -= 1
+                    if depth == 0 {
+                        return true
+                    }
+                }
+            } else if w == "do"
+                || w == "def"
+                || w == "class"
+                || w == "module"
+                || w == "case"
+                || w == "begin"
+                || w == "for"
+            {
+                depth += 1
+            } else if w == "if" || w == "unless" || w == "while" || w == "until" {
+                if prev_allows_block_keyword(prev) {
+                    depth += 1
+                }
+            }
+        }
+        prev = .Some(tok.clone())
+    }
+    false
+}
+
+priv fn line_starts_post_install(raw_line: str) -> bool {
+    let toks = tokenize_ruby_line(raw_line)
+    if toks.len() < 2 {
+        return false
+    }
+    if !(toks[0] is .Word(w) && w == "post_install") {
+        return false
+    }
+    for i in 1..toks.len() {
+        if toks[i] is .Word(kw) && kw == "do" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_pod_name(trimmed: str) -> Option<str> {
+    if !line_starts_keyword(trimmed, "pod") {
+        return .None
+    }
+    let rest_v: view str = trimmed[3..]
+    extract_quoted_value(rest_v.to_owned())
+}
+
+priv fn parse_post_install_var(trimmed: str) -> str {
+    if (try trimmed.find("|")).ok() is .Some(p1) {
+        let after_v: view str = trimmed[(p1 + 1)..]
+        let after = after_v.to_owned()
+        if (try after.find("|")).ok() is .Some(p2) {
+            let name_v: view str = after[0..p2]
+            let name = name_v.to_owned().trim()
+            if !name.is_empty() {
+                return name
+            }
+        }
+    }
+    "installer"
+}
+
+priv struct PostInstallHook {
+    pub fn_name: str
+    pub param_name: str
+    pub body_lines: Vec<str>
+}
+
+priv struct ProcessedSnippet {
+    pub body_lines: Vec<str>
+    pub hooks: Vec<PostInstallHook>
+    pub max_platform: str
+}
+
+priv fn process_podfile_snippet(
+    snippet: str,
+    platform_sym: str,
+    current_max_platform: str,
+    mut hook_counter: u64,
+) -> (ProcessedSnippet, u64) {
+    let body_lines: Vec<str> = []
+    let hooks: Vec<PostInstallHook> = []
+    let max_plat = current_max_platform.clone()
+
+    let in_hook = false
+    let hook_depth: u64 = 0
+    let hook_var = "installer"
+    let hook_lines: Vec<str> = []
+
+    for raw_line in snippet.lines() {
+        let trimmed = raw_line.trim()
+        if in_hook {
+            let closed = advance_ruby_hook_depth(raw_line, mut hook_depth)
+            if closed {
+                hook_counter += 1
+                hooks.push(PostInstallHook {
+                    fn_name: "ns_post_install_$hook_counter",
+                    param_name: hook_var.clone(),
+                    body_lines: hook_lines.clone(),
+                })
+                hook_lines = []
+                in_hook = false
+                continue
+            }
+            hook_lines.push(raw_line.clone())
+            continue
+        }
+
+        if parse_platform_version_line(trimmed, platform_sym) is .Some(ver) {
+            max_plat = pick_higher_version(max_plat, ver)
+            continue
+        }
+
+        if line_starts_post_install(raw_line) {
+            in_hook = true
+            hook_depth = 1
+            hook_var = parse_post_install_var(trimmed)
+            hook_lines = []
+            continue
+        }
+
+        body_lines.push(raw_line.clone())
+    }
+
+    if in_hook && !hook_lines.is_empty() {
+        hook_counter += 1
+        hooks.push(PostInstallHook {
+            fn_name: "ns_post_install_$hook_counter",
+            param_name: hook_var,
+            body_lines: hook_lines,
+        })
+    }
+
+    (ProcessedSnippet { body_lines, hooks, max_platform: max_plat }, hook_counter)
+}
+
+/// Generates a conflict-safe CocoaPods `Podfile`:
+/// - Picks the highest `platform :<os>, '<ver>'` deployment target across app & plugins using `semver`.
+/// - Rewrites every `post_install` block into a unique `def ns_post_install_<N>(installer)` helper called from one unified `post_install`.
+/// - Honors `override_pods` by skipping plugin `pod` declarations already overridden by `app_podfile`.
+pub fn render_merged_podfile(
+    spec: AppleTargetSpec,
+    project_name: str,
+    app_podfile: Option<str>,
+    plugin_podfiles: Vec<str>,
+    override_pods: bool,
+) -> str {
+    let max_ver = spec.default_deployment_target.clone()
+    let hook_counter: u64 = 0
+    let all_hooks: Vec<PostInstallHook> = []
+    let app_body: Vec<str> = []
+    let app_pods: Set<str> = Set.new()
+
+    if app_podfile is .Some(app_txt) && !app_txt.trim().is_empty() {
+        let (proc_app, next_hc) = process_podfile_snippet(app_txt, spec.podfile_platform, max_ver, mut hook_counter)
+        hook_counter = next_hc
+        max_ver = proc_app.max_platform
+        app_body = proc_app.body_lines
+        for h in proc_app.hooks {
+            all_hooks.push(h.clone())
+        }
+        if override_pods {
+            for line in app_body {
+                if extract_pod_name(line.trim()) is .Some(pname) {
+                    let _ = app_pods.insert(pname)
+                }
+            }
+        }
+    }
+
+    let plugin_bodies: Vec<Vec<str>> = []
+    for snippet in plugin_podfiles {
+        if snippet.trim().is_empty() {
+            continue
+        }
+        let (proc_plug, next_hc) = process_podfile_snippet(snippet, spec.podfile_platform, max_ver, mut hook_counter)
+        hook_counter = next_hc
+        max_ver = proc_plug.max_platform
+        for h in proc_plug.hooks {
+            all_hooks.push(h.clone())
+        }
+        let filtered: Vec<str> = []
+        for line in proc_plug.body_lines {
+            if override_pods {
+                if extract_pod_name(line.trim()) is .Some(pname) && app_pods.contains(pname) {
+                    filtered.push("# overridden by app Podfile: ${line.trim()}")
+                    continue
+                }
+            }
+            filtered.push(line.clone())
+        }
+        plugin_bodies.push(filtered)
+    }
+
+    let safe_name = ns.core.escape_single_quoted_js(project_name)
+    let b = std.bytes.Bytes.new()
+    b.push_str("use_frameworks!\n\n")
+    for h in all_hooks {
+        b.push_str("def ${h.fn_name}(${h.param_name})\n")
+        for hl in h.body_lines {
+            b.push_str(hl)
+            b.push_byte('\n')
+        }
+        b.push_str("end\n\n")
+    }
+    b.push_str("target '$safe_name' do\n")
+    b.push_str("  platform :${spec.podfile_platform}, '$max_ver'\n")
+    if override_pods {
+        b.push_str("  # overridePods enabled\n")
+    }
+    if !app_body.is_empty() {
+        b.push_str("\n  # App Podfile\n")
+        for line in app_body {
+            if !line.trim().is_empty() {
+                b.push_str("  ")
+                b.push_str(line)
+                b.push_byte('\n')
+            }
+        }
+    }
+    for pbody in plugin_bodies {
+        if !pbody.is_empty() {
+            b.push_str("\n  # Plugin Podfile\n")
+            for line in pbody {
+                if !line.trim().is_empty() {
+                    b.push_str("  ")
+                    b.push_str(line)
+                    b.push_byte('\n')
+                }
+            }
+        }
+    }
+    b.push_str("end\n")
+    if !all_hooks.is_empty() {
+        b.push_str("\npost_install do |installer|\n")
+        for h in all_hooks {
+            b.push_str("  ${h.fn_name}(installer)\n")
+        }
+        b.push_str("end\n")
+    }
+    b.to_str() ?? ""
+}
+
+/// Builds the `ProcessSpec` for `pod install`, using `arch -x86_64 pod install` when `use_rosetta` is true.
+pub fn pod_install_spec(platform_dir: str, use_rosetta: bool) -> ns.core.ports.ProcessSpec {
+    if use_rosetta {
+        ns.core.ports.ProcessSpec {
+            program: "arch",
+            args: ["-x86_64", "pod", "install"],
+            cwd: .Some(platform_dir.clone()),
+            stream_tag: .Some("cocoapods"),
+        }
+    } else {
+        ns.core.ports.ProcessSpec {
+            program: "pod",
+            args: ["install"],
+            cwd: .Some(platform_dir.clone()),
+            stream_tag: .Some("cocoapods"),
+        }
+    }
+}

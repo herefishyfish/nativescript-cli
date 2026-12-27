@@ -42,7 +42,7 @@ test "apple_merge_plist_xml_deep_merges_dicts_and_injects_debug_url_scheme" {
         "",
     ], "\n")
 
-    let merged = merge_plist_xml(base_xml, overlay_xml)
+    let merged = merge_plist_xml(base_xml, overlay_xml, .OverlayWins)?
     assert merged.contains("<key>CFBundleName</key>")
     assert merged.contains("<string>DemoApp</string>")
     assert merged.contains("<key>NSCameraUsageDescription</key>")
@@ -52,14 +52,14 @@ test "apple_merge_plist_xml_deep_merges_dicts_and_injects_debug_url_scheme" {
     assert merged.contains("<string>arm64</string>")
 
     // Deduplicates repeated array entries on repeated merge.
-    let merged2 = merge_plist_xml(merged, overlay_xml)
+    let merged2 = merge_plist_xml(merged, overlay_xml, .OverlayWins)?
     assert merged2 == merged
 
     // Injects nsdebug-<app_id> URL scheme idempotently.
     let scheme = debug_url_scheme("org.nativescript.demo")
     assert scheme == "nsdebug-org.nativescript.demo"
-    let with_url1 = inject_plist_url_scheme(merged, scheme)
-    let with_url2 = inject_plist_url_scheme(with_url1, scheme)
+    let with_url1 = inject_plist_url_scheme(merged, scheme)?
+    let with_url2 = inject_plist_url_scheme(with_url1, scheme)?
     assert with_url1 == with_url2
     assert with_url2.contains("<key>CFBundleURLSchemes</key>")
     assert with_url2.contains("<string>nsdebug-org.nativescript.demo</string>")
@@ -67,10 +67,51 @@ test "apple_merge_plist_xml_deep_merges_dicts_and_injects_debug_url_scheme" {
     // Entitlements merge preserves arrays and booleans.
     let ent_base = "<plist version=\"1.0\"><dict><key>aps-environment</key><string>development</string></dict></plist>"
     let ent_over = "<plist version=\"1.0\"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"
-    let ent_merged = merge_plist_xml(ent_base, ent_over)
+    let ent_merged = merge_plist_xml(ent_base, ent_over, .AppWins)?
     assert ent_merged.contains("<key>aps-environment</key>")
     assert ent_merged.contains("<key>com.apple.security.app-sandbox</key>")
     assert ent_merged.contains("<true/>")
+}
+
+test "apple_plist_parse_errors_return_cli_error_instead_of_silently_wiping" {
+    let valid_xml = "<plist version=\"1.0\"><dict><key>CFBundleName</key><string>Demo</string></dict></plist>"
+    let broken_xml = "<plist version=\"1.0\"><dict><key>CFBundleName</key><string>Unclosed"
+    let mismatched_xml = "<plist version=\"1.0\"><dict><key>A</key><string>1</string></array></plist>"
+    let non_dict_xml = "<plist version=\"1.0\"><array><string>item</string></array></plist>"
+
+    // Malformed base must return CliError, NEVER silently replace base with overlay.
+    let res_bad_base = try merge_plist_xml(broken_xml, valid_xml, .OverlayWins)
+    assert res_bad_base.is_err()
+    match res_bad_base {
+        .Err(err) => {
+            assert err.kind == .ConfigInvalid
+            assert err.code == "NS_PLIST_PARSE"
+        }
+        .Ok(_) => assert false
+    }
+
+    // Malformed overlay must also return CliError.
+    let res_bad_overlay = try merge_plist_xml(valid_xml, mismatched_xml, .AppWins)
+    assert res_bad_overlay.is_err()
+
+    // Malformed base with empty overlay must also fail instead of silently passing garbage.
+    let res_bad_base_empty_ov = try merge_plist_xml(broken_xml, "", .OverlayWins)
+    assert res_bad_base_empty_ov.is_err()
+
+    // inject_plist_url_scheme must NOT silently wipe a malformed plist to an empty dict.
+    let res_inject_bad = try inject_plist_url_scheme(broken_xml, "nsdebug-org.acme.app")
+    assert res_inject_bad.is_err()
+    match res_inject_bad {
+        .Err(err) => {
+            assert err.kind == .ConfigInvalid
+            assert err.code == "NS_PLIST_PARSE"
+        }
+        .Ok(_) => assert false
+    }
+
+    // Non-dict root in inject_plist_url_scheme returns CliError.
+    let res_inject_arr = try inject_plist_url_scheme(non_dict_xml, "nsdebug-org.acme.app")
+    assert res_inject_arr.is_err()
 }
 
 test "apple_merge_xcconfig_app_overrides_win" {
@@ -144,6 +185,44 @@ test "apple_render_merged_podfile_highest_platform_and_post_install_rewriting" {
     assert rosetta.args[2] == "install"
 }
 
+test "apple_podfile_inline_ruby_if_unless_modifiers_do_not_drift_hook_depth" {
+    let spec = target_spec(.Ios)?
+    let plug = std.text.join([
+        "pod 'BeforePod'",
+        "post_install do |installer| # setup hook",
+        "  installer.pods_project.targets.each do |t| # iterate targets",
+        "    next if t.name == 'SkipMe'",
+        "    next unless t.respond_to?(:build_configurations)",
+        "    if t.name == 'OneLiner' then puts 'if do |x|' end",
+        "    unless t.name.empty?; puts 'ok'; end",
+        "    t.build_configurations.each do |c|",
+        "      c.build_settings['ENABLE_BITCODE'] = 'NO' if c.name == 'Release'",
+        "      c.build_settings['CODE_SIGNING_ALLOWED'] = 'NO' unless t.name == 'App'",
+        "      if c.name == 'Debug'",
+        "        c.build_settings['DEBUG_FLAG'] = '1'",
+        "      end # close debug if",
+        "    end",
+        "  end",
+        "end # close post_install",
+        "pod 'AfterPod', '~> 2.0'",
+        "",
+    ], "\n")
+
+    let out = render_merged_podfile(spec, "DemoApp", .None, [plug], false)
+    assert out.contains("def ns_post_install_1(installer)")
+    assert out.contains("  ns_post_install_1(installer)")
+    // Both BeforePod and AfterPod must remain in the target body, NOT swallowed into ns_post_install_1!
+    let target_idx = (try out.find("target 'DemoApp' do")).ok() ?? 999999
+    let after_pod_idx = (try out.find("pod 'AfterPod', '~> 2.0'")).ok() ?? 0
+    assert after_pod_idx > target_idx
+    // Verify ns_post_install_1 closed cleanly before `target 'DemoApp' do`.
+    let hook_section_v: view str = out[0..target_idx]
+    let hook_section = hook_section_v.to_owned()
+    assert !hook_section.contains("pod 'AfterPod'")
+    assert hook_section.contains("next if t.name == 'SkipMe'")
+    assert hook_section.contains("next unless t.respond_to?(:build_configurations)")
+}
+
 test "apple_parse_mobileprovision_cms_bytes_and_security_identities" {
     let plist_payload = std.text.join([
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
@@ -204,4 +283,42 @@ test "apple_parse_mobileprovision_cms_bytes_and_security_identities" {
     assert dist_match.is_some()
     let .Some(dm) = dist_match else { assert false; return }
     assert dm.sha1 == "FFEEDDCCBBAA99887766554433221100FFEEDDCC"
+}
+
+test "apple_signing_identity_matching_is_anchored_against_substring_false_positives" {
+    let ids: Vec<SigningIdentity> = [
+        SigningIdentity {
+            sha1: "1111111111111111111111111111111111111111",
+            name: "Apple Development: TEAM123 Distribution Corp (OTHER99999)",
+        },
+        SigningIdentity {
+            sha1: "2222222222222222222222222222222222222222",
+            name: "Apple Development: Acme (TEAM123) LLC (WRONG88888)",
+        },
+        SigningIdentity {
+            sha1: "3333333333333333333333333333333333333333",
+            name: "Apple Development: Acme Distribution LLC (TEAM123456)",
+        },
+        SigningIdentity {
+            sha1: "4444444444444444444444444444444444444444",
+            name: "Apple Distribution: Acme Development Inc. (TEAM123456)",
+        },
+    ]
+
+    // Prefix / substring team ID `"TEAM123"` must NOT match `TEAM123456`, company name `"TEAM123"`, or mid-string `"(TEAM123)"`.
+    assert match_signing_identity(ids, .Some("TEAM123"), false).is_none()
+
+    // For TEAM123456 with prefer_distribution = true, MUST pick the `Apple Distribution:` cert,
+    // NOT the `Apple Development: Acme Distribution LLC` cert!
+    let dist = match_signing_identity(ids, .Some("TEAM123456"), true)
+    assert dist.is_some()
+    let .Some(d) = dist else { assert false; return }
+    assert d.sha1 == "4444444444444444444444444444444444444444"
+
+    // For TEAM123456 with prefer_distribution = false, MUST pick the `Apple Development:` cert,
+    // NOT the `Apple Distribution: Acme Development Inc.` cert!
+    let dev = match_signing_identity(ids, .Some("team123456"), false)
+    assert dev.is_some()
+    let .Some(v) = dev else { assert false; return }
+    assert v.sha1 == "3333333333333333333333333333333333333333"
 }

@@ -1,568 +1,9 @@
 namespace ns.platforms.apple
 
-/// Parsed value inside an Apple XML property list (`.plist` or `.entitlements`).
-@derive(Eq, Show)
-pub enum PlistValue {
-    Dict(Vec<(str, PlistValue)>)
-    Array(Vec<PlistValue>)
-    String(str)
-    Integer(str)
-    Real(str)
-    Bool(bool)
-    Date(str)
-    Data(str)
-}
-
-/// Extracted metadata from an Apple `.mobileprovision` CMS envelope.
-@derive(Eq, Show, std.Json)
-pub struct ProvisioningProfileInfo {
-    pub uuid: str = ""
-    pub name: str = ""
-    pub team_identifier: Vec<str> = []
-    pub team_name: str = ""
-    pub expiration_date: str = ""
-    pub app_id_name: str = ""
-    pub provisioned_devices: Vec<str> = []
-}
-
-/// Parsed code-signing identity from `security find-identity -v -p codesigning`.
-@derive(Eq, Show, std.Json)
-pub struct SigningIdentity {
-    pub sha1: str
-    pub name: str
-}
-
-// =========================================================================
-// 1. XML Info.plist & Entitlements Deep-Merger (via xml.Scanner)
-// =========================================================================
-
-priv fn strip_doctype(xml_text: str) -> str {
-    let cur = xml_text.clone()
-    loop {
-        let .Some(pos) = (try cur.find("<!DOCTYPE")).ok() else { break }
-        let after = cur.len()
-        let i = pos + 9
-        let depth: u64 = 0
-        while i < after {
-            let c = cur.byte(i)
-            if c == '[' {
-                depth += 1
-            } else if c == ']' && depth > 0 {
-                depth -= 1
-            } else if c == '>' && depth == 0 {
-                i += 1
-                break
-            }
-            i += 1
-        }
-        let prefix: view str = cur[0..pos]
-        let suffix: view str = cur[i..]
-        cur = "${prefix.to_owned()}${suffix.to_owned()}"
-    }
-    cur
-}
-
-priv enum PlistFrame {
-    Dict { entries: Vec<(str, PlistValue)>, pending_key: Option<str> }
-    Array { items: Vec<PlistValue> }
-}
-
-priv fn push_plist_value(
-    mut stack: Vec<PlistFrame>,
-    mut root_out: Option<PlistValue>,
-    val: PlistValue,
-) {
-    if stack.is_empty() {
-        root_out = .Some(val.clone())
-        return
-    }
-    let idx = stack.len() - 1
-    let frame = stack[idx]
-    match frame {
-        .Dict { entries, pending_key } => {
-            if pending_key is .Some(k) {
-                let next_entries = entries.clone()
-                next_entries.push((k.clone(), val.clone()))
-                stack[idx] = .Dict { entries: next_entries, pending_key: .None }
-            }
-        }
-        .Array { items } => {
-            let next_items = items.clone()
-            next_items.push(val.clone())
-            stack[idx] = .Array { items: next_items }
-        }
-    }
-}
-
-/// Parses an XML property list string into a typed `PlistValue`.
-pub fn parse_plist_xml(xml_text: str) -> Option<PlistValue> {
-    let cleaned = strip_doctype(xml_text)
-    if cleaned.trim().is_empty() {
-        return .None
-    }
-    let scanner = xml.Scanner.new()
-    scanner.push(std.bytes.of_str(cleaned))
-    scanner.finish()
-
-    let stack: Vec<PlistFrame> = []
-    let root_out: Option<PlistValue> = .None
-    let active_tag: Option<str> = .None
-    let text_buf = std.bytes.Bytes.new()
-    let in_plist = false
-
-    loop {
-        let step = try {
-            scanner.next()?
-        } catch {
-            xml.Error.Malformed { .. }
-            | xml.Error.Truncated { .. }
-            | xml.Error.TooLarge { .. }
-            | xml.Error.TooManyAttributes { .. }
-            | xml.Error.WrongState { .. } => return .None
-        }
-        match step {
-            .Token { token } => {
-                let buf = scanner.buffer()
-                match token.kind {
-                    .StartTag => {
-                        let name = (try std.text.from_utf8_slice(token.qualified(buf))).ok() ?? ""
-                        if name == "plist" {
-                            in_plist = true
-                        } else if !in_plist && name == "dict" {
-                            in_plist = true
-                            stack.push(.Dict { entries: [], pending_key: .None })
-                        } else if in_plist {
-                            match name {
-                                "dict" => stack.push(.Dict { entries: [], pending_key: .None })
-                                "array" => stack.push(.Array { items: [] })
-                                "key" | "string" | "integer" | "real" | "date" | "data" => {
-                                    active_tag = .Some(name)
-                                    text_buf = std.bytes.Bytes.new()
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    .EmptyTag => {
-                        if !in_plist { continue }
-                        let name = (try std.text.from_utf8_slice(token.qualified(buf))).ok() ?? ""
-                        let empty_val: Option<PlistValue> = match name {
-                            "true" => .Some(.Bool(true))
-                            "false" => .Some(.Bool(false))
-                            "dict" => .Some(.Dict([]))
-                            "array" => .Some(.Array([]))
-                            "string" => .Some(.String(""))
-                            "data" => .Some(.Data(""))
-                            "date" => .Some(.Date(""))
-                            "integer" => .Some(.Integer("0"))
-                            "real" => .Some(.Real("0"))
-                            _ => .None
-                        }
-                        if empty_val is .Some(v) {
-                            push_plist_value(mut stack, mut root_out, v)
-                        }
-                    }
-                    .Text | .Cdata => {
-                        if active_tag.is_some() {
-                            if token.kind is .Cdata {
-                                text_buf.push_str(std.text.from_utf8_lossy(token.content(buf)))
-                            } else {
-                                text_buf.push_str(xml.decode(token.content(buf)))
-                            }
-                        }
-                    }
-                    .EndTag => {
-                        let name = (try std.text.from_utf8_slice(token.qualified(buf))).ok() ?? ""
-                        if name == "plist" {
-                            break
-                        }
-                        if !in_plist { continue }
-                        match name {
-                            "dict" => {
-                                if (try stack.pop()).ok() is .Some(frame) {
-                                    let val: PlistValue = match frame {
-                                        .Dict { entries, .. } => .Dict(entries)
-                                        .Array { items } => .Array(items)
-                                    }
-                                    push_plist_value(mut stack, mut root_out, val)
-                                }
-                            }
-                            "array" => {
-                                if (try stack.pop()).ok() is .Some(frame) {
-                                    let val: PlistValue = match frame {
-                                        .Array { items } => .Array(items)
-                                        .Dict { entries, .. } => .Dict(entries)
-                                    }
-                                    push_plist_value(mut stack, mut root_out, val)
-                                }
-                            }
-                            "key" => {
-                                let k = text_buf.to_str() ?? ""
-                                if !stack.is_empty() {
-                                    let idx = stack.len() - 1
-                                    if stack[idx] is .Dict { entries, .. } {
-                                        stack[idx] = .Dict { entries: entries.clone(), pending_key: .Some(k) }
-                                    }
-                                }
-                                active_tag = .None
-                            }
-                            "string" => {
-                                push_plist_value(mut stack, mut root_out, .String(text_buf.to_str() ?? ""))
-                                active_tag = .None
-                            }
-                            "integer" => {
-                                push_plist_value(mut stack, mut root_out, .Integer((text_buf.to_str() ?? "").trim()))
-                                active_tag = .None
-                            }
-                            "real" => {
-                                push_plist_value(mut stack, mut root_out, .Real((text_buf.to_str() ?? "").trim()))
-                                active_tag = .None
-                            }
-                            "date" => {
-                                push_plist_value(mut stack, mut root_out, .Date((text_buf.to_str() ?? "").trim()))
-                                active_tag = .None
-                            }
-                            "data" => {
-                                push_plist_value(mut stack, mut root_out, .Data((text_buf.to_str() ?? "").trim()))
-                                active_tag = .None
-                            }
-                            _ => {
-                                active_tag = .None
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            .NeedMore | .Eof => break
-        }
-    }
-    root_out
-}
-
-priv fn push_indent(mut out: std.bytes.Bytes, depth: u64) {
-    for _ in 0..depth {
-        out.push_byte('\t')
-    }
-}
-
-priv fn write_plist_value(val: PlistValue, depth: u64, mut out: std.bytes.Bytes) {
-    match val {
-        .Dict(entries) => {
-            if entries.is_empty() {
-                push_indent(mut out, depth)
-                out.push_str("<dict/>\n")
-                return
-            }
-            push_indent(mut out, depth)
-            out.push_str("<dict>\n")
-            for pair in entries {
-                push_indent(mut out, depth + 1)
-                out.push_str("<key>")
-                out.push_str(ns.core.escape_xml_text(pair.0))
-                out.push_str("</key>\n")
-                write_plist_value(pair.1, depth + 1, mut out)
-            }
-            push_indent(mut out, depth)
-            out.push_str("</dict>\n")
-        }
-        .Array(items) => {
-            if items.is_empty() {
-                push_indent(mut out, depth)
-                out.push_str("<array/>\n")
-                return
-            }
-            push_indent(mut out, depth)
-            out.push_str("<array>\n")
-            for item in items {
-                write_plist_value(item, depth + 1, mut out)
-            }
-            push_indent(mut out, depth)
-            out.push_str("</array>\n")
-        }
-        .String(s) => {
-            push_indent(mut out, depth)
-            out.push_str("<string>")
-            out.push_str(ns.core.escape_xml_text(s))
-            out.push_str("</string>\n")
-        }
-        .Integer(n) => {
-            push_indent(mut out, depth)
-            out.push_str("<integer>")
-            out.push_str(ns.core.escape_xml_text(n))
-            out.push_str("</integer>\n")
-        }
-        .Real(r) => {
-            push_indent(mut out, depth)
-            out.push_str("<real>")
-            out.push_str(ns.core.escape_xml_text(r))
-            out.push_str("</real>\n")
-        }
-        .Bool(b) => {
-            push_indent(mut out, depth)
-            if b {
-                out.push_str("<true/>\n")
-            } else {
-                out.push_str("<false/>\n")
-            }
-        }
-        .Date(d) => {
-            push_indent(mut out, depth)
-            out.push_str("<date>")
-            out.push_str(ns.core.escape_xml_text(d))
-            out.push_str("</date>\n")
-        }
-        .Data(d) => {
-            push_indent(mut out, depth)
-            out.push_str("<data>")
-            out.push_str(ns.core.escape_xml_text(d))
-            out.push_str("</data>\n")
-        }
-    }
-}
-
-/// Serializes a `PlistValue` back into standard Apple XML 1.0 plist text.
-pub fn render_plist_xml(root: PlistValue) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-    out.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
-    out.push_str("<plist version=\"1.0\">\n")
-    write_plist_value(root, 0, mut out)
-    out.push_str("</plist>\n")
-    out.to_str() ?? ""
-}
-
-priv fn plist_canonical(v: PlistValue) -> str {
-    let b = std.bytes.Bytes.new()
-    write_plist_value(v, 0, mut b)
-    b.to_str() ?? ""
-}
-
-priv fn merge_plist_values(base: PlistValue, overlay: PlistValue) -> PlistValue {
-    match base {
-        .Dict(b_entries) => {
-            match overlay {
-                .Dict(o_entries) => {
-                    let result: Vec<(str, PlistValue)> = []
-                    let seen: Set<str> = Set.new()
-                    for bpair in b_entries {
-                        let key: str = bpair.0.clone()
-                        let merged_val: PlistValue = bpair.1.clone()
-                        for opair in o_entries {
-                            if opair.0 == key {
-                                merged_val = merge_plist_values(merged_val, opair.1)
-                            }
-                        }
-                        let _ = seen.insert(key.clone())
-                        result.push((key.clone(), merged_val.clone()))
-                    }
-                    for opair in o_entries {
-                        if !seen.contains(opair.0) {
-                            let _ = seen.insert(opair.0.clone())
-                            result.push(opair.clone())
-                        }
-                    }
-                    .Dict(result)
-                }
-                _ => overlay
-            }
-        }
-        .Array(b_items) => {
-            match overlay {
-                .Array(o_items) => {
-                    let result: Vec<PlistValue> = []
-                    let seen: Set<str> = Set.new()
-                    for item in b_items {
-                        let sig = plist_canonical(item)
-                        if !seen.contains(sig) {
-                            let _ = seen.insert(sig)
-                            result.push(item.clone())
-                        }
-                    }
-                    for item in o_items {
-                        let sig = plist_canonical(item)
-                        if !seen.contains(sig) {
-                            let _ = seen.insert(sig)
-                            result.push(item.clone())
-                        }
-                    }
-                    .Array(result)
-                }
-                _ => overlay
-            }
-        }
-        _ => overlay
-    }
-}
-
-/// Deep-merges two XML `.plist` or `.entitlements` documents (`overlay_xml` merges into `base_xml`).
-pub fn merge_plist_xml(base_xml: str, overlay_xml: str) -> str {
-    if overlay_xml.trim().is_empty() {
-        return base_xml.clone()
-    }
-    if base_xml.trim().is_empty() {
-        return match parse_plist_xml(overlay_xml) {
-            .Some(v) => render_plist_xml(v)
-            .None => overlay_xml.clone()
-        }
-    }
-    let .Some(b_val) = parse_plist_xml(base_xml) else { return overlay_xml.clone() }
-    let .Some(o_val) = parse_plist_xml(overlay_xml) else { return base_xml.clone() }
-    render_plist_xml(merge_plist_values(b_val, o_val))
-}
-
-/// Builds the NativeScript debug URL scheme (`nsdebug-<sanitized_app_id>`).
-pub fn debug_url_scheme(app_id: str) -> str {
-    let raw = if app_id.trim().is_empty() { "org.nativescript.app" } else { app_id.trim() }
-    let out = std.bytes.Bytes.new()
-    out.push_str("nsdebug-")
-    for i in 0..raw.len() {
-        let c = raw.byte(i)
-        let ok = (c >= 'a' && c <= 'z')
-            || (c >= 'A' && c <= 'Z')
-            || (c >= '0' && c <= '9')
-            || c == '.'
-            || c == '-'
-        if ok {
-            out.push_byte(c)
-        } else {
-            out.push_byte('-')
-        }
-    }
-    out.to_str() ?? "nsdebug-org.nativescript.app"
-}
-
-priv fn dict_has_scheme(dict_entries: Vec<(str, PlistValue)>, scheme: str) -> bool {
-    for pair in dict_entries {
-        if pair.0 == "CFBundleURLSchemes" {
-            if pair.1 is .Array(items) {
-                for item in items {
-                    if item is .String(s) && s == scheme {
-                        return true
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Idempotently injects `scheme` into `CFBundleURLTypes` -> `CFBundleURLSchemes` of an `Info.plist`.
-pub fn inject_plist_url_scheme(plist_xml: str, scheme: str) -> str {
-    let clean_scheme = scheme.trim()
-    if clean_scheme.is_empty() {
-        return plist_xml.clone()
-    }
-    let root: PlistValue = parse_plist_xml(plist_xml) ?? .Dict([])
-    let entries = match root {
-        .Dict(es) => es
-        _ => return plist_xml.clone()
-    }
-
-    let url_types_idx: Option<u64> = .None
-    for i in 0..entries.len() {
-        if entries[i].0 == "CFBundleURLTypes" {
-            url_types_idx = .Some(i)
-            break
-        }
-    }
-
-    let new_scheme_entry: PlistValue = .Dict([
-        ("CFBundleTypeRole", .String("Editor")),
-        ("CFBundleURLName", .String(clean_scheme.clone())),
-        ("CFBundleURLSchemes", .Array([.String(clean_scheme.clone())])),
-    ])
-
-    match url_types_idx {
-        .Some(idx) => {
-            let existing = match entries[idx].1 {
-                .Array(items) => items.clone()
-                _ => []
-            }
-            for item in existing {
-                if item is .Dict(d_entries) && dict_has_scheme(d_entries, clean_scheme) {
-                    return render_plist_xml(.Dict(entries))
-                }
-            }
-            existing.push(new_scheme_entry)
-            entries[idx] = ("CFBundleURLTypes", .Array(existing))
-        }
-        .None => {
-            entries.push(("CFBundleURLTypes", .Array([new_scheme_entry])))
-        }
-    }
-    render_plist_xml(.Dict(entries))
-}
-
-// =========================================================================
-// 2. build.xcconfig Merger (App Overrides Win)
-// =========================================================================
-
-priv fn apply_xcconfig_text(
-    text: str,
-    mut includes: Vec<str>,
-    mut include_seen: Set<str>,
-    mut keys_order: Vec<str>,
-    mut kv: Map<str, str>,
-) {
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim()
-        if trimmed.is_empty() || trimmed.starts_with("//") {
-            continue
-        }
-        if trimmed.starts_with("#include") {
-            if !include_seen.contains(trimmed) {
-                let _ = include_seen.insert(trimmed.clone())
-                includes.push(trimmed.clone())
-            }
-            continue
-        }
-        let (raw_k, val_opt) = ns.core.split_eq(trimmed)
-        if val_opt is .Some(raw_v) {
-            let key = raw_k.trim()
-            if !key.is_empty() {
-                if !kv.contains(key) {
-                    keys_order.push(key.clone())
-                }
-                kv.insert(key, raw_v.trim())
-            }
-        }
-    }
-}
-
-/// Merges `build.xcconfig` files deduplicating `#include` lines and keys, with `base` (app config) winning over `overlays` (plugins).
-pub fn merge_xcconfig(base: str, overlays: Vec<str>) -> str {
-    let includes: Vec<str> = []
-    let include_seen: Set<str> = Set.new()
-    let keys_order: Vec<str> = []
-    let kv: Map<str, str> = Map.new()
-
-    for ov in overlays {
-        apply_xcconfig_text(ov, mut includes, mut include_seen, mut keys_order, mut kv)
-    }
-    apply_xcconfig_text(base, mut includes, mut include_seen, mut keys_order, mut kv)
-
-    let out = std.bytes.Bytes.new()
-    for inc_line in includes {
-        out.push_str(inc_line)
-        out.push_byte('\n')
-    }
-    if !includes.is_empty() && !keys_order.is_empty() {
-        out.push_byte('\n')
-    }
-    for k in keys_order {
-        let v = match kv.get_view(k) {
-            .Some(vv) => vv.to_owned()
-            .None => ""
-        }
-        out.push_str("$k = $v\n")
-    }
-    out.to_str() ?? ""
-}
-
-// =========================================================================
-// 3. Conflict-Safe CocoaPods Podfile Generator & Rosetta Spec
-// =========================================================================
+// Thin Apple native-project coordinator module.
+// Plist parsing/merging/rendering lives in `apple_plist.blood`,
+// CocoaPods Podfile generation in `apple_podfile.blood`,
+// and provisioning/signing identity parsing in `apple_signing.blood` (all under `ns.platforms.apple`).
 
 priv fn extract_quoted_value(raw: str) -> Option<str> {
     let i: u64 = 0
@@ -588,454 +29,314 @@ priv fn extract_quoted_value(raw: str) -> Option<str> {
     .None
 }
 
-priv fn parse_platform_version_line(line: str, platform_sym: str) -> Option<str> {
-    let t = line.trim()
-    if !t.starts_with("platform") {
-        return .None
-    }
-    let colon_pos = (try t.find(":")).ok()
-    let .Some(cp) = colon_pos else { return .None }
-    let after_colon_v: view str = t[(cp + 1)..]
-    let after_colon = after_colon_v.to_owned()
-    if !after_colon.starts_with(platform_sym) {
-        return .None
-    }
-    let sym_len = platform_sym.len()
-    if after_colon.len() > sym_len {
-        let nxt = after_colon.byte(sym_len)
-        if nxt != ',' && nxt != ' ' && nxt != '\t' {
-            return .None
-        }
-    }
-    let comma_pos = (try after_colon.find(",")).ok()
-    let .Some(cmp) = comma_pos else { return .None }
-    let rest_v: view str = after_colon[(cmp + 1)..]
-    extract_quoted_value(rest_v.to_owned())
-}
+/// Merges `build.xcconfig` files deduplicating `#include` lines and keys while preserving comments
+/// and existing lines in `base`. Keys in `base` win over `overlays` (and earlier overlays win over later ones).
+pub fn merge_xcconfig(base: str, overlays: Vec<str>) -> str {
+    let lines_out: Vec<str> = []
+    let seen_includes: Set<str> = Set.new()
+    let seen_keys: Set<str> = Set.new()
 
-priv fn pick_higher_version(current: str, candidate: str) -> str {
-    let cur_ver = ns.platforms.doctor.extract_semver_token(current)
-    let cand_ver = ns.platforms.doctor.extract_semver_token(candidate)
-    match (cur_ver, cand_ver) {
-        (.Some(cv), .Some(nv)) => {
-            if semver.Version.cmp_precedence(nv, cv) is .Greater {
-                candidate.clone()
-            } else {
-                current.clone()
-            }
-        }
-        (.None, .Some(_)) => candidate.clone()
-        _ => current.clone()
-    }
-}
-
-priv fn line_starts_keyword(trimmed: str, kw: str) -> bool {
-    if !trimmed.starts_with(kw) {
-        return false
-    }
-    if trimmed.len() == kw.len() {
-        return true
-    }
-    let nxt = trimmed.byte(kw.len())
-    nxt == ' ' || nxt == '\t' || nxt == '(' || nxt == ';'
-}
-
-priv fn line_opens_ruby_block(trimmed: str) -> bool {
-    if trimmed.is_empty() || trimmed.starts_with("#") {
-        return false
-    }
-    if trimmed == "do" || trimmed.ends_with(" do") {
-        return true
-    }
-    if (try trimmed.find(" do |")).ok() is .Some(_) {
-        return true
-    }
-    line_starts_keyword(trimmed, "if")
-        || line_starts_keyword(trimmed, "unless")
-        || line_starts_keyword(trimmed, "case")
-        || line_starts_keyword(trimmed, "def")
-        || line_starts_keyword(trimmed, "class")
-        || line_starts_keyword(trimmed, "module")
-        || line_starts_keyword(trimmed, "begin")
-        || line_starts_keyword(trimmed, "for")
-        || line_starts_keyword(trimmed, "while")
-        || line_starts_keyword(trimmed, "until")
-}
-
-priv fn line_is_ruby_end(trimmed: str) -> bool {
-    if trimmed == "end" {
-        return true
-    }
-    if trimmed.starts_with("end") && trimmed.len() > 3 {
-        let nxt = trimmed.byte(3)
-        return nxt == ' ' || nxt == '\t' || nxt == '#' || nxt == ';'
-    }
-    false
-}
-
-priv fn extract_pod_name(trimmed: str) -> Option<str> {
-    if !line_starts_keyword(trimmed, "pod") {
-        return .None
-    }
-    let rest_v: view str = trimmed[3..]
-    extract_quoted_value(rest_v.to_owned())
-}
-
-priv fn parse_post_install_var(trimmed: str) -> str {
-    if (try trimmed.find("|")).ok() is .Some(p1) {
-        let after_v: view str = trimmed[(p1 + 1)..]
-        let after = after_v.to_owned()
-        if (try after.find("|")).ok() is .Some(p2) {
-            let name_v: view str = after[0..p2]
-            let name = name_v.to_owned().trim()
-            if !name.is_empty() {
-                return name
-            }
-        }
-    }
-    "installer"
-}
-
-priv struct PostInstallHook {
-    pub fn_name: str
-    pub param_name: str
-    pub body_lines: Vec<str>
-}
-
-priv struct ProcessedSnippet {
-    pub body_lines: Vec<str>
-    pub hooks: Vec<PostInstallHook>
-    pub max_platform: str
-}
-
-priv fn process_podfile_snippet(
-    snippet: str,
-    platform_sym: str,
-    current_max_platform: str,
-    mut hook_counter: u64,
-) -> (ProcessedSnippet, u64) {
-    let body_lines: Vec<str> = []
-    let hooks: Vec<PostInstallHook> = []
-    let max_plat = current_max_platform.clone()
-
-    let in_hook = false
-    let hook_depth: u64 = 0
-    let hook_var = "installer"
-    let hook_lines: Vec<str> = []
-
-    for raw_line in snippet.lines() {
-        let trimmed = raw_line.trim()
-        if in_hook {
-            if line_is_ruby_end(trimmed) {
-                hook_depth -= 1
-                if hook_depth == 0 {
-                    hook_counter += 1
-                    hooks.push(PostInstallHook {
-                        fn_name: "ns_post_install_$hook_counter",
-                        param_name: hook_var.clone(),
-                        body_lines: hook_lines.clone(),
-                    })
-                    hook_lines = []
-                    in_hook = false
-                    continue
+    if !base.trim().is_empty() {
+        for raw_line in base.lines() {
+            let trimmed = raw_line.trim()
+            if trimmed.starts_with("#include") {
+                if !seen_includes.contains(trimmed) {
+                    let _ = seen_includes.insert(trimmed.clone())
+                    lines_out.push(raw_line.clone())
                 }
-            } else if line_opens_ruby_block(trimmed) {
-                hook_depth += 1
+                continue
             }
-            hook_lines.push(raw_line.clone())
-            continue
-        }
-
-        if parse_platform_version_line(trimmed, platform_sym) is .Some(ver) {
-            max_plat = pick_higher_version(max_plat, ver)
-            continue
-        }
-
-        if line_starts_keyword(trimmed, "post_install") && (trimmed.ends_with(" do") || (try trimmed.find(" do |")).ok().is_some()) {
-            in_hook = true
-            hook_depth = 1
-            hook_var = parse_post_install_var(trimmed)
-            hook_lines = []
-            continue
-        }
-
-        body_lines.push(raw_line.clone())
-    }
-
-    if in_hook && !hook_lines.is_empty() {
-        hook_counter += 1
-        hooks.push(PostInstallHook {
-            fn_name: "ns_post_install_$hook_counter",
-            param_name: hook_var,
-            body_lines: hook_lines,
-        })
-    }
-
-    (ProcessedSnippet { body_lines, hooks, max_platform: max_plat }, hook_counter)
-}
-
-/// Generates a conflict-safe CocoaPods `Podfile`:
-/// - Picks the highest `platform :<os>, '<ver>'` deployment target across app & plugins using `semver`.
-/// - Rewrites every `post_install` block into a unique `def ns_post_install_<N>(installer)` helper called from one unified `post_install`.
-/// - Honors `override_pods` by skipping plugin `pod` declarations already overridden by `app_podfile`.
-pub fn render_merged_podfile(
-    spec: AppleTargetSpec,
-    project_name: str,
-    app_podfile: Option<str>,
-    plugin_podfiles: Vec<str>,
-    override_pods: bool,
-) -> str {
-    let max_ver = spec.default_deployment_target.clone()
-    let hook_counter: u64 = 0
-    let all_hooks: Vec<PostInstallHook> = []
-    let app_body: Vec<str> = []
-    let app_pods: Set<str> = Set.new()
-
-    if app_podfile is .Some(app_txt) && !app_txt.trim().is_empty() {
-        let (proc_app, next_hc) = process_podfile_snippet(app_txt, spec.podfile_platform, max_ver, mut hook_counter)
-        hook_counter = next_hc
-        max_ver = proc_app.max_platform
-        app_body = proc_app.body_lines
-        for h in proc_app.hooks {
-            all_hooks.push(h.clone())
-        }
-        if override_pods {
-            for line in app_body {
-                if extract_pod_name(line.trim()) is .Some(pname) {
-                    let _ = app_pods.insert(pname)
-                }
-            }
-        }
-    }
-
-    let plugin_bodies: Vec<Vec<str>> = []
-    for snippet in plugin_podfiles {
-        if snippet.trim().is_empty() {
-            continue
-        }
-        let (proc_plug, next_hc) = process_podfile_snippet(snippet, spec.podfile_platform, max_ver, mut hook_counter)
-        hook_counter = next_hc
-        max_ver = proc_plug.max_platform
-        for h in proc_plug.hooks {
-            all_hooks.push(h.clone())
-        }
-        let filtered: Vec<str> = []
-        for line in proc_plug.body_lines {
-            if override_pods {
-                if extract_pod_name(line.trim()) is .Some(pname) && app_pods.contains(pname) {
-                    filtered.push("# overridden by app Podfile: ${line.trim()}")
-                    continue
-                }
-            }
-            filtered.push(line.clone())
-        }
-        plugin_bodies.push(filtered)
-    }
-
-    let safe_name = ns.core.escape_single_quoted_js(project_name)
-    let b = std.bytes.Bytes.new()
-    b.push_str("use_frameworks!\n\n")
-    for h in all_hooks {
-        b.push_str("def ${h.fn_name}(${h.param_name})\n")
-        for hl in h.body_lines {
-            b.push_str(hl)
-            b.push_byte('\n')
-        }
-        b.push_str("end\n\n")
-    }
-    b.push_str("target '$safe_name' do\n")
-    b.push_str("  platform :${spec.podfile_platform}, '$max_ver'\n")
-    if override_pods {
-        b.push_str("  # overridePods enabled\n")
-    }
-    if !app_body.is_empty() {
-        b.push_str("\n  # App Podfile\n")
-        for line in app_body {
-            if !line.trim().is_empty() {
-                b.push_str("  ")
-                b.push_str(line)
-                b.push_byte('\n')
-            }
-        }
-    }
-    for pbody in plugin_bodies {
-        if !pbody.is_empty() {
-            b.push_str("\n  # Plugin Podfile\n")
-            for line in pbody {
-                if !line.trim().is_empty() {
-                    b.push_str("  ")
-                    b.push_str(line)
-                    b.push_byte('\n')
-                }
-            }
-        }
-    }
-    b.push_str("end\n")
-    if !all_hooks.is_empty() {
-        b.push_str("\npost_install do |installer|\n")
-        for h in all_hooks {
-            b.push_str("  ${h.fn_name}(installer)\n")
-        }
-        b.push_str("end\n")
-    }
-    b.to_str() ?? ""
-}
-
-/// Builds the `ProcessSpec` for `pod install`, using `arch -x86_64 pod install` when `use_rosetta` is true.
-pub fn pod_install_spec(platform_dir: str, use_rosetta: bool) -> ns.core.ports.ProcessSpec {
-    if use_rosetta {
-        ns.core.ports.ProcessSpec {
-            program: "arch",
-            args: ["-x86_64", "pod", "install"],
-            cwd: .Some(platform_dir.clone()),
-            stream_tag: .Some("cocoapods"),
-        }
-    } else {
-        ns.core.ports.ProcessSpec {
-            program: "pod",
-            args: ["install"],
-            cwd: .Some(platform_dir.clone()),
-            stream_tag: .Some("cocoapods"),
-        }
-    }
-}
-
-// =========================================================================
-// 4. .mobileprovision CMS Extractor & Keychain Signing Identity Parser
-// =========================================================================
-
-priv fn extract_dict_str(entries: Vec<(str, PlistValue)>, key: str) -> str {
-    for pair in entries {
-        if pair.0 == key {
-            return match pair.1 {
-                .String(s) => s.clone()
-                .Date(d) => d.clone()
-                .Integer(n) => n.clone()
-                _ => ""
-            }
-        }
-    }
-    ""
-}
-
-priv fn extract_dict_str_array(entries: Vec<(str, PlistValue)>, key: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for pair in entries {
-        if pair.0 == key {
-            if pair.1 is .Array(items) {
-                for item in items {
-                    if item is .String(s) {
-                        out.push(s.clone())
+            lines_out.push(raw_line.clone())
+            if !trimmed.is_empty() && !trimmed.starts_with("//") {
+                let (raw_k, val_opt) = ns.core.split_eq(trimmed)
+                if val_opt.is_some() {
+                    let k = raw_k.trim()
+                    if !k.is_empty() {
+                        let _ = seen_keys.insert(k)
                     }
                 }
             }
-            break
         }
     }
-    out
-}
 
-/// Scans raw CMS/PKCS#7 `.mobileprovision` bytes for `<plist`..`</plist>` and extracts provisioning metadata.
-pub fn parse_mobileprovision_plist(raw_bytes: [u8]) -> Option<ProvisioningProfileInfo> {
-    let open_needle = std.bytes.of_str("<plist")
-    let close_needle = std.bytes.of_str("</plist>")
-    let start = std.bytes.find(raw_bytes, 0, raw_bytes.len(), open_needle.view_of())
-    if start >= raw_bytes.len() {
-        return .None
-    }
-    let close_pos = std.bytes.find(raw_bytes, start, raw_bytes.len(), close_needle.view_of())
-    if close_pos >= raw_bytes.len() {
-        return .None
-    }
-    let end = close_pos + close_needle.len()
-    let slice: [u8] = raw_bytes[start..end]
-    let xml_text = (try std.text.from_utf8_slice(slice)).ok()
-    let .Some(txt) = xml_text else { return .None }
-    let .Some(root) = parse_plist_xml(txt) else { return .None }
-    let entries = match root {
-        .Dict(es) => es
-        _ => return .None
-    }
-    .Some(ProvisioningProfileInfo {
-        uuid: extract_dict_str(entries, "UUID"),
-        name: extract_dict_str(entries, "Name"),
-        team_identifier: extract_dict_str_array(entries, "TeamIdentifier"),
-        team_name: extract_dict_str(entries, "TeamName"),
-        expiration_date: extract_dict_str(entries, "ExpirationDate"),
-        app_id_name: extract_dict_str(entries, "AppIDName"),
-        provisioned_devices: extract_dict_str_array(entries, "ProvisionedDevices"),
-    })
-}
-
-priv fn is_hex_str(s: str) -> bool {
-    if s.is_empty() {
-        return false
-    }
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-        if !ok { return false }
-    }
-    true
-}
-
-/// Parses `security find-identity -v -p codesigning` stdout into valid `SigningIdentity` entries.
-pub fn parse_security_identities(stdout: str) -> Vec<SigningIdentity> {
-    let out: Vec<SigningIdentity> = []
-    for raw_line in stdout.lines() {
-        let line = raw_line.trim()
-        if line.is_empty() || line.contains("CSSMERR_") {
+    for ov in overlays {
+        if ov.trim().is_empty() {
             continue
         }
-        let .Some(paren_pos) = (try line.find(")")).ok() else { continue }
-        let rest_v: view str = line[(paren_pos + 1)..]
-        let rest = rest_v.to_owned().trim()
-        let .Some(sp_pos) = (try rest.find(" ")).ok() else { continue }
-        let sha_v: view str = rest[0..sp_pos]
-        let sha1 = std.text.ascii_upper_str(sha_v.to_owned().trim())
-        if sha1.len() != 40 || !is_hex_str(sha1) {
-            continue
-        }
-        let after_sha_v: view str = rest[(sp_pos + 1)..]
-        let .Some(name) = extract_quoted_value(after_sha_v.to_owned()) else { continue }
-        if !name.is_empty() {
-            out.push(SigningIdentity { sha1, name })
-        }
-    }
-    out
-}
-
-/// Picks the best matching code-signing identity by optional `team_id` and distribution/development preference.
-pub fn match_signing_identity(
-    identities: Vec<SigningIdentity>,
-    team_id: Option<str>,
-    prefer_distribution: bool,
-) -> Option<SigningIdentity> {
-    let candidates: Vec<SigningIdentity> = match team_id {
-        .Some(tid) if !tid.trim().is_empty() => {
-            let clean = tid.trim()
-            let filtered: Vec<SigningIdentity> = []
-            for id in identities {
-                if id.name.contains("($clean)") || id.name.contains(clean) {
-                    filtered.push(id.clone())
+        for raw_line in ov.lines() {
+            let trimmed = raw_line.trim()
+            if trimmed.is_empty() || trimmed.starts_with("//") {
+                continue
+            }
+            if trimmed.starts_with("#include") {
+                if !seen_includes.contains(trimmed) {
+                    let _ = seen_includes.insert(trimmed.clone())
+                    lines_out.push(trimmed.clone())
+                }
+                continue
+            }
+            let (raw_k, val_opt) = ns.core.split_eq(trimmed)
+            if val_opt is .Some(raw_v) {
+                let k = raw_k.trim()
+                if !k.is_empty() && !seen_keys.contains(k) {
+                    let _ = seen_keys.insert(k.clone())
+                    lines_out.push("$k = ${raw_v.trim()}")
                 }
             }
-            filtered
-        }
-        _ => identities.clone()
-    }
-    if candidates.is_empty() {
-        return .None
-    }
-    for id in candidates {
-        let is_dist = id.name.contains("Distribution")
-        let is_dev = id.name.contains("Development") || id.name.contains("Developer")
-        if prefer_distribution && is_dist {
-            return .Some(id.clone())
-        }
-        if !prefer_distribution && is_dev {
-            return .Some(id.clone())
         }
     }
-    .Some(candidates[0].clone())
+
+    if lines_out.is_empty() {
+        return ""
+    }
+    let joined = std.text.join(lines_out, "\n")
+    if joined.ends_with("\n") { joined } else { "$joined\n" }
+}
+
+/// Sanitizes a project name for Xcode `.xcodeproj` / target / scheme identifiers.
+pub fn sanitize_apple_project_name(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let trimmed = raw.trim()
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+        if ok {
+            out.push_byte(c)
+        }
+    }
+    let res = out.to_str() ?? ""
+    if res.is_empty() { "App" } else { res }
+}
+
+priv fn rename_placeholder_tree(dir: str, old_name: str, new_name: str) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    if !ns.fs.is_dir(dir) {
+        return
+    }
+    let entries = ns.fs.list_dir_cli(dir)?
+    for entry in entries {
+        let cur_path = ns.fs.join_path(dir, entry.name)
+        if entry.kind is .Dir {
+            rename_placeholder_tree(cur_path, old_name, new_name)?
+        }
+        if entry.name.contains(old_name) {
+            let next_name = entry.name.replace(old_name, new_name)
+            let next_path = ns.fs.join_path(dir, next_name)
+            if cur_path != next_path && !ns.fs.path_exists(next_path) {
+                try {
+                    std.sys.Fs.rename(cur_path, next_path)?
+                } catch {
+                    e => fail ns.fs.io_to_cli(cur_path, e)
+                }
+            }
+        }
+    }
+}
+
+/// Renames `__PROJECT_NAME__.xcodeproj`, `__PROJECT_NAME__` dirs, `.xcscheme` files, and rewrites `project.pbxproj`.
+pub fn rename_apple_template_project(
+    plat_dir: str,
+    project_name: str,
+    app_id: str,
+) -> str needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let safe_name = sanitize_apple_project_name(project_name)
+    let ph = "__PROJECT_NAME__"
+    if safe_name != ph {
+        let ph_xc = ns.fs.join_path(plat_dir, "$ph.xcodeproj")
+        let dst_xc = ns.fs.join_path(plat_dir, "$safe_name.xcodeproj")
+        if ns.fs.is_dir(ph_xc) {
+            rename_placeholder_tree(ph_xc, ph, safe_name)?
+            if !ns.fs.path_exists(dst_xc) {
+                try {
+                    std.sys.Fs.rename(ph_xc, dst_xc)?
+                } catch {
+                    e => fail ns.fs.io_to_cli(ph_xc, e)
+                }
+            }
+        } else if ns.fs.is_dir(dst_xc) {
+            rename_placeholder_tree(dst_xc, ph, safe_name)?
+        }
+
+        let ph_src = ns.fs.join_path(plat_dir, ph)
+        let dst_src = ns.fs.join_path(plat_dir, safe_name)
+        if ns.fs.is_dir(ph_src) {
+            rename_placeholder_tree(ph_src, ph, safe_name)?
+            if !ns.fs.path_exists(dst_src) {
+                try {
+                    std.sys.Fs.rename(ph_src, dst_src)?
+                } catch {
+                    e => fail ns.fs.io_to_cli(ph_src, e)
+                }
+            }
+        } else if ns.fs.is_dir(dst_src) {
+            rename_placeholder_tree(dst_src, ph, safe_name)?
+        }
+    }
+
+    let pbx_path = ns.fs.join_path3(plat_dir, "$safe_name.xcodeproj", "project.pbxproj")
+    if ns.fs.read_text_opt(pbx_path) is .Some(pbx_text) {
+        let updated = ns.core.pbxproj.rename_project(pbx_text, ns.core.pbxproj.RenameProjectSpec {
+            old_name: ph,
+            new_name: safe_name.clone(),
+            bundle_id: app_id.clone(),
+        })
+        if updated != pbx_text {
+            ns.fs.write_text_atomic(pbx_path, updated)?
+        }
+    }
+    safe_name
+}
+
+priv fn collect_entitlements_in_dir(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !ns.fs.is_dir(dir) {
+        return out
+    }
+    let entries = (try ns.fs.list_dir_cli(dir)).ok() ?? []
+    for e in entries {
+        if e.kind is .File && e.name.ends_with(".entitlements") {
+            if ns.fs.read_text_opt(ns.fs.join_path(dir, e.name)) is .Some(txt) {
+                out.push(txt)
+            }
+        }
+    }
+    out
+}
+
+/// Merges `Info.plist` (injecting `nsdebug-<app_id>`), `.entitlements`, and `build.xcconfig`,
+/// and wires SwiftPM packages, `NativeSource` files, and plugin `.xcframework`/`.framework`/`.a` into `project.pbxproj`.
+pub fn configure_apple_native_project(
+    plat_dir: str,
+    proj_name: str,
+    spec: AppleTargetSpec,
+    cfg: ns.core.config.NativeScriptConfig,
+    res_src: str,
+    plugins: Vec<ns.core.plugins.PluginPackageInfo>,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let app_id = cfg.effective_app_id(spec.platform)
+    let pbx_path = ns.fs.join_path3(plat_dir, "$proj_name.xcodeproj", "project.pbxproj")
+    let pbx_opt = ns.fs.read_text_opt(pbx_path)
+    let pbx_text = pbx_opt.clone() ?? ""
+    let has_pbx = pbx_opt.is_some()
+
+    // 1. Merge Info.plist (app overrides win over template; plugin keys merge with AppWins) + inject debug URL scheme.
+    let plist_dst = ns.fs.join_path3(plat_dir, proj_name, "Info.plist")
+    let plist_merged = ns.fs.read_text_opt(plist_dst) ?? ""
+    let had_plist = !plist_merged.is_empty()
+    let app_plist_path = ns.fs.join_path(res_src, "Info.plist")
+    if ns.fs.read_text_opt(app_plist_path) is .Some(app_plist) {
+        plist_merged = merge_plist_xml(plist_merged, app_plist, .OverlayWins)?
+        had_plist = true
+    }
+    for p in plugins {
+        let plug_plist_path = ns.fs.join_path3(p.package_dir, "platforms", "${spec.platform_dir_name}/Info.plist")
+        if ns.fs.read_text_opt(plug_plist_path) is .Some(plug_plist) {
+            plist_merged = merge_plist_xml(plist_merged, plug_plist, .AppWins)?
+            had_plist = true
+        }
+    }
+    if had_plist {
+        plist_merged = inject_plist_url_scheme(plist_merged, debug_url_scheme(app_id))?
+        ns.fs.write_text_atomic(plist_dst, plist_merged)?
+    }
+
+    // 2. Merge .entitlements (preserving app-overridden keys) and track CODE_SIGN_ENTITLEMENTS path.
+    let ent_parts: Vec<str> = []
+    for txt in collect_entitlements_in_dir(res_src) {
+        ent_parts.push(txt.clone())
+    }
+    for p in plugins {
+        let p_dir = ns.fs.join_path3(p.package_dir, "platforms", spec.platform_dir_name)
+        for txt in collect_entitlements_in_dir(p_dir) {
+            ent_parts.push(txt.clone())
+        }
+    }
+    let ent_rel_opt: Option<str> = .None
+    if !ent_parts.is_empty() {
+        let ent_merged = ent_parts[0].clone()
+        let i: u64 = 1
+        while i < ent_parts.len() {
+            ent_merged = merge_plist_xml(ent_merged, ent_parts[i], .AppWins)?
+            i += 1
+        }
+        let ent_rel = "$proj_name/$proj_name.entitlements"
+        ns.fs.write_text_atomic(ns.fs.join_path(plat_dir, ent_rel), ent_merged)?
+        ent_rel_opt = .Some(ent_rel)
+    }
+
+    // 3. Merge build.xcconfig (app overrides win over plugin overlays while preserving existing platform lines).
+    let plat_xcconfig_path = ns.fs.join_path(plat_dir, "build.xcconfig")
+    let existing_plat_xcconfig = ns.fs.read_text_opt(plat_xcconfig_path) ?? ""
+    let app_xcconfig = ns.fs.read_text_opt(ns.fs.join_path(res_src, "build.xcconfig")) ?? ""
+    let xc_overlays: Vec<str> = []
+    for p in plugins {
+        let xc_path = ns.fs.join_path3(p.package_dir, "platforms", "${spec.platform_dir_name}/build.xcconfig")
+        if ns.fs.read_text_opt(xc_path) is .Some(txt) {
+            xc_overlays.push(txt)
+        }
+    }
+    if !app_xcconfig.trim().is_empty() || !xc_overlays.is_empty() {
+        if !existing_plat_xcconfig.trim().is_empty() {
+            xc_overlays.push(existing_plat_xcconfig)
+        }
+        let xc_merged = merge_xcconfig(app_xcconfig, xc_overlays)
+        ns.fs.write_text_atomic(plat_xcconfig_path, xc_merged)?
+    }
+
+    if !has_pbx {
+        return
+    }
+
+    // 4. Register plugin .xcframework / .framework / .a binaries in project.pbxproj.
+    for p in plugins {
+        let native_dir = ns.fs.join_path3(p.package_dir, "platforms", spec.platform_dir_name)
+        if !ns.fs.is_dir(native_dir) {
+            continue
+        }
+        let safe_plug = ns.platforms.android.sanitize_aar_name(p.name)
+        let entries = (try ns.fs.list_dir_cli(native_dir)).ok() ?? []
+        for e in entries {
+            let low = std.text.ascii_lower_str(e.name)
+            let is_xcfw = low.ends_with(".xcframework")
+            let is_fw = low.ends_with(".framework")
+            let is_lib = low.ends_with(".a")
+            if !is_xcfw && !is_fw && !is_lib {
+                continue
+            }
+            let src_item = ns.fs.join_path(native_dir, e.name)
+            let rel_dir = "plugins/$safe_plug"
+            let rel_path = "$rel_dir/${e.name}"
+            let dst_item = ns.fs.join_path(plat_dir, rel_path)
+            if e.kind is .Dir {
+                let _ = ns.fs.copy_dir_recursive(src_item, dst_item)?
+            } else if e.kind is .File {
+                ns.fs.copy_file_ensured(src_item, dst_item)?
+            }
+            pbx_text = ns.core.pbxproj.add_framework_reference(pbx_text, e.name, rel_path, is_xcfw || is_fw)
+            let search_key = if is_lib { "LIBRARY_SEARCH_PATHS" } else { "FRAMEWORK_SEARCH_PATHS" }
+            pbx_text = ns.core.pbxproj.append_search_path(pbx_text, search_key, "$(SRCROOT)/$rel_dir")
+        }
+    }
+
+    // 5. Idempotently wire SwiftPM packages (remote & local, target-scoped, embed), NativeSource files, and CODE_SIGN_ENTITLEMENTS.
+    let acfg = cfg.apple_config(spec.platform)
+    let native_src_paths: Vec<str> = []
+    for src in acfg.native_source {
+        if !src.path.trim().is_empty() {
+            native_src_paths.push(src.path.clone())
+        }
+    }
+    pbx_text = ns.core.pbxproj.apply_pbxproj_updates(
+        pbx_text,
+        acfg.spm_packages,
+        native_src_paths,
+        ent_rel_opt,
+    )
+
+    if pbx_opt is .Some(orig) && pbx_text != orig {
+        ns.fs.write_text_atomic(pbx_path, pbx_text)?
+    }
 }

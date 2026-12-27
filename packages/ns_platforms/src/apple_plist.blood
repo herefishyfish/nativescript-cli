@@ -1,0 +1,557 @@
+namespace ns.platforms.apple
+
+/// Parsed value inside an Apple XML property list (`.plist` or `.entitlements`).
+@derive(Eq, Show)
+pub enum PlistValue {
+    Dict(Vec<(str, PlistValue)>)
+    Array(Vec<PlistValue>)
+    String(str)
+    Integer(str)
+    Real(str)
+    Bool(bool)
+    Date(str)
+    Data(str)
+}
+
+/// Conflict-resolution policy when merging two XML property lists.
+@derive(Copy, Eq, Show)
+pub enum MergePolicy {
+    /// Incoming overlay values overwrite conflicting keys in base (e.g. app overriding template).
+    OverlayWins
+    /// Existing base values are preserved on scalar/type conflicts (e.g. plugin merging into app plist).
+    AppWins
+}
+
+priv fn plist_parse_error(context: str) -> ns.core.error.CliError {
+    ns.core.error.CliError.new(
+        .ConfigInvalid,
+        "NS_PLIST_PARSE",
+        "Failed to parse XML property list ($context).",
+    )
+}
+
+priv fn strip_doctype(xml_text: str) -> str {
+    let cur = xml_text.clone()
+    loop {
+        let .Some(pos) = (try cur.find("<!DOCTYPE")).ok() else { break }
+        let after = cur.len()
+        let i = pos + 9
+        let depth: u64 = 0
+        while i < after {
+            let c = cur.byte(i)
+            if c == '[' {
+                depth += 1
+            } else if c == ']' && depth > 0 {
+                depth -= 1
+            } else if c == '>' && depth == 0 {
+                i += 1
+                break
+            }
+            i += 1
+        }
+        let prefix: view str = cur[0..pos]
+        let suffix: view str = cur[i..]
+        cur = "${prefix.to_owned()}${suffix.to_owned()}"
+    }
+    cur
+}
+
+priv enum PlistFrame {
+    Dict { entries: Vec<(str, PlistValue)>, pending_key: Option<str> }
+    Array { items: Vec<PlistValue> }
+}
+
+priv fn push_plist_value(
+    mut stack: Vec<PlistFrame>,
+    mut root_out: Option<PlistValue>,
+    val: PlistValue,
+) -> bool {
+    if stack.is_empty() {
+        root_out = .Some(val.clone())
+        return true
+    }
+    let idx = stack.len() - 1
+    let frame = stack[idx]
+    match frame {
+        .Dict { entries, pending_key } => {
+            if pending_key is .Some(k) {
+                let next_entries = entries.clone()
+                next_entries.push((k.clone(), val.clone()))
+                stack[idx] = .Dict { entries: next_entries, pending_key: .None }
+                true
+            } else {
+                false
+            }
+        }
+        .Array { items } => {
+            let next_items = items.clone()
+            next_items.push(val.clone())
+            stack[idx] = .Array { items: next_items }
+            true
+        }
+    }
+}
+
+/// Parses an XML property list string into a typed `PlistValue`.
+pub fn parse_plist_xml(xml_text: str) -> Option<PlistValue> {
+    let cleaned = strip_doctype(xml_text)
+    if cleaned.trim().is_empty() {
+        return .None
+    }
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(cleaned))
+    scanner.finish()
+
+    let stack: Vec<PlistFrame> = []
+    let root_out: Option<PlistValue> = .None
+    let active_tag: Option<str> = .None
+    let text_buf = std.bytes.Bytes.new()
+    let in_plist = false
+    let saw_plist_wrapper = false
+    let closed_plist_wrapper = false
+
+    loop {
+        let step = try {
+            scanner.next()?
+        } catch {
+            xml.Error.Malformed { .. }
+            | xml.Error.Truncated { .. }
+            | xml.Error.TooLarge { .. }
+            | xml.Error.TooManyAttributes { .. }
+            | xml.Error.WrongState { .. } => return .None
+        }
+        match step {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let name = (try std.text.from_utf8_slice(token.qualified(buf))).ok() ?? ""
+                        if name == "plist" {
+                            in_plist = true
+                            saw_plist_wrapper = true
+                        } else if !in_plist && name == "dict" {
+                            in_plist = true
+                            stack.push(.Dict { entries: [], pending_key: .None })
+                        } else if in_plist {
+                            match name {
+                                "dict" => stack.push(.Dict { entries: [], pending_key: .None })
+                                "array" => stack.push(.Array { items: [] })
+                                "key" | "string" | "integer" | "real" | "date" | "data" => {
+                                    active_tag = .Some(name)
+                                    text_buf = std.bytes.Bytes.new()
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    .EmptyTag => {
+                        if !in_plist { continue }
+                        let name = (try std.text.from_utf8_slice(token.qualified(buf))).ok() ?? ""
+                        let empty_val: Option<PlistValue> = match name {
+                            "true" => .Some(.Bool(true))
+                            "false" => .Some(.Bool(false))
+                            "dict" => .Some(.Dict([]))
+                            "array" => .Some(.Array([]))
+                            "string" => .Some(.String(""))
+                            "data" => .Some(.Data(""))
+                            "date" => .Some(.Date(""))
+                            "integer" => .Some(.Integer("0"))
+                            "real" => .Some(.Real("0"))
+                            _ => .None
+                        }
+                        if empty_val is .Some(v) {
+                            if !push_plist_value(mut stack, mut root_out, v) {
+                                return .None
+                            }
+                        }
+                    }
+                    .Text | .Cdata => {
+                        if active_tag.is_some() {
+                            if token.kind is .Cdata {
+                                text_buf.push_str(std.text.from_utf8_lossy(token.content(buf)))
+                            } else {
+                                text_buf.push_str(xml.decode(token.content(buf)))
+                            }
+                        }
+                    }
+                    .EndTag => {
+                        let name = (try std.text.from_utf8_slice(token.qualified(buf))).ok() ?? ""
+                        if name == "plist" {
+                            closed_plist_wrapper = true
+                            break
+                        }
+                        if !in_plist { continue }
+                        match name {
+                            "dict" => {
+                                let .Some(frame) = (try stack.pop()).ok() else { return .None }
+                                let val: PlistValue = match frame {
+                                    .Dict { entries, pending_key } => {
+                                        if pending_key.is_some() { return .None }
+                                        .Dict(entries)
+                                    }
+                                    .Array { .. } => return .None
+                                }
+                                if !push_plist_value(mut stack, mut root_out, val) {
+                                    return .None
+                                }
+                            }
+                            "array" => {
+                                let .Some(frame) = (try stack.pop()).ok() else { return .None }
+                                let val: PlistValue = match frame {
+                                    .Array { items } => .Array(items)
+                                    .Dict { .. } => return .None
+                                }
+                                if !push_plist_value(mut stack, mut root_out, val) {
+                                    return .None
+                                }
+                            }
+                            "key" => {
+                                if active_tag != .Some("key") { return .None }
+                                let k = text_buf.to_str() ?? ""
+                                if stack.is_empty() { return .None }
+                                let idx = stack.len() - 1
+                                if stack[idx] is .Dict { entries, .. } {
+                                    stack[idx] = .Dict { entries: entries.clone(), pending_key: .Some(k) }
+                                } else {
+                                    return .None
+                                }
+                                active_tag = .None
+                            }
+                            "string" => {
+                                if active_tag != .Some("string") { return .None }
+                                if !push_plist_value(mut stack, mut root_out, .String(text_buf.to_str() ?? "")) {
+                                    return .None
+                                }
+                                active_tag = .None
+                            }
+                            "integer" => {
+                                if active_tag != .Some("integer") { return .None }
+                                if !push_plist_value(mut stack, mut root_out, .Integer((text_buf.to_str() ?? "").trim())) {
+                                    return .None
+                                }
+                                active_tag = .None
+                            }
+                            "real" => {
+                                if active_tag != .Some("real") { return .None }
+                                if !push_plist_value(mut stack, mut root_out, .Real((text_buf.to_str() ?? "").trim())) {
+                                    return .None
+                                }
+                                active_tag = .None
+                            }
+                            "date" => {
+                                if active_tag != .Some("date") { return .None }
+                                if !push_plist_value(mut stack, mut root_out, .Date((text_buf.to_str() ?? "").trim())) {
+                                    return .None
+                                }
+                                active_tag = .None
+                            }
+                            "data" => {
+                                if active_tag != .Some("data") { return .None }
+                                if !push_plist_value(mut stack, mut root_out, .Data((text_buf.to_str() ?? "").trim())) {
+                                    return .None
+                                }
+                                active_tag = .None
+                            }
+                            _ => {
+                                active_tag = .None
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+    if !stack.is_empty() || active_tag.is_some() {
+        return .None
+    }
+    if saw_plist_wrapper && !closed_plist_wrapper {
+        return .None
+    }
+    root_out
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    for _ in 0..depth {
+        out.push_byte('\t')
+    }
+}
+
+priv fn write_plist_value(val: PlistValue, depth: u64, mut out: std.bytes.Bytes) {
+    match val {
+        .Dict(entries) => {
+            if entries.is_empty() {
+                push_indent(mut out, depth)
+                out.push_str("<dict/>\n")
+                return
+            }
+            push_indent(mut out, depth)
+            out.push_str("<dict>\n")
+            for pair in entries {
+                push_indent(mut out, depth + 1)
+                out.push_str("<key>")
+                out.push_str(ns.core.escape_xml_text(pair.0))
+                out.push_str("</key>\n")
+                write_plist_value(pair.1, depth + 1, mut out)
+            }
+            push_indent(mut out, depth)
+            out.push_str("</dict>\n")
+        }
+        .Array(items) => {
+            if items.is_empty() {
+                push_indent(mut out, depth)
+                out.push_str("<array/>\n")
+                return
+            }
+            push_indent(mut out, depth)
+            out.push_str("<array>\n")
+            for item in items {
+                write_plist_value(item, depth + 1, mut out)
+            }
+            push_indent(mut out, depth)
+            out.push_str("</array>\n")
+        }
+        .String(s) => {
+            push_indent(mut out, depth)
+            out.push_str("<string>")
+            out.push_str(ns.core.escape_xml_text(s))
+            out.push_str("</string>\n")
+        }
+        .Integer(n) => {
+            push_indent(mut out, depth)
+            out.push_str("<integer>")
+            out.push_str(ns.core.escape_xml_text(n))
+            out.push_str("</integer>\n")
+        }
+        .Real(r) => {
+            push_indent(mut out, depth)
+            out.push_str("<real>")
+            out.push_str(ns.core.escape_xml_text(r))
+            out.push_str("</real>\n")
+        }
+        .Bool(b) => {
+            push_indent(mut out, depth)
+            if b {
+                out.push_str("<true/>\n")
+            } else {
+                out.push_str("<false/>\n")
+            }
+        }
+        .Date(d) => {
+            push_indent(mut out, depth)
+            out.push_str("<date>")
+            out.push_str(ns.core.escape_xml_text(d))
+            out.push_str("</date>\n")
+        }
+        .Data(d) => {
+            push_indent(mut out, depth)
+            out.push_str("<data>")
+            out.push_str(ns.core.escape_xml_text(d))
+            out.push_str("</data>\n")
+        }
+    }
+}
+
+/// Serializes a `PlistValue` back into standard Apple XML 1.0 plist text.
+pub fn render_plist_xml(root: PlistValue) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push_str("<plist version=\"1.0\">\n")
+    write_plist_value(root, 0, mut out)
+    out.push_str("</plist>\n")
+    out.to_str() ?? ""
+}
+
+priv fn plist_canonical(v: PlistValue) -> str {
+    let b = std.bytes.Bytes.new()
+    write_plist_value(v, 0, mut b)
+    b.to_str() ?? ""
+}
+
+priv fn merge_plist_values(base: PlistValue, overlay: PlistValue, policy: MergePolicy) -> PlistValue {
+    match base {
+        .Dict(b_entries) => {
+            match overlay {
+                .Dict(o_entries) => {
+                    let result: Vec<(str, PlistValue)> = []
+                    let seen: Set<str> = Set.new()
+                    for bpair in b_entries {
+                        let key: str = bpair.0.clone()
+                        let merged_val: PlistValue = bpair.1.clone()
+                        for opair in o_entries {
+                            if opair.0 == key {
+                                merged_val = merge_plist_values(merged_val, opair.1, policy)
+                            }
+                        }
+                        let _ = seen.insert(key.clone())
+                        result.push((key.clone(), merged_val.clone()))
+                    }
+                    for opair in o_entries {
+                        if !seen.contains(opair.0) {
+                            let _ = seen.insert(opair.0.clone())
+                            result.push(opair.clone())
+                        }
+                    }
+                    .Dict(result)
+                }
+                _ => match policy {
+                    .OverlayWins => overlay
+                    .AppWins => .Dict(b_entries.clone())
+                }
+            }
+        }
+        .Array(b_items) => {
+            match overlay {
+                .Array(o_items) => {
+                    let result: Vec<PlistValue> = []
+                    let seen: Set<str> = Set.new()
+                    for item in b_items {
+                        let sig = plist_canonical(item)
+                        if !seen.contains(sig) {
+                            let _ = seen.insert(sig)
+                            result.push(item.clone())
+                        }
+                    }
+                    for item in o_items {
+                        let sig = plist_canonical(item)
+                        if !seen.contains(sig) {
+                            let _ = seen.insert(sig)
+                            result.push(item.clone())
+                        }
+                    }
+                    .Array(result)
+                }
+                _ => match policy {
+                    .OverlayWins => overlay
+                    .AppWins => .Array(b_items.clone())
+                }
+            }
+        }
+        other => match policy {
+            .OverlayWins => overlay
+            .AppWins => other.clone()
+        }
+    }
+}
+
+/// Deep-merges two XML `.plist` or `.entitlements` documents according to `policy`.
+/// Returns `CliError` instead of silently discarding or wiping data when either document fails to parse.
+pub fn merge_plist_xml(
+    base_xml: str,
+    overlay_xml: str,
+    policy: MergePolicy,
+) -> str fails { ns.core.error.CliError } {
+    if base_xml.trim().is_empty() && overlay_xml.trim().is_empty() {
+        return ""
+    }
+    if overlay_xml.trim().is_empty() {
+        let .Some(_) = parse_plist_xml(base_xml) else {
+            fail plist_parse_error("base plist")
+        }
+        return base_xml.clone()
+    }
+    if base_xml.trim().is_empty() {
+        let .Some(o_val) = parse_plist_xml(overlay_xml) else {
+            fail plist_parse_error("overlay plist")
+        }
+        return render_plist_xml(o_val)
+    }
+    let .Some(b_val) = parse_plist_xml(base_xml) else {
+        fail plist_parse_error("base plist")
+    }
+    let .Some(o_val) = parse_plist_xml(overlay_xml) else {
+        fail plist_parse_error("overlay plist")
+    }
+    render_plist_xml(merge_plist_values(b_val, o_val, policy))
+}
+
+/// Builds the NativeScript debug URL scheme (`nsdebug-<sanitized_app_id>`).
+pub fn debug_url_scheme(app_id: str) -> str {
+    let raw = if app_id.trim().is_empty() { "org.nativescript.app" } else { app_id.trim() }
+    let out = std.bytes.Bytes.new()
+    out.push_str("nsdebug-")
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '.'
+            || c == '-'
+        if ok {
+            out.push_byte(c)
+        } else {
+            out.push_byte('-')
+        }
+    }
+    out.to_str() ?? "nsdebug-org.nativescript.app"
+}
+
+priv fn dict_has_scheme(dict_entries: Vec<(str, PlistValue)>, scheme: str) -> bool {
+    for pair in dict_entries {
+        if pair.0 == "CFBundleURLSchemes" {
+            if pair.1 is .Array(items) {
+                for item in items {
+                    if item is .String(s) && s == scheme {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Idempotently injects `scheme` into `CFBundleURLTypes` -> `CFBundleURLSchemes` of an `Info.plist`.
+/// Returns `CliError` if `plist_xml` cannot be parsed as a valid plist dictionary.
+pub fn inject_plist_url_scheme(
+    plist_xml: str,
+    scheme: str,
+) -> str fails { ns.core.error.CliError } {
+    let clean_scheme = scheme.trim()
+    if clean_scheme.is_empty() {
+        return plist_xml.clone()
+    }
+    let .Some(root) = parse_plist_xml(plist_xml) else {
+        fail plist_parse_error("Info.plist")
+    }
+    let entries = match root {
+        .Dict(es) => es
+        _ => fail plist_parse_error("Info.plist root must be <dict>")
+    }
+
+    let url_types_idx: Option<u64> = .None
+    for i in 0..entries.len() {
+        if entries[i].0 == "CFBundleURLTypes" {
+            url_types_idx = .Some(i)
+            break
+        }
+    }
+
+    let new_scheme_entry: PlistValue = .Dict([
+        ("CFBundleTypeRole", .String("Editor")),
+        ("CFBundleURLName", .String(clean_scheme.clone())),
+        ("CFBundleURLSchemes", .Array([.String(clean_scheme.clone())])),
+    ])
+
+    match url_types_idx {
+        .Some(idx) => {
+            let existing = match entries[idx].1 {
+                .Array(items) => items.clone()
+                _ => []
+            }
+            for item in existing {
+                if item is .Dict(d_entries) && dict_has_scheme(d_entries, clean_scheme) {
+                    return render_plist_xml(.Dict(entries))
+                }
+            }
+            existing.push(new_scheme_entry)
+            entries[idx] = ("CFBundleURLTypes", .Array(existing))
+        }
+        .None => {
+            entries.push(("CFBundleURLTypes", .Array([new_scheme_entry])))
+        }
+    }
+    render_plist_xml(.Dict(entries))
+}

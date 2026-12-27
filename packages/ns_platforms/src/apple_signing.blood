@@ -1,0 +1,203 @@
+namespace ns.platforms.apple
+
+/// Extracted metadata from an Apple `.mobileprovision` CMS envelope.
+@derive(Eq, Show, std.Json)
+pub struct ProvisioningProfileInfo {
+    pub uuid: str = ""
+    pub name: str = ""
+    pub team_identifier: Vec<str> = []
+    pub team_name: str = ""
+    pub expiration_date: str = ""
+    pub app_id_name: str = ""
+    pub provisioned_devices: Vec<str> = []
+}
+
+/// Parsed code-signing identity from `security find-identity -v -p codesigning`.
+@derive(Eq, Show, std.Json)
+pub struct SigningIdentity {
+    pub sha1: str
+    pub name: str
+}
+
+priv fn extract_dict_str(entries: Vec<(str, PlistValue)>, key: str) -> str {
+    for pair in entries {
+        if pair.0 == key {
+            return match pair.1 {
+                .String(s) => s.clone()
+                .Date(d) => d.clone()
+                .Integer(n) => n.clone()
+                _ => ""
+            }
+        }
+    }
+    ""
+}
+
+priv fn extract_dict_str_array(entries: Vec<(str, PlistValue)>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in entries {
+        if pair.0 == key {
+            if pair.1 is .Array(items) {
+                for item in items {
+                    if item is .String(s) {
+                        out.push(s.clone())
+                    }
+                }
+            }
+            break
+        }
+    }
+    out
+}
+
+/// Scans raw CMS/PKCS#7 `.mobileprovision` bytes for `<plist`..`</plist>` and extracts provisioning metadata.
+pub fn parse_mobileprovision_plist(raw_bytes: [u8]) -> Option<ProvisioningProfileInfo> {
+    let open_needle = std.bytes.of_str("<plist")
+    let close_needle = std.bytes.of_str("</plist>")
+    let start = std.bytes.find(raw_bytes, 0, raw_bytes.len(), open_needle.view_of())
+    if start >= raw_bytes.len() {
+        return .None
+    }
+    let close_pos = std.bytes.find(raw_bytes, start, raw_bytes.len(), close_needle.view_of())
+    if close_pos >= raw_bytes.len() {
+        return .None
+    }
+    let end = close_pos + close_needle.len()
+    let slice: [u8] = raw_bytes[start..end]
+    let xml_text = (try std.text.from_utf8_slice(slice)).ok()
+    let .Some(txt) = xml_text else { return .None }
+    let .Some(root) = parse_plist_xml(txt) else { return .None }
+    let entries = match root {
+        .Dict(es) => es
+        _ => return .None
+    }
+    .Some(ProvisioningProfileInfo {
+        uuid: extract_dict_str(entries, "UUID"),
+        name: extract_dict_str(entries, "Name"),
+        team_identifier: extract_dict_str_array(entries, "TeamIdentifier"),
+        team_name: extract_dict_str(entries, "TeamName"),
+        expiration_date: extract_dict_str(entries, "ExpirationDate"),
+        app_id_name: extract_dict_str(entries, "AppIDName"),
+        provisioned_devices: extract_dict_str_array(entries, "ProvisionedDevices"),
+    })
+}
+
+priv fn is_hex_str(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Parses `security find-identity -v -p codesigning` stdout into valid `SigningIdentity` entries.
+pub fn parse_security_identities(stdout: str) -> Vec<SigningIdentity> {
+    let out: Vec<SigningIdentity> = []
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.contains("CSSMERR_") {
+            continue
+        }
+        let .Some(paren_pos) = (try line.find(")")).ok() else { continue }
+        let rest_v: view str = line[(paren_pos + 1)..]
+        let rest = rest_v.to_owned().trim()
+        let .Some(sp_pos) = (try rest.find(" ")).ok() else { continue }
+        let sha_v: view str = rest[0..sp_pos]
+        let sha1 = std.text.ascii_upper_str(sha_v.to_owned().trim())
+        if sha1.len() != 40 || !is_hex_str(sha1) {
+            continue
+        }
+        let after_sha_v: view str = rest[(sp_pos + 1)..]
+        let .Some(name) = extract_quoted_value(after_sha_v.to_owned()) else { continue }
+        if !name.is_empty() {
+            out.push(SigningIdentity { sha1, name })
+        }
+    }
+    out
+}
+
+/// Checks whether `identity_name` ends with a whitespace-delimited `(<team_id>)` suffix (case-insensitive).
+priv fn identity_has_team_id(identity_name: str, team_id: str) -> bool {
+    let name = identity_name.trim()
+    let tid = team_id.trim()
+    if tid.is_empty() {
+        return false
+    }
+    let suffix = "($tid)"
+    if name.len() < suffix.len() {
+        return false
+    }
+    let tail_start = name.len() - suffix.len()
+    let tail_v: view str = name[tail_start..]
+    if std.text.ascii_upper_str(tail_v.to_owned()) != std.text.ascii_upper_str(suffix) {
+        return false
+    }
+    tail_start == 0 || name.byte(tail_start - 1) == ' ' || name.byte(tail_start - 1) == '\t'
+}
+
+/// Extracts the anchored certificate-type prefix before the first `:` (e.g. `"Apple Development"`).
+priv fn identity_cert_prefix(identity_name: str) -> str {
+    let name = identity_name.trim()
+    match (try name.find(":")).ok() {
+        .Some(colon_pos) => {
+            let v: view str = name[0..colon_pos]
+            v.to_owned().trim()
+        }
+        .None => ""
+    }
+}
+
+priv fn is_distribution_identity(identity_name: str) -> bool {
+    let prefix = identity_cert_prefix(identity_name)
+    prefix == "Apple Distribution"
+        || prefix == "iPhone Distribution"
+        || prefix == "iOS Distribution"
+        || prefix == "Mac App Distribution"
+        || prefix == "Developer ID Application"
+}
+
+priv fn is_development_identity(identity_name: str) -> bool {
+    let prefix = identity_cert_prefix(identity_name)
+    prefix == "Apple Development"
+        || prefix == "iPhone Developer"
+        || prefix == "iOS Development"
+        || prefix == "Mac Developer"
+}
+
+/// Picks the best matching code-signing identity by anchored trailing `(<team_id>)` and
+/// anchored certificate-type prefix (`Apple Distribution:` vs `Apple Development:`, etc.).
+pub fn match_signing_identity(
+    identities: Vec<SigningIdentity>,
+    team_id: Option<str>,
+    prefer_distribution: bool,
+) -> Option<SigningIdentity> {
+    let candidates: Vec<SigningIdentity> = match team_id {
+        .Some(tid) if !tid.trim().is_empty() => {
+            let clean = tid.trim()
+            let filtered: Vec<SigningIdentity> = []
+            for id in identities {
+                if identity_has_team_id(id.name, clean) {
+                    filtered.push(id.clone())
+                }
+            }
+            filtered
+        }
+        _ => identities.clone()
+    }
+    if candidates.is_empty() {
+        return .None
+    }
+    for id in candidates {
+        if prefer_distribution && is_distribution_identity(id.name) {
+            return .Some(id.clone())
+        }
+        if !prefer_distribution && is_development_identity(id.name) {
+            return .Some(id.clone())
+        }
+    }
+    .Some(candidates[0].clone())
+}

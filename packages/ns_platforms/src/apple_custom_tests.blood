@@ -362,11 +362,18 @@ test "apple_rename_template_configure_native_project_and_typings_args" {
     assert typings_args.contains("build")
 }
 
-test "apple_xcode_pbxproj_spm_remote_local_embed_sources_entitlements_and_idempotency" {
+test "apple_pbxproj_spm_remote_local_embed_sources_entitlements_and_idempotency" {
     let base_pbx = ns.core.pbxproj.rename_project(minimal_apple_pbxproj(), ns.core.pbxproj.RenameProjectSpec {
         old_name: "__PROJECT_NAME__",
         new_name: "DemoApp",
         bundle_id: "org.acme.demo",
+    })
+    // Add a Widget extension target to verify CODE_SIGN_ENTITLEMENTS stays main-target-only.
+    let with_widget = ns.core.pbxproj.add_widget_extension_target(base_pbx, ns.core.pbxproj.WidgetExtensionSpec {
+        widget_name: "DemoWidget",
+        bundle_id: "org.acme.demo.widget",
+        swift_rel_path: "DemoWidget/DemoWidget.swift",
+        info_plist_rel_path: "DemoWidget/Info.plist",
     })
 
     let spms: Vec<ns.core.config.SpmPackageSpec> = [
@@ -380,6 +387,7 @@ test "apple_xcode_pbxproj_spm_remote_local_embed_sources_entitlements_and_idempo
         ns.core.config.SpmPackageSpec {
             name: "LocalKit",
             libs: ["LocalKit"],
+            targets: ["DemoApp"],
             embed: true,
             path: .Some("../../packages/LocalKit"),
         },
@@ -391,7 +399,7 @@ test "apple_xcode_pbxproj_spm_remote_local_embed_sources_entitlements_and_idempo
     ]
     let ent: Option<str> = .Some("DemoApp/DemoApp.entitlements")
 
-    let first = ns.platforms.apple_xcode.apply_pbxproj_updates(base_pbx, spms, sources, ent)
+    let first = ns.core.pbxproj.apply_pbxproj_updates(with_widget, spms, sources, ent)
     assert first.contains("XCRemoteSwiftPackageReference")
     assert first.contains("https://github.com/Alamofire/Alamofire.git")
     assert first.contains("XCLocalSwiftPackageReference")
@@ -406,18 +414,36 @@ test "apple_xcode_pbxproj_spm_remote_local_embed_sources_entitlements_and_idempo
     assert first.contains("NativeUtil.h")
     assert first.contains("CODE_SIGN_ENTITLEMENTS = DemoApp/DemoApp.entitlements;")
 
+    // CODE_SIGN_ENTITLEMENTS must only be added to the main app target (1 config in minimal fixture), not widget configs.
+    let ent_count: u64 = 0
+    for line in first.lines() {
+        if line.contains("CODE_SIGN_ENTITLEMENTS = DemoApp/DemoApp.entitlements;") {
+            ent_count += 1
+        }
+    }
+    assert ent_count == 1
+
+    // Comment escaping prevents `*/` breakout inside generated PBX comments.
+    let escaped_pbx = ns.core.pbxproj.add_spm_package(first, ns.core.pbxproj.SpmPackageInput {
+        pkg_name: "Evil*/Pkg",
+        location: .Some(.Local { path: "../evil" }),
+        product_names: ["Evil*/Lib"],
+    })
+    assert !escaped_pbx.contains("/* Evil*/")
+    assert escaped_pbx.contains("Evil* /")
+
     // Deterministic 24-char uppercase hex ID check.
-    let id1 = ns.platforms.apple_xcode.deterministic_pbx_id("XCLocalSwiftPackageReference:LocalKit")
-    let id2 = ns.platforms.apple_xcode.deterministic_pbx_id("XCLocalSwiftPackageReference:LocalKit")
+    let id1 = ns.core.pbxproj.deterministic_pbx_id("XCLocalSwiftPackageReference:LocalKit")
+    let id2 = ns.core.pbxproj.deterministic_pbx_id("XCLocalSwiftPackageReference:LocalKit")
     assert id1 == id2
     assert id1.len() == 24
 
     // Idempotency: running apply_pbxproj_updates a second time produces identical output!
-    let second = ns.platforms.apple_xcode.apply_pbxproj_updates(first, spms, sources, ent)
+    let second = ns.core.pbxproj.apply_pbxproj_updates(first, spms, sources, ent)
     assert second == first
 }
 
-test "apple_xcode_merge_info_plist_preserves_app_keys_and_merge_xcconfig_preserves_lines" {
+test "apple_merge_plist_app_wins_preserves_app_keys_and_merge_xcconfig_preserves_lines" {
     let app_base = std.text.join([
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
         "<plist version=\"1.0\"><dict>",
@@ -432,13 +458,13 @@ test "apple_xcode_merge_info_plist_preserves_app_keys_and_merge_xcconfig_preserv
         "</dict></plist>",
     ], "\n")
 
-    let merged1 = ns.platforms.apple_xcode.merge_info_plist_xml(app_base, plugin_overlay)
+    let merged1 = merge_plist_xml(app_base, plugin_overlay, .AppWins)?
     assert merged1.contains("<string>AppCustomTitle</string>")
     assert merged1.contains("<string>App camera prompt</string>")
     assert !merged1.contains("<string>Plugin default prompt</string>")
     assert merged1.contains("<key>NSLocationWhenInUseUsageDescription</key>")
     assert merged1.contains("<string>Plugin location prompt</string>")
-    let merged2 = ns.platforms.apple_xcode.merge_info_plist_xml(merged1, plugin_overlay)
+    let merged2 = merge_plist_xml(merged1, plugin_overlay, .AppWins)?
     assert merged2 == merged1
 
     let existing_xc = std.text.join([
@@ -455,13 +481,13 @@ test "apple_xcode_merge_info_plist_preserves_app_keys_and_merge_xcconfig_preserv
         "OTHER_LDFLAGS = -ObjC",
         "",
     ], "\n")
-    let xc1 = ns.platforms.apple_xcode.merge_xcconfig(existing_xc, plugin_xc)
+    let xc1 = merge_xcconfig(existing_xc, [plugin_xc.clone()])
     assert xc1.contains("// App build settings")
     assert xc1.contains("IPHONEOS_DEPLOYMENT_TARGET = 16.0")
     assert !xc1.contains("IPHONEOS_DEPLOYMENT_TARGET = 14.0")
     assert xc1.contains("SWIFT_VERSION = 5.9")
     assert xc1.contains("OTHER_LDFLAGS = -ObjC")
     assert xc1.contains("#include \"PluginExtra.xcconfig\"")
-    let xc2 = ns.platforms.apple_xcode.merge_xcconfig(xc1, plugin_xc)
+    let xc2 = merge_xcconfig(xc1, [plugin_xc])
     assert xc2 == xc1
 }
