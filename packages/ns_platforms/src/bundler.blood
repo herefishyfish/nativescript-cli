@@ -1,5 +1,10 @@
 namespace ns.platforms.bundler
 
+/// Returns the platform-appropriate `npx` executable name (`npx.cmd` on Windows, `npx` elsewhere).
+pub fn npx_program() -> str {
+    if std.os.target() is .Windows { "npx.cmd" } else { "npx" }
+}
+
 /// Allocates a free ephemeral localhost TCP port using `std.sys.Net`.
 pub fn allocate_ephemeral_port() -> u16 needs { std.sys.Net } fails { ns.core.error.CliError } {
     let listener = try {
@@ -187,7 +192,7 @@ priv fn resolve_bundler_program(
         .Some(bin) => bin
         .None => {
             args.push(bin_name.clone())
-            if std.os.target() is .Windows { "npx.cmd" } else { "npx" }
+            npx_program()
         }
     }
 }
@@ -232,8 +237,8 @@ priv fn build_common_bundler_env(
     env
 }
 
-/// Builds the `ProcessSpec` for Webpack initial compilation (non-blocking even when `req.watch` is set,
-/// so `prepare` never hangs before native prepare).
+/// Builds the `ProcessSpec` for Webpack compilation (non-blocking even when `req.watch` is set,
+/// so `prepare` and watch rebuild cycles never hang).
 pub fn build_webpack_process_spec(
     req: ns.core.ports.BundleRequest,
     cfg: ns.core.config.NativeScriptConfig,
@@ -286,7 +291,7 @@ pub fn build_webpack_process_spec(
     }
 }
 
-/// Builds the `ProcessSpec` for Rspack initial compilation.
+/// Builds the `ProcessSpec` for Rspack compilation.
 pub fn build_rspack_process_spec(
     req: ns.core.ports.BundleRequest,
     cfg: ns.core.config.NativeScriptConfig,
@@ -382,68 +387,6 @@ priv fn build_custom_process_spec(
     }
 }
 
-/// Builds a persistent watch-mode / dev-server `ProcessSpec` for Webpack `--watch`, Rspack `--watch`,
-/// Vite dev server (`--host 127.0.0.1 --port <p>` with `NS_HMR_TOKEN` and `NATIVESCRIPT_RESOLVED_CONFIG`),
-/// or custom bundlers (`--watch`).
-pub fn build_watch_process_spec(
-    req: ns.core.ports.BundleRequest,
-    cfg: ns.core.config.NativeScriptConfig,
-    hmr_port: Option<u16>,
-    hmr_token: Option<str>,
-    resolved_config_json: Option<str>,
-) -> ns.core.ports.ProcessSpec needs { std.sys.Fs, std.sys.Env } {
-    let spec: ns.core.ports.ProcessSpec = match req.bundler {
-        .Webpack => {
-            let s = build_webpack_process_spec(req, cfg)
-            s.args.push("--watch")
-            s
-        }
-        .Rspack => {
-            let s = build_rspack_process_spec(req, cfg)
-            s.args.push("--watch")
-            s
-        }
-        .Vite => {
-            let env_json = build_bundler_env_json(req)
-            let env = build_common_bundler_env(req, env_json)
-            let port = hmr_port ?? 5173u16
-            env.insert("NATIVESCRIPT_PLATFORM", req.platform.canonical_name())
-            env.insert("NS_HMR_PORT", "$port")
-            if hmr_token is .Some(tok) {
-                env.insert("NS_HMR_TOKEN", tok.clone())
-            }
-            let args: Vec<str> = []
-            let program = resolve_bundler_program(req.project_dir, "vite", mut args)
-            if resolve_config_path(req.config_path, cfg.bundler_config_path, .None) is .Some(cfg_path) {
-                args.push("--config")
-                args.push(cfg_path)
-            }
-            args.push("--host")
-            args.push("127.0.0.1")
-            args.push("--port")
-            args.push("$port")
-            args.push("--mode")
-            args.push(if req.release { "production" } else { "development" })
-            ns.core.ports.ProcessSpec {
-                program,
-                args,
-                cwd: .Some(req.project_dir.clone()),
-                env,
-                stream_tag: .Some("vite-dev"),
-            }
-        }
-        .Custom(name) => {
-            let s = build_custom_process_spec(req, cfg, name)
-            s.args.push("--watch")
-            s
-        }
-    }
-    if resolved_config_json is .Some(rc) {
-        spec.env.insert("NATIVESCRIPT_RESOLVED_CONFIG", rc.clone())
-    }
-    spec
-}
-
 priv struct BundlerPlan {
     pub spec: ns.core.ports.ProcessSpec
     pub error_code: str
@@ -507,10 +450,78 @@ priv fn build_bundler_plan(
     }
 }
 
+/// Runs one compilation pass for `req` using an already-loaded `cfg`, copying any Vite staging output
+/// into `output_dir`. Shared by `Bundler.Live.compile` and incremental watch rebuilds.
+pub fn compile_bundle_with_cfg(
+    req: ns.core.ports.BundleRequest,
+    cfg: ns.core.config.NativeScriptConfig,
+    output_dir_override: Option<str>,
+) -> ns.core.ports.BundleResult needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Random,
+    ns.core.ports.ProcessRunner,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let start_ms = ns.fs.now_ms()
+    let bname = req.bundler.canonical_name()
+    ns.core.progress.ProgressSink.emit(.StageStart {
+        stage: "bundle",
+        detail: "Bundling with $bname for ${req.platform.canonical_name()}",
+    })
+
+    let out_dir = match output_dir_override {
+        .Some(d) if !d.trim().is_empty() => d.trim()
+        _ => platform_app_output_dir(
+            req.project_dir,
+            cfg.build_path,
+            cfg.project_name,
+            req.platform,
+        )
+    }
+
+    let plan = build_bundler_plan(req, cfg)?
+    let code = ns.core.ports.ProcessRunner.run_streaming(plan.spec)?
+    if code != 0 {
+        let elapsed = ns.fs.now_ms() - start_ms
+        ns.core.progress.ProgressSink.emit(.StageDone { stage: "bundle", elapsed_ms: elapsed, ok: false })
+        fail ns.core.error.CliError.new(
+            .BundlerFailed,
+            plan.error_code,
+            "${plan.label} failed with exit code $code",
+        )
+    }
+
+    if plan.staging_dir is .Some(staging) && ns.fs.is_dir(staging) {
+        let _ = ns.fs.copy_dir_recursive(staging, out_dir)?
+    }
+
+    if req.watch {
+        ns.core.progress.ProgressSink.emit(.LogLine {
+            source: bname,
+            level: .Info,
+            text: "Completed bundle compile for watch mode.",
+        })
+    }
+
+    let elapsed = ns.fs.now_ms() - start_ms
+    ns.core.progress.ProgressSink.emit(.StageDone { stage: "bundle", elapsed_ms: elapsed, ok: true })
+    ns.core.ports.BundleResult {
+        bundler: req.bundler.clone(),
+        output_dir: out_dir,
+        entry_main: .Some(plan.entry_main),
+        hmr_port: plan.hmr_port,
+        hmr_token: plan.hmr_token,
+    }
+}
+
 pub layer Bundler.Live: ns.core.ports.Bundler
     needs {
         std.sys.Fs,
         std.sys.Env,
+        std.sys.Process,
         std.sys.Net,
         std.sys.Clock,
         std.sys.Random,
@@ -528,13 +539,6 @@ pub layer Bundler.Live: ns.core.ports.Bundler
     }
 
     fn compile(req: ns.core.ports.BundleRequest) -> ns.core.ports.BundleResult fails { ns.core.error.CliError } {
-        let start_ms = ns.fs.now_ms()
-        let bname = req.bundler.canonical_name()
-        ns.core.progress.ProgressSink.emit(.StageStart {
-            stage: "bundle",
-            detail: "Bundling with $bname for ${req.platform.canonical_name()}",
-        })
-
         let cfg = ns.core.ports.ConfigLoader.load_project_config(
             req.project_dir,
             ns.core.config.ConfigEnv {
@@ -547,52 +551,14 @@ pub layer Bundler.Live: ns.core.ports.Bundler
             },
             .None,
         )?
-
-        let out_dir = platform_app_output_dir(
-            req.project_dir,
-            cfg.build_path,
-            cfg.project_name,
-            req.platform,
-        )
-
-        let plan = build_bundler_plan(req, cfg)?
-        let code = ns.core.ports.ProcessRunner.run_streaming(plan.spec)?
-        if code != 0 {
-            let elapsed = ns.fs.now_ms() - start_ms
-            ns.core.progress.ProgressSink.emit(.StageDone { stage: "bundle", elapsed_ms: elapsed, ok: false })
-            fail ns.core.error.CliError.new(
-                .BundlerFailed,
-                plan.error_code,
-                "${plan.label} failed with exit code $code",
-            )
-        }
-
-        if plan.staging_dir is .Some(staging) && ns.fs.is_dir(staging) {
-            let _ = ns.fs.copy_dir_recursive(staging, out_dir)?
-        }
-
-        if req.watch {
-            ns.core.progress.ProgressSink.emit(.LogLine {
-                source: bname,
-                level: .Info,
-                text: "Completed initial bundle compile for watch mode.",
-            })
-        }
-
-        let elapsed = ns.fs.now_ms() - start_ms
-        ns.core.progress.ProgressSink.emit(.StageDone { stage: "bundle", elapsed_ms: elapsed, ok: true })
-        ns.core.ports.BundleResult {
-            bundler: req.bundler.clone(),
-            output_dir: out_dir,
-            entry_main: .Some(plan.entry_main),
-            hmr_port: plan.hmr_port,
-            hmr_token: plan.hmr_token,
-        }
+        compile_bundle_with_cfg(req, cfg, .None)?
     }
 
     fn start_watch_session(
         req: ns.core.ports.WatchSessionRequest,
     ) -> ns.core.ports.WatchSessionReport fails { ns.core.error.CliError } {
-        ns.platforms.run_session.run_watch_loop(req)?
+        provide { std.sys.Signals.Live } {
+            ns.platforms.run_session.run_watch_loop(req)?
+        }
     }
 }

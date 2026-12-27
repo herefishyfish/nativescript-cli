@@ -156,6 +156,7 @@ test "bundler_vite_live_allocates_hmr_port_csprng_token_and_copies_staged_output
     provide {
         std.sys.Fs = std.sys.MemFs,
         std.sys.Env.Empty,
+        std.sys.Process.Test,
         std.sys.Net.Live,
         std.sys.Clock.Fixed,
         std.sys.Random.Live,
@@ -194,42 +195,53 @@ test "bundler_vite_live_allocates_hmr_port_csprng_token_and_copies_staged_output
     assert specs[0].env.contains("NS_HMR_TOKEN")
 }
 
-test "bundler_watch_process_spec_webpack_rspack_and_vite_dev_server" {
-    let cfg = ns.core.config.NativeScriptConfig { bundler_config_path: .Some("ns.bundler.config.ts") }
-    provide { std.sys.Fs = std.sys.MemFs, std.sys.Env.Empty } {
-        let wp = build_watch_process_spec(
-            ns.core.ports.BundleRequest { project_dir: "/p", platform: .Android, bundler: .Webpack, watch: true },
-            cfg,
-            .None,
-            .None,
-            .Some("{\"id\":\"org.test\"}"),
-        )
-        assert wp.args.contains("--watch")
-        assert wp.env.get_view("NATIVESCRIPT_RESOLVED_CONFIG").map { move v => v.to_owned() } == .Some("{\"id\":\"org.test\"}")
+test "bundler_npx_program_and_unified_watch_session" {
+    if std.os.target() is .Windows {
+        assert npx_program() == "npx.cmd"
+    } else {
+        assert npx_program() == "npx"
+    }
 
-        let rsp = build_watch_process_spec(
-            ns.core.ports.BundleRequest { project_dir: "/p", platform: .Android, bundler: .Rspack, watch: true },
-            cfg,
-            .None,
-            .None,
-            .None,
-        )
-        assert rsp.args.contains("build")
-        assert rsp.args.contains("--watch")
+    let state = std.sync.Shared.new_mutex(RecordedBundleCalls {})
+    defer std.sync.Shared.release_mutex(move state)
 
-        let vite = build_watch_process_spec(
-            ns.core.ports.BundleRequest { project_dir: "/p", platform: .Android, bundler: .Vite, watch: true, hmr: true },
-            cfg,
-            .Some(5199u16),
-            .Some("deadbeef01234567deadbeef01234567"),
-            .Some("{\"id\":\"org.vite\"}"),
-        )
-        assert !vite.args.contains("build")
-        assert vite.args.contains("--host")
-        assert vite.args.contains("127.0.0.1")
-        assert vite.args.contains("--port")
-        assert vite.args.contains("5199")
-        assert vite.env.get_view("NS_HMR_TOKEN").map { move v => v.to_owned() } == .Some("deadbeef01234567deadbeef01234567")
-        assert vite.env.get_view("NATIVESCRIPT_RESOLVED_CONFIG").map { move v => v.to_owned() } == .Some("{\"id\":\"org.vite\"}")
+    let cfg = ns.core.config.NativeScriptConfig {
+        project_name: "demo",
+        build_path: "custom-build",
+        bundler: .Some("vite"),
+    }
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Empty,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        ns.core.progress.ProgressSink.Null,
+        RecordingProcessRunner(state),
+        StaticConfigLoader(cfg),
+        NoopHookRunner,
+        Bundler.Live,
+    } {
+        std.sys.Fs.make_dir_all("/p/src")?
+        std.sys.Fs.make_dir_all("/p/out")?
+        let rep = ns.core.ports.Bundler.start_watch_session(ns.core.ports.WatchSessionRequest {
+            project_dir: "/p",
+            platform: .Android,
+            bundler: .Vite,
+            device_id: "emulator-5554",
+            is_emulator: true,
+            app_id: "org.nativescript.demo",
+            output_dir: "/p/out",
+            hmr: true,
+            hmr_port: .Some(5199u16),
+            poll_interval_ms: 0u64,
+            settle_ms: 0u64,
+            max_cycles: .Some(1u64),
+        })?
+        assert rep.cycles == 1u64
+        assert rep.hmr_origin == .Some("http://10.0.2.2:5199")
+        assert std.sys.Fs.exists("/p/custom-build/android/app/src/debug/AndroidManifest.xml")?
     }
 }

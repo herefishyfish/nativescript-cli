@@ -13,6 +13,38 @@ pub struct CustomPlatformRunners {
     pub open_script: Option<str> = .None
 }
 
+/// Target context for pluggable custom-platform device/runner operations.
+@derive(Eq, Show)
+pub struct CustomAppTarget {
+    pub project_dir: str
+    pub platform_name: str
+    pub device_id: str
+}
+
+/// Options for starting a debugger on a custom platform runner.
+@derive(Copy, Eq, Show)
+pub struct CustomDebugOptions {
+    pub port: u16
+    pub brk: bool = false
+    pub inspector: bool = true
+}
+
+priv struct CustomHookSpec {
+    pub project_dir: str
+    pub platform_name: str
+    pub binary: Option<str> = .None
+    pub binary_subcommand: Option<str> = .None
+    pub script: Option<str> = .None
+    pub script_prefix_args: Vec<str> = []
+    pub common_args: Vec<str> = []
+    pub error_kind: ns.core.error.ErrorKind = .DeviceActionFailed
+    pub fail_code: str
+    pub action_label: str
+    pub missing_code: Option<str> = .None
+    pub missing_message: str = ""
+    pub missing_hint: Option<str> = .None
+}
+
 /// Resolves the runtime package name for a custom platform (e.g. "windows" -> "@nativescript/windows").
 pub fn resolve_custom_runtime_package(
     cfg: ns.core.config.NativeScriptConfig,
@@ -22,8 +54,8 @@ pub fn resolve_custom_runtime_package(
         let parsed = (try std.json.Value.parse(raw.to_owned())).ok()
         if parsed is .Some(val) {
             if val.get_view("runtimePackageName") is .Some(rp) {
-                if rp.to_owned().as_str() is .Some(pkg) && !pkg.is_empty() {
-                    return pkg
+                if rp.to_owned().as_str() is .Some(pkg) && !pkg.trim().is_empty() {
+                    return pkg.trim()
                 }
             }
         }
@@ -31,25 +63,33 @@ pub fn resolve_custom_runtime_package(
     "@nativescript/$platform_name"
 }
 
-/// Resolves the custom runtime package name directly from `<projectDir>/nativescript.config.json`
-/// without requiring `ConfigLoader`, falling back to `@nativescript/<platform_name>`.
-pub fn resolve_runtime_package_from_project(
+priv fn load_custom_config(
     project_dir: str,
     platform_name: str,
-) -> str needs { std.sys.Fs } {
-    let cfg_path = ns.fs.join_path(project_dir, "nativescript.config.json")
-    if ns.fs.read_text_opt(cfg_path) is .Some(text) {
-        if (try std.json.Value.parse(text)).ok() is .Some(root) {
-            if root.get_view(platform_name) is .Some(block) {
-                if block.to_owned().get_view("runtimePackageName") is .Some(rp) {
-                    if rp.to_owned().as_str() is .Some(pkg) && !pkg.trim().is_empty() {
-                        return pkg.trim()
-                    }
-                }
-            }
-        }
-    }
-    "@nativescript/$platform_name"
+    command: str,
+    release: bool,
+    env_vars: Map<str, str>,
+) -> ns.core.config.NativeScriptConfig needs { ns.core.ports.ConfigLoader } fails { ns.core.error.CliError } {
+    ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv {
+            command: .Some(command.clone()),
+            platform: .Some(platform_name.clone()),
+            release,
+            env: env_vars.clone(),
+            project_dir: project_dir.clone(),
+        },
+        .None,
+    )?
+}
+
+priv fn resolve_custom_runtime_package_for_project(
+    project_dir: str,
+    platform_name: str,
+    command: str,
+) -> str needs { ns.core.ports.ConfigLoader } fails { ns.core.error.CliError } {
+    let cfg = load_custom_config(project_dir, platform_name, command, false, Map.new())?
+    resolve_custom_runtime_package(cfg, platform_name)
 }
 
 priv fn resolve_contained_optional_hook(
@@ -130,6 +170,91 @@ pub fn discover_custom_runners(
     }
 }
 
+/// Runs a custom-platform hook with consistent binary-over-script precedence:
+/// 1. Native binary (`spec.binary` with optional `spec.binary_subcommand`)
+/// 2. Node fallback script (`node <spec.script> [script_prefix_args...]`)
+/// Returns `true` when a hook executed cleanly, or `false` when optional (`missing_code == .None`) and absent.
+priv fn run_custom_runner_hook(
+    spec: CustomHookSpec,
+) -> bool needs { ns.core.ports.ProcessRunner } fails { ns.core.error.CliError } {
+    let proc_spec: ns.core.ports.ProcessSpec = if spec.binary is .Some(bin_path) {
+        let args: Vec<str> = []
+        if spec.binary_subcommand is .Some(sub) && !sub.is_empty() {
+            args.push(sub.clone())
+        }
+        for a in spec.common_args {
+            args.push(a.clone())
+        }
+        ns.core.ports.ProcessSpec {
+            program: bin_path.clone(),
+            args,
+            cwd: .Some(spec.project_dir.clone()),
+            stream_tag: .Some(spec.platform_name.clone()),
+        }
+    } else if spec.script is .Some(script_path) {
+        let args: Vec<str> = [script_path.clone()]
+        for a in spec.script_prefix_args {
+            args.push(a.clone())
+        }
+        for a in spec.common_args {
+            args.push(a.clone())
+        }
+        ns.core.ports.ProcessSpec {
+            program: "node",
+            args,
+            cwd: .Some(spec.project_dir.clone()),
+            stream_tag: .Some(spec.platform_name.clone()),
+        }
+    } else {
+        if spec.missing_code is .Some(code) {
+            let err = ns.core.error.CliError.new(.ToolMissing, code, spec.missing_message)
+            if spec.missing_hint is .Some(h) {
+                fail err.with_hint(h)
+            }
+            fail err
+        }
+        return false
+    }
+
+    let code = ns.core.ports.ProcessRunner.run_streaming(proc_spec)?
+    if code != 0 {
+        fail ns.core.error.CliError.new(
+            spec.error_kind,
+            spec.fail_code,
+            "Custom platform '${spec.platform_name}' ${spec.action_label} exited with code $code",
+        )
+    }
+    true
+}
+
+/// Discovers local host target(s) for a custom platform, resolving its runtime package via `ConfigLoader`
+/// (supporting `.ts`, `.js`, and `.json` project configs).
+pub fn discover_custom_devices(
+    project_dir: str,
+    platform_name: str,
+) -> Vec<ns.core.ports.DeviceInfo> needs {
+    ns.core.ports.ConfigLoader,
+} fails { ns.core.error.CliError } {
+    let clean = platform_name.trim()
+    let _runtime_pkg = resolve_custom_runtime_package_for_project(project_dir, clean, "devices")?
+    let host_os = match std.os.target() {
+        .Windows => "windows"
+        .MacOs => "macos"
+        .Linux => "linux"
+        _ => "host"
+    }
+    [
+        ns.core.ports.DeviceInfo {
+            id: "$clean-local",
+            name: "$clean local host",
+            platform: .Custom(clean.clone()),
+            os_version: host_os,
+            is_emulator: false,
+            state: .Connected,
+        },
+    ]
+}
+
 pub fn add_platform(
     project_dir: str,
     platform_name: str,
@@ -148,16 +273,7 @@ pub fn add_platform(
         detail: "Adding custom platform '$platform_name'",
     })
 
-    let cfg = ns.core.ports.ConfigLoader.load_project_config(
-        project_dir,
-        ns.core.config.ConfigEnv {
-            command: .Some("platform add"),
-            platform: .Some(platform_name.clone()),
-            project_dir: project_dir.clone(),
-        },
-        .None,
-    )?
-
+    let cfg = load_custom_config(project_dir, platform_name, "platform add", false, Map.new())?
     let runtime_pkg = resolve_custom_runtime_package(cfg, platform_name)
     let _ = ns.platforms.driver.shared_add_platform(
         project_dir,
@@ -198,31 +314,18 @@ pub fn prepare(
         detail: "Preparing custom platform '$platform_name'",
     })
 
-    let cfg = ns.core.ports.ConfigLoader.load_project_config(
-        req.project_dir,
-        ns.core.config.ConfigEnv {
-            command: .Some("prepare"),
-            platform: .Some(platform_name.clone()),
-            release: req.release,
-            env: req.env_vars.clone(),
-            project_dir: req.project_dir.clone(),
-        },
-        .None,
-    )?
-
+    let cfg = load_custom_config(req.project_dir, platform_name, "prepare", req.release, req.env_vars)?
     let platform_dir = ns.platforms.driver.resolve_platform_dir(req.project_dir, cfg.build_path, platform_name)?
     if !ns.fs.is_dir(platform_dir) {
         ns.fs.ensure_dir(platform_dir)?
     }
 
-    // Sync App_Resources/<platform_name> if present.
     let res_src = ns.fs.join_path3(req.project_dir, cfg.app_resources_path, platform_name)
     if !req.skip_native && ns.fs.is_dir(res_src) {
         let res_dst = ns.fs.join_path(platform_dir, "App_Resources")
         let _ = ns.fs.copy_dir_recursive(res_src, res_dst)?
     }
 
-    // Project runtime package.json into platforms/<name>/app/package.json.
     let runtime_pkg = resolve_custom_runtime_package(cfg, platform_name)
     let runtime_pkg_json = ns.fs.join_path3(req.project_dir, "node_modules/$runtime_pkg", "package.json")
     let runtime_ver = ns.fs.read_package_version(runtime_pkg_json) ?? "0.0.0"
@@ -260,68 +363,40 @@ pub fn build(
         detail: "Building custom platform '$platform_name'",
     })
 
-    let cfg = ns.core.ports.ConfigLoader.load_project_config(
-        req.project_dir,
-        ns.core.config.ConfigEnv {
-            command: .Some("build"),
-            platform: .Some(platform_name.clone()),
-            release: req.release,
-            env: req.env_vars.clone(),
-            project_dir: req.project_dir.clone(),
-        },
-        .None,
-    )?
-
+    let cfg = load_custom_config(req.project_dir, platform_name, "build", req.release, req.env_vars)?
     let runtime_pkg = resolve_custom_runtime_package(cfg, platform_name)
     let platform_dir = ns.platforms.driver.resolve_platform_dir(req.project_dir, cfg.build_path, platform_name)?
     let runners = discover_custom_runners(req.project_dir, runtime_pkg)?
 
-    if runners.build_binary is .Some(bin_path) {
-        let args: Vec<str> = ["--project-dir", req.project_dir.clone(), "--platform-dir", platform_dir.clone()]
-        if req.release {
-            args.push("--release")
+    let args: Vec<str> = ["--project-dir", req.project_dir.clone(), "--platform-dir", platform_dir.clone()]
+    if req.release {
+        args.push("--release")
+    }
+    let build_res = try run_custom_runner_hook(CustomHookSpec {
+        project_dir: req.project_dir.clone(),
+        platform_name: platform_name.clone(),
+        binary: runners.build_binary,
+        script: runners.build_script,
+        common_args: args,
+        error_kind: .BuildFailed,
+        fail_code: "NS_CUSTOM_BUILD_FAILED",
+        action_label: "build hook",
+    })
+    match build_res {
+        .Ok(ran) => {
+            if !ran {
+                ns.core.progress.ProgressSink.emit(.LogLine {
+                    source: platform_name.clone(),
+                    level: .Warn,
+                    text: "No buildBinary or scripts/build.js found in $runtime_pkg; returning prepared directory.",
+                })
+            }
         }
-        let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
-            program: bin_path,
-            args,
-            cwd: .Some(req.project_dir.clone()),
-            stream_tag: .Some(platform_name.clone()),
-        })?
-        if code != 0 {
+        .Err(err) => {
             let elapsed = ns.fs.now_ms() - start_ms
             ns.core.progress.ProgressSink.emit(.StageDone { stage: "build", elapsed_ms: elapsed, ok: false })
-            fail ns.core.error.CliError.new(
-                .BuildFailed,
-                "NS_CUSTOM_BUILD_FAILED",
-                "Custom platform '$platform_name' buildBinary exited with code $code",
-            )
+            fail err
         }
-    } else if runners.build_script is .Some(build_script) {
-        let args: Vec<str> = [build_script, "--project-dir", req.project_dir.clone(), "--platform-dir", platform_dir.clone()]
-        if req.release {
-            args.push("--release")
-        }
-        let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
-            program: "node",
-            args,
-            cwd: .Some(req.project_dir.clone()),
-            stream_tag: .Some(platform_name.clone()),
-        })?
-        if code != 0 {
-            let elapsed = ns.fs.now_ms() - start_ms
-            ns.core.progress.ProgressSink.emit(.StageDone { stage: "build", elapsed_ms: elapsed, ok: false })
-            fail ns.core.error.CliError.new(
-                .BuildFailed,
-                "NS_CUSTOM_BUILD_FAILED",
-                "Custom platform '$platform_name' build script exited with code $code",
-            )
-        }
-    } else {
-        ns.core.progress.ProgressSink.emit(.LogLine {
-            source: platform_name.clone(),
-            level: .Warn,
-            text: "No buildBinary or scripts/build.js found in $runtime_pkg; returning prepared directory.",
-        })
     }
 
     let mode: ns.core.model.BuildMode = if req.release { .Release } else { .Debug }
@@ -335,90 +410,44 @@ pub fn build(
     }
 }
 
-/// Target context for pluggable custom-platform device/runner operations.
-@derive(Eq, Show)
-pub struct CustomAppTarget {
-    pub project_dir: str
-    pub platform_name: str
-    pub device_id: str
-}
-
-/// Options for starting a debugger on a custom platform runner.
-@derive(Copy, Eq, Show)
-pub struct CustomDebugOptions {
-    pub port: u16
-    pub brk: bool = false
-    pub inspector: bool = true
-}
-
 /// Installs/stages a custom platform artifact onto a local custom target using its discovered runner hook.
 pub fn install_custom_app(
     target: CustomAppTarget,
     artifact_path: str,
 ) needs {
     std.sys.Fs,
+    ns.core.ports.ConfigLoader,
     ns.core.ports.ProcessRunner,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
-    let runtime_pkg = resolve_runtime_package_from_project(target.project_dir, target.platform_name)
+    let runtime_pkg = resolve_custom_runtime_package_for_project(target.project_dir, target.platform_name, "install")?
     let runners = discover_custom_runners(target.project_dir, runtime_pkg)?
 
-    if runners.runner_binary is .Some(bin_path) {
-        let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
-            program: bin_path,
-            args: [
-                "install",
-                "--device",
-                target.device_id.clone(),
-                "--artifact",
-                artifact_path.clone(),
-                "--project-dir",
-                target.project_dir.clone(),
-            ],
-            cwd: .Some(target.project_dir.clone()),
-            stream_tag: .Some(target.platform_name.clone()),
-        })?
-        if code != 0 {
-            fail ns.core.error.CliError.new(
-                .DeviceActionFailed,
-                "NS_CUSTOM_INSTALL_FAILED",
-                "Custom platform '${target.platform_name}' runnerBinary install exited with code $code",
-            )
-        }
-        return
+    let ran = run_custom_runner_hook(CustomHookSpec {
+        project_dir: target.project_dir.clone(),
+        platform_name: target.platform_name.clone(),
+        binary: runners.runner_binary,
+        binary_subcommand: .Some("install"),
+        script: runners.run_script,
+        script_prefix_args: ["--install"],
+        common_args: [
+            "--device",
+            target.device_id.clone(),
+            "--artifact",
+            artifact_path.clone(),
+            "--project-dir",
+            target.project_dir.clone(),
+        ],
+        fail_code: "NS_CUSTOM_INSTALL_FAILED",
+        action_label: "install hook",
+    })?
+    if !ran {
+        ns.core.progress.ProgressSink.emit(.LogLine {
+            source: target.platform_name.clone(),
+            level: .Info,
+            text: "Prepared custom platform '${target.platform_name}' artifact at $artifact_path for ${target.device_id}.",
+        })
     }
-
-    if runners.run_script is .Some(run_script) {
-        let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
-            program: "node",
-            args: [
-                run_script,
-                "--install",
-                "--device",
-                target.device_id.clone(),
-                "--artifact",
-                artifact_path.clone(),
-                "--project-dir",
-                target.project_dir.clone(),
-            ],
-            cwd: .Some(target.project_dir.clone()),
-            stream_tag: .Some(target.platform_name.clone()),
-        })?
-        if code != 0 {
-            fail ns.core.error.CliError.new(
-                .DeviceActionFailed,
-                "NS_CUSTOM_INSTALL_FAILED",
-                "Custom platform '${target.platform_name}' scripts/run.js install exited with code $code",
-            )
-        }
-        return
-    }
-
-    ns.core.progress.ProgressSink.emit(.LogLine {
-        source: target.platform_name.clone(),
-        level: .Info,
-        text: "Prepared custom platform '${target.platform_name}' artifact at $artifact_path for ${target.device_id}.",
-    })
 }
 
 /// Launches a custom platform app via `nativescript.runnerBinary` or fallback `scripts/run.js`.
@@ -428,67 +457,38 @@ pub fn run_custom_app(
     just_launch: bool,
 ) needs {
     std.sys.Fs,
+    ns.core.ports.ConfigLoader,
     ns.core.ports.ProcessRunner,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
     let valid_app = ns.core.validate_app_id(app_id)?
-    let runtime_pkg = resolve_runtime_package_from_project(target.project_dir, target.platform_name)
+    let runtime_pkg = resolve_custom_runtime_package_for_project(target.project_dir, target.platform_name, "run")?
     let runners = discover_custom_runners(target.project_dir, runtime_pkg)?
 
-    let spec: ns.core.ports.ProcessSpec = if runners.runner_binary is .Some(bin_path) {
-        let args: Vec<str> = [
-            "run",
-            "--device",
-            target.device_id.clone(),
-            "--app-id",
-            valid_app.clone(),
-            "--project-dir",
-            target.project_dir.clone(),
-        ]
-        if just_launch {
-            args.push("--justlaunch")
-        }
-        ns.core.ports.ProcessSpec {
-            program: bin_path,
-            args,
-            cwd: .Some(target.project_dir.clone()),
-            stream_tag: .Some(target.platform_name.clone()),
-        }
-    } else if runners.run_script is .Some(run_script) {
-        let args: Vec<str> = [
-            run_script,
-            "--device",
-            target.device_id.clone(),
-            "--app-id",
-            valid_app.clone(),
-            "--project-dir",
-            target.project_dir.clone(),
-        ]
-        if just_launch {
-            args.push("--justlaunch")
-        }
-        ns.core.ports.ProcessSpec {
-            program: "node",
-            args,
-            cwd: .Some(target.project_dir.clone()),
-            stream_tag: .Some(target.platform_name.clone()),
-        }
-    } else {
-        fail ns.core.error.CliError.new(
-            .ToolMissing,
-            "NS_CUSTOM_RUNNER_MISSING",
-            "No runnerBinary or scripts/run.js found in $runtime_pkg for custom platform '${target.platform_name}'.",
-        ).with_hint("Install $runtime_pkg or add nativescript.runnerBinary / scripts/run.js to its package.")
+    let args: Vec<str> = [
+        "--device",
+        target.device_id.clone(),
+        "--app-id",
+        valid_app.clone(),
+        "--project-dir",
+        target.project_dir.clone(),
+    ]
+    if just_launch {
+        args.push("--justlaunch")
     }
-
-    let code = ns.core.ports.ProcessRunner.run_streaming(spec)?
-    if code != 0 {
-        fail ns.core.error.CliError.new(
-            .DeviceActionFailed,
-            "NS_CUSTOM_RUN_FAILED",
-            "Custom platform '${target.platform_name}' runner exited with code $code",
-        )
-    }
+    let _ = run_custom_runner_hook(CustomHookSpec {
+        project_dir: target.project_dir.clone(),
+        platform_name: target.platform_name.clone(),
+        binary: runners.runner_binary,
+        binary_subcommand: .Some("run"),
+        script: runners.run_script,
+        common_args: args,
+        fail_code: "NS_CUSTOM_RUN_FAILED",
+        action_label: "runner",
+        missing_code: .Some("NS_CUSTOM_RUNNER_MISSING"),
+        missing_message: "No runnerBinary or scripts/run.js found in $runtime_pkg for custom platform '${target.platform_name}'.",
+        missing_hint: .Some("Install $runtime_pkg or add nativescript.runnerBinary / scripts/run.js to its package."),
+    })?
     ns.core.progress.ProgressSink.emit(.LogLine {
         source: target.platform_name.clone(),
         level: .Success,
@@ -496,48 +496,31 @@ pub fn run_custom_app(
     })
 }
 
-/// Opens the native IDE for a custom platform via `scripts/open.js` or `nativescript.runnerBinary open`.
+/// Opens the native IDE for a custom platform via `nativescript.runnerBinary open` or fallback `scripts/open.js`.
 pub fn open_custom_ide(
     project_dir: str,
     platform_name: str,
 ) needs {
     std.sys.Fs,
+    ns.core.ports.ConfigLoader,
     ns.core.ports.ProcessRunner,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
-    let runtime_pkg = resolve_runtime_package_from_project(project_dir, platform_name)
+    let runtime_pkg = resolve_custom_runtime_package_for_project(project_dir, platform_name, "open")?
     let runners = discover_custom_runners(project_dir, runtime_pkg)?
 
-    let spec: ns.core.ports.ProcessSpec = if runners.open_script is .Some(open_script) {
-        ns.core.ports.ProcessSpec {
-            program: "node",
-            args: [open_script, "--project-dir", project_dir.clone(), "--platform", platform_name.clone()],
-            cwd: .Some(project_dir.clone()),
-            stream_tag: .Some(platform_name.clone()),
-        }
-    } else if runners.runner_binary is .Some(bin_path) {
-        ns.core.ports.ProcessSpec {
-            program: bin_path,
-            args: ["open", "--project-dir", project_dir.clone(), "--platform", platform_name.clone()],
-            cwd: .Some(project_dir.clone()),
-            stream_tag: .Some(platform_name.clone()),
-        }
-    } else {
-        fail ns.core.error.CliError.new(
-            .ToolMissing,
-            "NS_CUSTOM_OPEN_MISSING",
-            "No scripts/open.js or runnerBinary found in $runtime_pkg for custom platform '$platform_name'.",
-        )
-    }
-
-    let code = ns.core.ports.ProcessRunner.run_streaming(spec)?
-    if code != 0 {
-        fail ns.core.error.CliError.new(
-            .DeviceActionFailed,
-            "NS_CUSTOM_OPEN_FAILED",
-            "Custom platform '$platform_name' IDE launcher exited with code $code",
-        )
-    }
+    let _ = run_custom_runner_hook(CustomHookSpec {
+        project_dir: project_dir.clone(),
+        platform_name: platform_name.clone(),
+        binary: runners.runner_binary,
+        binary_subcommand: .Some("open"),
+        script: runners.open_script,
+        common_args: ["--project-dir", project_dir.clone(), "--platform", platform_name.clone()],
+        fail_code: "NS_CUSTOM_OPEN_FAILED",
+        action_label: "IDE launcher",
+        missing_code: .Some("NS_CUSTOM_OPEN_MISSING"),
+        missing_message: "No runnerBinary or scripts/open.js found in $runtime_pkg for custom platform '$platform_name'.",
+    })?
     ns.core.progress.ProgressSink.emit(.LogLine {
         source: platform_name.clone(),
         level: .Success,
@@ -545,7 +528,7 @@ pub fn open_custom_ide(
     })
 }
 
-/// Starts debugging a custom platform app via `scripts/debug.js` or `nativescript.runnerBinary debug`,
+/// Starts debugging a custom platform app via `nativescript.runnerBinary debug` or fallback `scripts/debug.js`,
 /// returning the DevTools / WebSocket inspector URL.
 pub fn debug_custom_app(
     target: CustomAppTarget,
@@ -553,71 +536,39 @@ pub fn debug_custom_app(
     opts: CustomDebugOptions,
 ) -> str needs {
     std.sys.Fs,
+    ns.core.ports.ConfigLoader,
     ns.core.ports.ProcessRunner,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
     let valid_app = ns.core.validate_app_id(app_id)?
-    let runtime_pkg = resolve_runtime_package_from_project(target.project_dir, target.platform_name)
+    let runtime_pkg = resolve_custom_runtime_package_for_project(target.project_dir, target.platform_name, "debug")?
     let runners = discover_custom_runners(target.project_dir, runtime_pkg)?
 
-    let spec: ns.core.ports.ProcessSpec = if runners.debug_script is .Some(debug_script) {
-        let args: Vec<str> = [
-            debug_script,
-            "--device",
-            target.device_id.clone(),
-            "--app-id",
-            valid_app.clone(),
-            "--port",
-            "${opts.port}",
-            "--project-dir",
-            target.project_dir.clone(),
-        ]
-        if opts.brk {
-            args.push("--debug-brk")
-        }
-        ns.core.ports.ProcessSpec {
-            program: "node",
-            args,
-            cwd: .Some(target.project_dir.clone()),
-            stream_tag: .Some(target.platform_name.clone()),
-        }
-    } else if runners.runner_binary is .Some(bin_path) {
-        let args: Vec<str> = [
-            "debug",
-            "--device",
-            target.device_id.clone(),
-            "--app-id",
-            valid_app.clone(),
-            "--port",
-            "${opts.port}",
-            "--project-dir",
-            target.project_dir.clone(),
-        ]
-        if opts.brk {
-            args.push("--debug-brk")
-        }
-        ns.core.ports.ProcessSpec {
-            program: bin_path,
-            args,
-            cwd: .Some(target.project_dir.clone()),
-            stream_tag: .Some(target.platform_name.clone()),
-        }
-    } else {
-        fail ns.core.error.CliError.new(
-            .ToolMissing,
-            "NS_CUSTOM_DEBUG_MISSING",
-            "No scripts/debug.js or runnerBinary found in $runtime_pkg for custom platform '${target.platform_name}'.",
-        )
+    let args: Vec<str> = [
+        "--device",
+        target.device_id.clone(),
+        "--app-id",
+        valid_app.clone(),
+        "--port",
+        "${opts.port}",
+        "--project-dir",
+        target.project_dir.clone(),
+    ]
+    if opts.brk {
+        args.push("--debug-brk")
     }
-
-    let code = ns.core.ports.ProcessRunner.run_streaming(spec)?
-    if code != 0 {
-        fail ns.core.error.CliError.new(
-            .DeviceActionFailed,
-            "NS_CUSTOM_DEBUG_FAILED",
-            "Custom platform '${target.platform_name}' debug runner exited with code $code",
-        )
-    }
+    let _ = run_custom_runner_hook(CustomHookSpec {
+        project_dir: target.project_dir.clone(),
+        platform_name: target.platform_name.clone(),
+        binary: runners.runner_binary,
+        binary_subcommand: .Some("debug"),
+        script: runners.debug_script,
+        common_args: args,
+        fail_code: "NS_CUSTOM_DEBUG_FAILED",
+        action_label: "debug runner",
+        missing_code: .Some("NS_CUSTOM_DEBUG_MISSING"),
+        missing_message: "No runnerBinary or scripts/debug.js found in $runtime_pkg for custom platform '${target.platform_name}'.",
+    })?
 
     let url = if opts.inspector {
         "devtools://devtools/bundled/inspector.html?ws=127.0.0.1:${opts.port}"

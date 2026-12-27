@@ -525,14 +525,17 @@ test "android_build_live_env_secrets_typings_format_and_list_platforms_delegatio
 }
 
 test "android_prune_values_v_dirs_and_bundletool_args_and_execution" {
+    let jar_sha = ns.core.hashes.sha256_hex(b"JAR")
     let bt_env = std.sys.EnvMap.empty()
         .set("NS_BUNDLETOOL_PATH", "/tools/bundletool-all.jar")?
+        .set("NS_BUNDLETOOL_SHA256", jar_sha)?
     let proc_state = std.sync.Shared.new_mutex(MockProcessLog {})
     defer std.sync.Shared.release_mutex(move proc_state)
 
     provide {
         std.sys.Fs = std.sys.MemFs,
         std.sys.Env.Fixed(move bt_env),
+        ns.core.progress.ProgressSink.Null,
         MockProcessRunner(proc_state),
     } {
         std.sys.Fs.make_dir_all("/res/values")?
@@ -554,44 +557,65 @@ test "android_prune_values_v_dirs_and_bundletool_args_and_execution" {
 
         std.sys.Fs.make_dir_all("/tools")?
         std.sys.write_text("/tools/bundletool-all.jar", "JAR")?
-        assert resolve_bundletool_jar() == .Some("/tools/bundletool-all.jar")
+        assert ns.platforms.android_bundletool.resolve_bundletool_jar() == .Some("/tools/bundletool-all.jar")
 
-        let univ_args = build_bundletool_build_apks_args("/tools/bundletool-all.jar", "/out/app.aab", "/out/app.apks", .None)
+        let univ_args = ns.platforms.android_bundletool.build_apks_args(
+            ns.platforms.android_bundletool.BundletoolApksSpec {
+                bundletool_jar: "/tools/bundletool-all.jar",
+                aab_path: "/out/app.aab",
+                out_apks_path: "/out/app.apks",
+                device_id: .None,
+            },
+        )
         assert univ_args.contains("--mode=universal")
+        assert !univ_args.contains("--connected-device")
         assert univ_args.contains("--bundle=/out/app.aab")
         assert univ_args.contains("--output=/out/app.apks")
 
-        let dev_args = build_bundletool_build_apks_args("/tools/bundletool-all.jar", "/out/app.aab", "/out/app.apks", .Some("emulator-5554"))
+        let dev_args = ns.platforms.android_bundletool.build_apks_args(
+            ns.platforms.android_bundletool.BundletoolApksSpec {
+                bundletool_jar: "/tools/bundletool-all.jar",
+                aab_path: "/out/app.aab",
+                out_apks_path: "/out/app.apks",
+                device_id: .Some("emulator-5554"),
+            },
+        )
         assert dev_args.contains("--connected-device")
         assert dev_args.contains("--device-id=emulator-5554")
+        assert !dev_args.contains("--mode=universal")
 
-        let inst_args = build_bundletool_install_apks_args("/tools/bundletool-all.jar", "/out/app.apks", "emulator-5554")
+        let inst_args = ns.platforms.android_bundletool.install_apks_args("/tools/bundletool-all.jar", "/out/app.apks", "emulator-5554")
         assert inst_args.contains("install-apks")
         assert inst_args.contains("--apks=/out/app.apks")
         assert inst_args.contains("--device-id=emulator-5554")
 
-        install_aab_via_bundletool("emulator-5554", "/out/app.aab")?
+        let univ_out = ns.platforms.android_bundletool.build_apks_from_aab("/out/app.aab", "/out/univ.apks", .None)?
+        assert univ_out == "/out/univ.apks"
+        ns.platforms.android_bundletool.build_and_install_aab("/out/app.aab", "emulator-5554", "/out/app.apks")?
     }
 
     let specs = proc_state.with_mutex { mut s => s.specs.clone() }
-    assert specs.len() == 2
+    assert specs.len() == 3
     assert specs[0].program == "java"
-    assert specs[0].args.contains("build-apks")
-    assert specs[0].args.contains("--device-id=emulator-5554")
+    assert specs[0].args.contains("--mode=universal")
     assert specs[1].program == "java"
-    assert specs[1].args.contains("install-apks")
-    assert specs[1].args.contains("--apks=/out/app.apks")
+    assert specs[1].args.contains("build-apks")
+    assert specs[1].args.contains("--device-id=emulator-5554")
+    assert specs[2].program == "java"
+    assert specs[2].args.contains("install-apks")
+    assert specs[2].args.contains("--apks=/out/app.apks")
 
     // Missing bundletool.jar fails cleanly with ToolMissing.
     provide {
         std.sys.Fs = std.sys.MemFs,
         std.sys.Env.Empty,
+        ns.core.progress.ProgressSink.Null,
         MockProcessRunner(proc_state),
     } {
-        let missing = try install_aab_via_bundletool("emulator-5554", "/out/app.aab")
+        let missing = try ns.platforms.android_bundletool.build_and_install_aab("/out/app.aab", "emulator-5554", "/out/app.apks")
         assert missing.is_err()
         match missing {
-            .Err(err) => assert err.kind == .ToolMissing && err.code == "NS_BUNDLETOOL_MISSING" || err.code == "NS_TOOL_MISSING"
+            .Err(err) => assert err.kind == .ToolMissing && err.code == "NS_TOOL_MISSING"
             .Ok(_) => assert false
         }
     }

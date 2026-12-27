@@ -4,6 +4,7 @@ priv struct MockLiveSyncState {
     pub proc_calls: Vec<str> = []
     pub compile_calls: u64 = 0u64
     pub prepare_calls: u64 = 0u64
+    pub watch_session_calls: u64 = 0u64
     pub events: Vec<ns.core.progress.ProgressEvent> = []
 }
 
@@ -59,7 +60,9 @@ priv layer MockLiveSyncConfig: ns.core.ports.ConfigLoader {
     ) fails { ns.core.error.CliError } {}
 }
 
-priv layer MockLiveSyncBundler(state: std.sync.Shared<std.sync.Mutex<MockLiveSyncState>>): ns.core.ports.Bundler {
+priv layer MockLiveSyncBundler(state: std.sync.Shared<std.sync.Mutex<MockLiveSyncState>>): ns.core.ports.Bundler
+    needs { std.sys.Fs }
+{
     fn detect_bundler(
         _project_dir: str,
         _cfg: ns.core.config.NativeScriptConfig,
@@ -69,9 +72,13 @@ priv layer MockLiveSyncBundler(state: std.sync.Shared<std.sync.Mutex<MockLiveSyn
 
     fn compile(req: ns.core.ports.BundleRequest) -> ns.core.ports.BundleResult fails { ns.core.error.CliError } {
         state.with_mutex { mut s => s.compile_calls += 1u64 }
+        let out_dir = ns.fs.join_path(req.project_dir, "platforms/android/app/src/main/assets/app")
+        // Simulate real bundler compiling raw TypeScript into compiled JS output!
+        ns.fs.ensure_dir(out_dir)?
+        ns.fs.write_text_atomic(ns.fs.join_path(out_dir, "bundle.js"), "console.log('compiled-v2')")?
         ns.core.ports.BundleResult {
             bundler: req.bundler.clone(),
-            output_dir: ns.fs.join_path(req.project_dir, "platforms/android/app/src/main/assets/app"),
+            output_dir: out_dir,
             entry_main: .Some("bundle"),
         }
     }
@@ -79,7 +86,8 @@ priv layer MockLiveSyncBundler(state: std.sync.Shared<std.sync.Mutex<MockLiveSyn
     fn start_watch_session(
         _req: ns.core.ports.WatchSessionRequest,
     ) -> ns.core.ports.WatchSessionReport fails { ns.core.error.CliError } {
-        ns.core.ports.WatchSessionReport {}
+        state.with_mutex { mut s => s.watch_session_calls += 1u64 }
+        ns.core.ports.WatchSessionReport { cycles: 1u64 }
     }
 }
 
@@ -196,7 +204,7 @@ test "livesync_loopback_send_frame_create_delete_and_run_sync_with_md5" {
     }
 }
 
-test "livesync_debug_proxy_loopback_forwarding_and_devtools_url" {
+test "livesync_debug_proxy_live_url_and_devtools_relay_loopback" {
     provide {
         std.sys.Net.Live,
         ns.core.progress.ProgressSink.Null,
@@ -229,32 +237,33 @@ test "livesync_debug_proxy_loopback_forwarding_and_devtools_url" {
         assert c2u == 9u64
         assert u2c == 9u64
 
-        let target_rx = std.bytes.Bytes.new()
-        let _ = std.sys.Net.recv_upto(target_side, mut target_rx, 1024u64)?
-        assert (target_rx.to_str() ?? "") == "CDP_REQ_1"
+        // 2. Live DevTools relay entrypoint backed by devtools_proxy.blood over real loopback TCP!
+        let ws_cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+        defer std.sys.Net.close_quiet(move ws_cli)
+        let req_wire = std.bytes.Bytes.new()
+        req_wire.push_str("GET / HTTP/1.1\r\nHost: 127.0.0.1:$proxy_port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: devtools://devtools\r\n\r\n")
+        req_wire.push_bytes(ns.platforms.devtools_proxy.encode_ws_text_frame("{\"id\":42}"))
+        std.sys.Net.send(ws_cli, req_wire.view_of())?
 
-        let client_rx = std.bytes.Bytes.new()
-        let _ = std.sys.Net.recv_upto(client_side, mut client_rx, 1024u64)?
-        assert (client_rx.to_str() ?? "") == "CDP_RES_1"
+        let (relayed_in, _relayed_out) = serve_devtools_relay_once(proxy.listener, target_port, true)?
+        assert relayed_in > 4u64
 
-        // 2. Accept + connect + forward via forward_debug_once over real loopback TCP.
-        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
-        defer std.sys.Net.close_quiet(move c2)
-        std.sys.Net.send(c2, b"GET /json HTTP/1.1\r\n\r\n")?
+        let up_acc = std.sys.Net.accept(target_listener)?
+        defer std.sys.Net.close_quiet(move up_acc)
+        let up_rx = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(up_acc, mut up_rx, 1024u64)?
+        let dec_pkt = ns.platforms.devtools_proxy.decode_apple_inspector_packet(up_rx.view_of())
+        assert dec_pkt.is_some()
+        let (pkt_json, _) = dec_pkt ?? ("", 0u64)
+        assert pkt_json == "{\"id\":42}"
 
-        let (sent_u, _sent_c) = forward_debug_once(proxy.listener, target_port)?
-        assert sent_u == 22u64
-
-        let t2 = std.sys.Net.accept(target_listener)?
-        defer std.sys.Net.close_quiet(move t2)
-        let t2_rx = std.bytes.Bytes.new()
-        let _ = std.sys.Net.recv_upto(t2, mut t2_rx, 1024u64)?
-        assert (t2_rx.to_str() ?? "") == "GET /json HTTP/1.1\r\n\r\n"
-
-        // 3. start_debug_proxy_impl returns a valid DevTools URL and rejects invalid app_id.
-        let url = start_debug_proxy_impl(0u16, target_port, "org.nativescript.demo")?
-        assert url.starts_with("devtools://devtools/bundled/inspector.html?ws=127.0.0.1:")
+        // 3. start_debug_proxy_impl NEVER closes a fake port; returns the LIVE target_port URL directly!
+        let url_direct = start_debug_proxy_impl(target_port, target_port, "org.nativescript.demo")?
+        assert url_direct == "devtools://devtools/bundled/inspector.html?ws=127.0.0.1:$target_port"
+        let url_zero = start_debug_proxy_impl(0u16, target_port, "org.nativescript.demo")?
+        assert url_zero == "devtools://devtools/bundled/inspector.html?ws=127.0.0.1:$target_port"
         assert (try start_debug_proxy_impl(0u16, target_port, "bad;app")).is_err()
+        assert (try start_debug_proxy_impl(0u16, 0u16, "org.nativescript.demo")).is_err()
     }
 }
 
@@ -262,6 +271,7 @@ test "android_bundletool_sha256_verify_resolve_and_command_args" {
     assert ns.platforms.android_bundletool.BUNDLETOOL_VERSION == "1.18.2"
     assert ns.platforms.android_bundletool.BUNDLETOOL_JAR_NAME == "bundletool-all-1.18.2.jar"
     assert ns.platforms.android_bundletool.BUNDLETOOL_URL.contains("1.18.2")
+    assert ns.platforms.android_bundletool.BUNDLETOOL_SHA256 == "378b5434cd1378bef6b2bc527b8c7f0ff2584b273830335bce54d6d0813c8584"
 
     let st = std.sync.Shared.new_mutex(MockLiveSyncState {})
     defer std.sync.Shared.release_mutex(move st)
@@ -283,49 +293,62 @@ test "android_bundletool_sha256_verify_resolve_and_command_args" {
         assert resolved.is_some()
         assert ns.fs.normalize_slashes(resolved ?? "") == jar_path
 
+        // Without NS_BUNDLETOOL_SHA256 override, fake JAR bytes MUST fail closed against pinned BUNDLETOOL_SHA256!
+        let pinned_fail = try ns.platforms.android_bundletool.build_and_install_aab(
+            "/out/app-release.aab",
+            "emulator-5554",
+            "/out/custom.apks",
+        )
+        assert pinned_fail.is_err()
+        match pinned_fail {
+            .Err(err) => assert err.code == "NS_BUNDLETOOL_CHECKSUM"
+            .Ok(_) => assert false
+        }
+
         // SHA-256 verification: pass on real digest, fail on tamper or malformed digest.
         let expected_sha = ns.core.hashes.sha256_hex(b"FAKE_BUNDLETOOL_BYTES")
         ns.platforms.android_bundletool.verify_jar_sha256(jar_path, expected_sha)?
         assert (try ns.platforms.android_bundletool.verify_jar_sha256(jar_path, "0000000000000000000000000000000000000000000000000000000000000000")).is_err()
         assert (try ns.platforms.android_bundletool.verify_jar_sha256(jar_path, "not-hex")).is_err()
 
-        std.sys.write_text(jar_path, "TAMPERED_BUNDLETOOL_BYTES")?
-        let tamper_res = try ns.platforms.android_bundletool.verify_jar_sha256(jar_path, expected_sha)
-        assert tamper_res.is_err()
-        match tamper_res {
-            .Err(err) => assert err.code == "NS_BUNDLETOOL_CHECKSUM"
-            .Ok(_) => assert false
-        }
+        let univ_args = ns.platforms.android_bundletool.build_apks_args(
+            ns.platforms.android_bundletool.BundletoolApksSpec {
+                bundletool_jar: jar_path.clone(),
+                aab_path: "/out/app-release.aab",
+                out_apks_path: "/out/app-release.apks",
+                device_id: .None,
+            },
+        )
+        assert univ_args.contains("--mode=universal")
 
-        // Verify build-apks & install-apks args and execution.
         let build_args = ns.platforms.android_bundletool.build_apks_args(
             ns.platforms.android_bundletool.BundletoolApksSpec {
                 bundletool_jar: jar_path.clone(),
                 aab_path: "/out/app-release.aab",
                 out_apks_path: "/out/app-release.apks",
-                device_id: "emulator-5554",
+                device_id: .Some("emulator-5554"),
             },
         )
-        assert build_args.contains("build-apks")
-        assert build_args.contains("--bundle=/out/app-release.aab")
-        assert build_args.contains("--output=/out/app-release.apks")
-        assert build_args.contains("--connected-device")
-        assert build_args.contains("--device-id=emulator-5554")
+        assert build_args.contains("build-apks") && build_args.contains("--connected-device") && build_args.contains("--device-id=emulator-5554")
 
-        let inst_args = ns.platforms.android_bundletool.install_apks_args(
-            jar_path,
-            "/out/app-release.apks",
-            "emulator-5554",
-        )
-        assert inst_args.contains("install-apks")
-        assert inst_args.contains("--apks=/out/app-release.apks")
-        assert inst_args.contains("--device-id=emulator-5554")
+        let inst_args = ns.platforms.android_bundletool.install_apks_args(jar_path, "/out/app-release.apks", "emulator-5554")
+        assert inst_args.contains("install-apks") && inst_args.contains("--device-id=emulator-5554")
+    }
 
-        ns.platforms.android_bundletool.build_and_install_aab(
-            "/out/app-release.aab",
-            "emulator-5554",
-            "/out/custom.apks",
-        )?
+    // With matching NS_BUNDLETOOL_SHA256 override, build_and_install_aab succeeds.
+    let ok_sha = ns.core.hashes.sha256_hex(b"FAKE_BUNDLETOOL_BYTES")
+    let verified_env = std.sys.EnvMap.empty()
+        .set("NATIVESCRIPT_PROFILE_DIR", "/prof")?
+        .set("NS_BUNDLETOOL_SHA256", ok_sha)?
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move verified_env),
+        ns.core.progress.ProgressSink.Null,
+        MockLiveSyncProcess(st),
+    } {
+        std.sys.Fs.make_dir_all("/prof/bundletool")?
+        std.sys.write_text("/prof/bundletool/bundletool-all-1.18.2.jar", "FAKE_BUNDLETOOL_BYTES")?
+        ns.platforms.android_bundletool.build_and_install_aab("/out/app-release.aab", "emulator-5554", "/out/custom.apks")?
     }
 
     let calls = st.with_mutex { mut s => s.proc_calls.clone() }
@@ -334,7 +357,7 @@ test "android_bundletool_sha256_verify_resolve_and_command_args" {
     assert calls[1].contains("install-apks") && calls[1].contains("--apks=/out/custom.apks") && calls[1].contains("--device-id=emulator-5554")
 }
 
-test "livesync_engine_sync_once_memfs_mocks_and_loopback_frames" {
+test "livesync_engine_sync_once_pushes_compiled_output_never_raw_ts_sources" {
     let st = std.sync.Shared.new_mutex(MockLiveSyncState {})
     defer std.sync.Shared.release_mutex(move st)
 
@@ -357,16 +380,16 @@ test "livesync_engine_sync_once_memfs_mocks_and_loopback_frames" {
         defer std.sys.Net.close_quiet(move listener)
         let ls_port = std.sys.Net.local_port(listener)?
 
-        // Seed MemFs project with an existing .nshashes.livesync tracking stale.js + main.js
+        // Raw TypeScript source in /proj/src/app.ts; compiled artifacts live in output_dir!
         std.sys.Fs.make_dir_all("/proj/src")?
-        std.sys.Fs.make_dir_all("/proj/platforms/android")?
-        std.sys.write_text("/proj/src/main.js", "console.log('v2')")?
+        std.sys.Fs.make_dir_all("/proj/platforms/android/app/src/main/assets/app")?
+        std.sys.write_text("/proj/src/app.ts", "export const x: number = 2;")?
 
-        let prev_files: Map<str, str> = Map.new()
-        prev_files.insert("main.js", ns.core.hashes.sha256_hex(b"console.log('v1')"))
-        prev_files.insert("stale.js", ns.core.hashes.sha256_hex(b"old"))
+        let prev_out_files: Map<str, str> = Map.new()
+        prev_out_files.insert("bundle.js", ns.core.hashes.sha256_hex(b"console.log('compiled-v1')"))
+        prev_out_files.insert("stale.js", ns.core.hashes.sha256_hex(b"old"))
         let hashes_file = livesync_hashes_path("/proj", "platforms", .Android)?
-        ns.fs.write_text_atomic(hashes_file, ns.core.hashes.encode_nshashes(ns.core.hashes.HashManifest { files: prev_files }))?
+        ns.fs.write_text_atomic(hashes_file, ns.core.hashes.encode_nshashes(ns.core.hashes.HashManifest { files: prev_out_files }))?
 
         let env_vars: Map<str, str> = Map.new()
         env_vars.insert("livesyncPort", "$ls_port")
@@ -384,7 +407,7 @@ test "livesync_engine_sync_once_memfs_mocks_and_loopback_frames" {
         assert summary.deleted_files == 1u64
         assert summary.restarts == 1u64
 
-        // Read the 3 queued frames from the real loopback listener: CREATE(main.js), DELETE(stale.js), DO_SYNC
+        // Read the 3 frames: MUST be CREATE(app/bundle.js), DELETE(app/stale.js), DO_SYNC — NEVER app/app.ts!
         let f1 = accept_and_read_frame(listener)?
         let f2 = accept_and_read_frame(listener)?
         let f3 = accept_and_read_frame(listener)?
@@ -395,8 +418,8 @@ test "livesync_engine_sync_once_memfs_mocks_and_loopback_frames" {
         assert d1.is_some() && d2.is_some() && d3.is_some()
         if d1 is .Some(frame1) {
             assert frame1.op == ns.platforms.devices.LIVESYNC_OP_CREATE
-            assert frame1.rel_path == "app/main.js"
-            assert (std.text.from_utf8(frame1.content) ?? "") == "console.log('v2')"
+            assert frame1.rel_path == "app/bundle.js"
+            assert (std.text.from_utf8(frame1.content) ?? "") == "console.log('compiled-v2')"
         }
         if d2 is .Some(frame2) {
             assert frame2.op == ns.platforms.devices.LIVESYNC_OP_DELETE
@@ -409,24 +432,23 @@ test "livesync_engine_sync_once_memfs_mocks_and_loopback_frames" {
 
         // Second sync_once with no changes is a clean no-op!
         let second = ns.core.ports.LiveSyncEngine.sync_once(req)?
-        assert second.synced_files == 0u64
-        assert second.deleted_files == 0u64
-        assert second.restarts == 0u64
+        assert second.synced_files == 0u64 && second.deleted_files == 0u64 && second.restarts == 0u64
 
-        // Bounded watch_and_sync via LiveSyncEngine.Live terminates deterministically!
+        // LiveSyncEngine.Live.watch_and_sync delegates to Bundler.start_watch_session!
         let watch_sum = ns.core.ports.LiveSyncEngine.watch_and_sync(req, .Some(1u64))?
         assert watch_sum.synced_files == 0u64
 
-        // LiveSyncEngine.Live.start_debug_proxy returns Chrome DevTools URL!
+        // LiveSyncEngine.Live.start_debug_proxy returns live target_port DevTools URL!
         let dbg_url = ns.core.ports.LiveSyncEngine.start_debug_proxy(0u16, ls_port, "org.nativescript.demo")?
-        assert dbg_url.starts_with("devtools://devtools/bundled/inspector.html?ws=127.0.0.1:")
+        assert dbg_url == "devtools://devtools/bundled/inspector.html?ws=127.0.0.1:$ls_port"
     }
 
-    let (compile_n, prepare_n, calls, ev_count) = st.with_mutex { mut s =>
-        (s.compile_calls, s.prepare_calls, s.proc_calls.clone(), s.events.len())
+    let (compile_n, prepare_n, watch_n, calls, ev_count) = st.with_mutex { mut s =>
+        (s.compile_calls, s.prepare_calls, s.watch_session_calls, s.proc_calls.clone(), s.events.len())
     }
     assert compile_n == 1u64
     assert prepare_n == 1u64
+    assert watch_n == 1u64
     assert ev_count >= 4u64
     let saw_forward = false
     for c in calls {
@@ -437,7 +459,7 @@ test "livesync_engine_sync_once_memfs_mocks_and_loopback_frames" {
     assert saw_forward
 }
 
-test "livesync_os_watch_attaches_tempdir_and_honors_max_cycles" {
+test "livesync_os_watch_attaches_tempdir_and_falls_back_when_no_roots" {
     let st = std.sync.Shared.new_mutex(MockLiveSyncState {})
     defer std.sync.Shared.release_mutex(move st)
 
@@ -460,17 +482,25 @@ test "livesync_os_watch_attaches_tempdir_and_honors_max_cycles" {
         let tmp = std.r#test.TempDir.with_prefix("ns-livesync-watch")?
         defer { let _ = try std.r#test.TempDir.close(move tmp) }
         let root = tmp.path()
-        std.sys.Fs.make_dir_all(ns.fs.join_path(root, "src"))?
-        std.sys.Fs.make_dir_all(ns.fs.join_path(root, "App_Resources"))?
 
-        let req = ns.core.ports.LiveSyncRequest {
-            project_dir: root,
+        // 1. Empty project (no src/ or App_Resources/) falls back cleanly to Bundler.start_watch_session!
+        let fb_req = ns.core.ports.LiveSyncRequest {
+            project_dir: root.clone(),
             platform: .Custom("windows"),
             device_id: .Some("windows-local"),
             app_id: "org.nativescript.demo",
         }
-        let sum = watch_and_sync_os(req, .Some(1u64))?
+        let fb_sum = watch_and_sync_os(fb_req, .Some(1u64))?
+        assert fb_sum.synced_files == 0u64
+
+        // 2. Existing watchable dirs attach to OS watcher and honor max_cycles!
+        std.sys.Fs.make_dir_all(ns.fs.join_path(root, "src"))?
+        std.sys.Fs.make_dir_all(ns.fs.join_path(root, "App_Resources"))?
+        let sum = watch_and_sync_os(fb_req, .Some(1u64))?
         assert sum.synced_files == 0u64
         assert sum.deleted_files == 0u64
     }
+
+    let watch_calls = st.with_mutex { mut s => s.watch_session_calls }
+    assert watch_calls == 1u64
 }

@@ -11,6 +11,7 @@ pub const WS_OP_PING: u8 = 9u8
 pub const WS_OP_PONG: u8 = 10u8
 
 priv const MAX_WS_PAYLOAD_BYTES: u64 = 67_108_864u64
+priv const MAX_HTTP_HEADER_BYTES: u64 = 16_384u64
 
 priv fn is_ascii_digits(s: str) -> bool {
     if s.is_empty() {
@@ -23,6 +24,38 @@ priv fn is_ascii_digits(s: str) -> bool {
         }
     }
     true
+}
+
+priv fn is_valid_ws_key(val: str) -> bool {
+    // RFC 6455 Section 4.2.1: 16-byte nonce encoded with standard Base64 is always 24 chars ending in "==".
+    if val.len() != 24u64 {
+        return false
+    }
+    if val.byte(22) != '=' || val.byte(23) != '=' {
+        return false
+    }
+    for i in 0..22u64 {
+        let c = val.byte(i)
+        let ok = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '+'
+            || c == '/'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn header_has_token(val: str, expected_lower: str) -> bool {
+    let parts = val.split(",")
+    for p in parts {
+        if std.text.ascii_lower_str(p.trim()) == expected_lower {
+            return true
+        }
+    }
+    false
 }
 
 priv fn has_allowed_origin_host(lower: str, prefix: str, allow_port: bool) -> bool {
@@ -86,20 +119,30 @@ pub fn compute_websocket_accept(sec_ws_key: str) -> str {
     std.enc.base64_str(digest, .Standard)
 }
 
-/// Parses an HTTP/1.1 WebSocket upgrade request and returns `(sec_websocket_key, origin)`.
+/// Strictly parses an HTTP/1.1 WebSocket upgrade request and returns `(sec_websocket_key, origin)`.
+/// Enforces exact `GET <target> HTTP/1.1` request line, required `Upgrade: websocket` token,
+/// required `Connection: Upgrade` token, RFC 6455 16-byte Base64 `Sec-WebSocket-Key`, and
+/// `Sec-WebSocket-Version: 13` when present.
 pub fn parse_http_upgrade_request(raw: str) -> Option<(str, Option<str>)> {
     let lines = raw.split("\n")
     if lines.is_empty() {
         return .None
     }
     let req_line = lines[0].trim()
-    if !req_line.starts_with("GET ") || !req_line.contains("HTTP/1.1") {
+    let req_parts = req_line.split(" ")
+    if req_parts.len() != 3u64 {
+        return .None
+    }
+    if req_parts[0] != "GET" || req_parts[1].is_empty() || req_parts[2] != "HTTP/1.1" {
         return .None
     }
 
     let ws_key: Option<str> = .None
     let origin: Option<str> = .None
-    let upgrade_ok = true
+    let has_upgrade_ws = false
+    let upgrade_invalid = false
+    let has_connection_upgrade = false
+    let version_ok = true
 
     for i in 1..lines.len() {
         let line = lines[i].trim()
@@ -108,7 +151,7 @@ pub fn parse_http_upgrade_request(raw: str) -> Option<(str, Option<str>)> {
         }
         let colon = match (try line.find(":")).ok() {
             .Some(pos) => pos
-            .None => continue
+            .None => return .None
         }
         let name = {
             let name_v: view str = line[0..colon]
@@ -119,19 +162,30 @@ pub fn parse_http_upgrade_request(raw: str) -> Option<(str, Option<str>)> {
             val_v.to_owned().trim()
         }
         if name == "sec-websocket-key" {
-            if !val.is_empty() {
-                ws_key = .Some(val)
+            if !is_valid_ws_key(val) || ws_key.is_some() {
+                return .None
             }
+            ws_key = .Some(val)
         } else if name == "origin" {
             origin = .Some(val)
         } else if name == "upgrade" {
-            if std.text.ascii_lower_str(val) != "websocket" {
-                upgrade_ok = false
+            if header_has_token(val, "websocket") {
+                has_upgrade_ws = true
+            } else {
+                upgrade_invalid = true
+            }
+        } else if name == "connection" {
+            if header_has_token(val, "upgrade") {
+                has_connection_upgrade = true
+            }
+        } else if name == "sec-websocket-version" {
+            if val != "13" {
+                version_ok = false
             }
         }
     }
 
-    if !upgrade_ok {
+    if !has_upgrade_ws || upgrade_invalid || !has_connection_upgrade || !version_ok {
         return .None
     }
     match ws_key {
@@ -178,12 +232,12 @@ priv fn read_u32_be(buf: [u8], off: u64) -> u64 {
         | buf[off + 3].to_u64()
 }
 
-/// Encodes an unmasked RFC 6455 server->client UTF-8 text frame (`FIN=1, opcode=0x1`).
-pub fn encode_ws_text_frame(payload: str) -> Vec<u8> {
-    let raw = std.bytes.of_str(payload)
-    let len = raw.len()
+/// Encodes an unmasked RFC 6455 frame with explicit `opcode` and `fin` bit.
+pub fn encode_ws_frame(opcode: u8, fin: bool, payload: [u8]) -> Vec<u8> {
+    let len = payload.len()
     let b = std.bytes.Bytes.new()
-    b.push_byte(129u8)
+    let first: u8 = (if fin { 128u8 } else { 0u8 }) | (opcode & 15u8)
+    b.push_byte(first)
     if len < 126u64 {
         b.push_byte(len.to_u8())
     } else if len <= 65_535u64 {
@@ -193,17 +247,34 @@ pub fn encode_ws_text_frame(payload: str) -> Vec<u8> {
         b.push_byte(127u8)
         push_u64_be(mut b, len)
     }
-    b.push_bytes(raw)
+    b.push_bytes(payload)
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// Decodes one RFC 6455 frame from `buf`, returning `(opcode, unmasked_payload, bytes_consumed)`.
-/// Handles masked client->server frames as well as 7-bit, 16-bit (126), and 64-bit (127) lengths.
-pub fn decode_ws_frame(buf: [u8]) -> Option<(u8, Vec<u8>, u64)> {
+/// Encodes an unmasked RFC 6455 server->client UTF-8 text frame (`FIN=1, opcode=0x1`).
+pub fn encode_ws_text_frame(payload: str) -> Vec<u8> {
+    encode_ws_frame(WS_OP_TEXT, true, std.bytes.of_str(payload))
+}
+
+/// Decoded RFC 6455 WebSocket frame preserving the `FIN` flag for fragmentation assembly.
+@derive(Eq, Show)
+pub struct WsFrame {
+    pub fin: bool
+    pub opcode: u8
+    pub payload: Vec<u8>
+    pub consumed: u64
+}
+
+/// Decodes one RFC 6455 frame from `buf`, validating RSV bits, control frame rules, and extended lengths.
+pub fn decode_ws_frame_ex(buf: [u8]) -> Option<WsFrame> {
     let total = buf.len()
     if total < 2u64 {
         return .None
     }
+    if (buf[0] & 112u8) != 0u8 {
+        return .None
+    }
+    let fin = (buf[0] & 128u8) != 0u8
     let opcode = buf[0] & 15u8
     let masked = (buf[1] & 128u8) != 0u8
     let len_code = buf[1] & 127u8
@@ -220,7 +291,6 @@ pub fn decode_ws_frame(buf: [u8]) -> Option<(u8, Vec<u8>, u64)> {
         if total < 10u64 {
             return .None
         }
-        // RFC 6455 mandates the most significant bit of 64-bit payload length is 0.
         if (buf[2] & 128u8) != 0u8 {
             return .None
         }
@@ -230,6 +300,10 @@ pub fn decode_ws_frame(buf: [u8]) -> Option<(u8, Vec<u8>, u64)> {
         (hi << 32u64) | lo
     }
 
+    // RFC 6455 Section 5.5: control frames MUST NOT be fragmented and MUST have payload <= 125 bytes.
+    if opcode >= 8u8 && (!fin || payload_len > 125u64) {
+        return .None
+    }
     if payload_len > MAX_WS_PAYLOAD_BYTES {
         return .None
     }
@@ -256,7 +330,79 @@ pub fn decode_ws_frame(buf: [u8]) -> Option<(u8, Vec<u8>, u64)> {
         }
         out.push_byte(decoded)
     }
-    .Some((opcode, std.bytes.Bytes.into_vec(move out), pos + payload_len))
+    .Some(WsFrame {
+        fin,
+        opcode,
+        payload: std.bytes.Bytes.into_vec(move out),
+        consumed: pos + payload_len,
+    })
+}
+
+/// Decodes one RFC 6455 frame from `buf`, returning `(opcode, unmasked_payload, bytes_consumed)`.
+pub fn decode_ws_frame(buf: [u8]) -> Option<(u8, Vec<u8>, u64)> {
+    let .Some(frame) = decode_ws_frame_ex(buf) else { return .None }
+    .Some((frame.opcode, frame.payload, frame.consumed))
+}
+
+/// Outcome of feeding a decoded WebSocket frame into `WsFragmentAssembler`.
+@derive(Eq, Show)
+pub enum WsFragmentStep {
+    NeedMore
+    Message { opcode: u8, payload: Vec<u8> }
+    Control { opcode: u8, payload: Vec<u8> }
+    ProtocolError
+}
+
+/// RFC 6455 Section 5.4 WebSocket message fragment reassembler supporting interleaved control frames.
+@derive(Eq, Show)
+pub struct WsFragmentAssembler {
+    pub active_opcode: Option<u8> = .None
+    pub buffer: Vec<u8> = []
+}
+
+/// Feeds one decoded `WsFrame` into the fragment reassembler.
+pub fn WsFragmentAssembler.feed(mut asm: WsFragmentAssembler, frame: WsFrame) -> WsFragmentStep {
+    if frame.opcode >= 8u8 {
+        if !frame.fin || frame.payload.len() > 125u64 {
+            return .ProtocolError
+        }
+        return .Control { opcode: frame.opcode, payload: frame.payload.clone() }
+    }
+
+    if frame.opcode == WS_OP_CONT {
+        let .Some(init_op) = asm.active_opcode else {
+            return .ProtocolError
+        }
+        if frame.payload.len() > MAX_WS_PAYLOAD_BYTES - asm.buffer.len() {
+            asm.active_opcode = .None
+            asm.buffer = []
+            return .ProtocolError
+        }
+        for b in frame.payload {
+            asm.buffer.push(b)
+        }
+        if frame.fin {
+            let full = asm.buffer.clone()
+            asm.active_opcode = .None
+            asm.buffer = []
+            return .Message { opcode: init_op, payload: full }
+        }
+        return .NeedMore
+    }
+
+    if frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY {
+        if asm.active_opcode.is_some() {
+            return .ProtocolError
+        }
+        if frame.fin {
+            return .Message { opcode: frame.opcode, payload: frame.payload.clone() }
+        }
+        asm.active_opcode = .Some(frame.opcode)
+        asm.buffer = frame.payload.clone()
+        return .NeedMore
+    }
+
+    .ProtocolError
 }
 
 priv fn push_u16_le(mut b: std.bytes.Bytes, unit: u32) {
@@ -316,7 +462,6 @@ pub fn decode_apple_inspector_packet(buf: [u8]) -> Option<(str, u64)> {
         let unit = buf[off].to_u32() | (buf[off + 1].to_u32() << 8u32)
         i += 2u64
         if unit >= 55_296u32 && unit <= 56_319u32 {
-            // High surrogate: must be followed by low surrogate (0xDC00..0xDFFF).
             if i + 2u64 > byte_len {
                 return .None
             }
@@ -335,6 +480,181 @@ pub fn decode_apple_inspector_packet(buf: [u8]) -> Option<(str, u64)> {
         }
     }
     .Some((out.to_str(), 4u64 + byte_len))
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i + 3u64 < buf.len() {
+        if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
+            return .Some(i + 4u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn send_all_cli(fd: std.os.Fd, data: [u8], code: str) needs { std.sys.Net } fails { ns.core.error.CliError } {
+    if data.is_empty() {
+        return
+    }
+    try {
+        std.sys.Net.send(fd, data)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ns.core.error.CliError.new(
+            .DeviceActionFailed,
+            code,
+            "Failed sending DevTools proxy bytes: ${ns.fs.io_kind_label(kind)}",
+        )
+    }
+}
+
+priv fn send_best_effort(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } {
+    if data.is_empty() {
+        return
+    }
+    let _sent = (try std.sys.Net.send(fd, data)).ok()
+}
+
+priv fn recv_nonblocking_available(fd: std.os.Fd, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { ns.core.error.CliError } {
+    let _ = (try std.sys.Net.set_nonblocking(fd, true)).ok()
+    try {
+        std.sys.Net.recv_upto(fd, mut out, 65_536u64)?
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .WouldBlock | .UnexpectedEof => 0u64
+            _ => fail ns.core.error.CliError.new(
+                .DeviceActionFailed,
+                "NS_DEVTOOLS_RECV",
+                "Failed reading DevTools proxy socket: ${ns.fs.io_kind_label(kind)}",
+            )
+        }
+    }
+}
+
+/// Runs a verified RFC 6455 DevTools WebSocket handshake (strict headers + Origin allowlist),
+/// reassembles fragmented client frames, replies to Ping/Close control frames, and relays
+/// messages between `client` and `upstream` (bridging Apple UTF-16LE inspector packets when
+/// `apple_inspector_mode` is true). Returns `(client_to_upstream_bytes, upstream_to_client_bytes)`.
+pub fn relay_devtools_connection(
+    client: std.os.Fd,
+    upstream: std.os.Fd,
+    apple_inspector_mode: bool,
+) -> (u64, u64) needs { std.sys.Net } fails { ns.core.error.CliError } {
+    let rx = std.bytes.Bytes.new()
+    let header_end: Option<u64> = .None
+    while rx.len() < MAX_HTTP_HEADER_BYTES {
+        let n: u64 = try {
+            std.sys.Net.recv_upto(client, mut rx, MAX_HTTP_HEADER_BYTES - rx.len())?
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock | .UnexpectedEof => 0u64
+                _ => fail ns.core.error.CliError.new(
+                    .DeviceActionFailed,
+                    "NS_DEVTOOLS_HANDSHAKE_RECV",
+                    "Failed reading DevTools WebSocket upgrade request: ${ns.fs.io_kind_label(kind)}",
+                )
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        header_end = find_header_end(rx.view_of())
+        if header_end.is_some() {
+            break
+        }
+    }
+
+    let .Some(hdr_end) = header_end else {
+        send_best_effort(client, std.bytes.of_str(build_http_forbidden_response()))
+        fail ns.core.error.CliError.new(.DeviceActionFailed, "NS_DEVTOOLS_FORBIDDEN", "Incomplete HTTP WebSocket upgrade request")
+    }
+
+    let raw_all = std.bytes.Bytes.into_vec(move rx)
+    let hdr_bytes = std.bytes.Bytes.with_capacity(hdr_end)
+    for i in 0..hdr_end {
+        hdr_bytes.push_byte(raw_all[i])
+    }
+    let hdr_text = hdr_bytes.to_str() ?? ""
+    let parsed = parse_http_upgrade_request(hdr_text)
+    let .Some((ws_key, origin)) = parsed else {
+        send_best_effort(client, std.bytes.of_str(build_http_forbidden_response()))
+        fail ns.core.error.CliError.new(.DeviceActionFailed, "NS_DEVTOOLS_FORBIDDEN", "Rejected malformed DevTools WebSocket upgrade request")
+    }
+    if !is_allowed_devtools_origin(origin) {
+        send_best_effort(client, std.bytes.of_str(build_http_forbidden_response()))
+        fail ns.core.error.CliError.new(.DeviceActionFailed, "NS_DEVTOOLS_FORBIDDEN", "Rejected DevTools WebSocket upgrade from disallowed Origin")
+    }
+
+    let accept = compute_websocket_accept(ws_key)
+    send_all_cli(client, std.bytes.of_str(build_http_upgrade_response(accept)), "NS_DEVTOOLS_HANDSHAKE_SEND")?
+
+    let ws_buf = std.bytes.Bytes.new()
+    for i in hdr_end..raw_all.len() {
+        ws_buf.push_byte(raw_all[i])
+    }
+    let _ = recv_nonblocking_available(client, mut ws_buf)?
+
+    let c2u: u64 = 0u64
+    let assembler = WsFragmentAssembler {}
+    let ws_bytes = std.bytes.Bytes.into_vec(move ws_buf)
+    let pos: u64 = 0u64
+    while pos < ws_bytes.len() {
+        let slice: [u8] = ws_bytes[pos..ws_bytes.len()]
+        let .Some(frame) = decode_ws_frame_ex(slice) else { break }
+        pos += frame.consumed
+        match WsFragmentAssembler.feed(mut assembler, frame) {
+            .NeedMore => {}
+            .Control { opcode, payload } => {
+                if opcode == WS_OP_PING {
+                    send_all_cli(client, encode_ws_frame(WS_OP_PONG, true, payload), "NS_DEVTOOLS_SEND")?
+                } else if opcode == WS_OP_CLOSE {
+                    send_all_cli(client, encode_ws_frame(WS_OP_CLOSE, true, []), "NS_DEVTOOLS_SEND")?
+                    break
+                }
+            }
+            .Message { payload, .. } => {
+                let wire: Vec<u8> = if apple_inspector_mode {
+                    let msg_str = std.text.from_utf8(payload) ?? ""
+                    encode_apple_inspector_packet(msg_str)
+                } else {
+                    payload
+                }
+                send_all_cli(upstream, wire, "NS_DEVTOOLS_UPSTREAM_SEND")?
+                c2u += wire.len()
+            }
+            .ProtocolError => {
+                send_best_effort(client, encode_ws_frame(WS_OP_CLOSE, true, []))
+                fail ns.core.error.CliError.new(.DeviceActionFailed, "NS_DEVTOOLS_PROTOCOL", "Invalid WebSocket frame sequence received by DevTools proxy")
+            }
+        }
+    }
+
+    let up_buf = std.bytes.Bytes.new()
+    let _ = recv_nonblocking_available(upstream, mut up_buf)?
+    let up_bytes = std.bytes.Bytes.into_vec(move up_buf)
+    let u2c: u64 = 0u64
+    if !up_bytes.is_empty() {
+        if apple_inspector_mode {
+            let up_pos: u64 = 0u64
+            while up_pos < up_bytes.len() {
+                let rem: [u8] = up_bytes[up_pos..up_bytes.len()]
+                let .Some((json_msg, used)) = decode_apple_inspector_packet(rem) else { break }
+                let ws_out = encode_ws_text_frame(json_msg)
+                send_all_cli(client, ws_out, "NS_DEVTOOLS_CLIENT_SEND")?
+                u2c += ws_out.len()
+                up_pos += used
+            }
+        } else {
+            let ws_out = encode_ws_frame(WS_OP_TEXT, true, up_bytes)
+            send_all_cli(client, ws_out, "NS_DEVTOOLS_CLIENT_SEND")?
+            u2c += ws_out.len()
+        }
+    }
+
+    (c2u, u2c)
 }
 
 /// Binds a localhost-only (`127.0.0.1`) TCP listener for the DevTools WebSocket proxy.

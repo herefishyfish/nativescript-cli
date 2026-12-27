@@ -79,14 +79,11 @@ priv fn scan_available_avds() -> Vec<ns.core.ports.DeviceInfo> needs { std.sys.F
     if !ns.fs.is_dir(avd_dir) {
         return out
     }
-    let entries = (try std.sys.Fs.list(avd_dir)).ok() ?? []
-    for entry in entries {
+    for entry in (try std.sys.Fs.list(avd_dir)).ok() ?? [] {
         if entry.kind is .File && entry.name.ends_with(".ini") {
-            let stem_len = entry.name.len() - 4
-            let stem_v: view str = entry.name[0..stem_len]
+            let stem_v: view str = entry.name[0..(entry.name.len() - 4)]
             let avd_name = stem_v.to_owned()
-            let ini_path = ns.fs.join_path(avd_dir, entry.name)
-            let content = ns.fs.read_text_opt(ini_path) ?? ""
+            let content = ns.fs.read_text_opt(ns.fs.join_path(avd_dir, entry.name)) ?? ""
             out.push(parse_avd_ini(avd_name, content))
         }
     }
@@ -94,11 +91,10 @@ priv fn scan_available_avds() -> Vec<ns.core.ports.DeviceInfo> needs { std.sys.F
 }
 
 priv fn query_running_avd_name(adb: str, serial: str) -> Option<str> needs { ns.core.ports.ProcessRunner } {
-    let out_opt = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+    let .Some(out) = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
         program: adb.clone(),
         args: ["-s", serial.clone(), "emu", "avd", "name"],
-    })).ok()
-    let .Some(out) = out_opt else { return .None }
+    })).ok() else { return .None }
     if out.exit_code != 0 {
         return .None
     }
@@ -111,10 +107,7 @@ priv fn query_running_avd_name(adb: str, serial: str) -> Option<str> needs { ns.
     .None
 }
 
-priv fn platform_matches_filter(
-    p: ns.core.model.PlatformKind,
-    filter: Option<ns.core.model.PlatformKind>,
-) -> bool {
+priv fn platform_matches_filter(p: ns.core.model.PlatformKind, filter: Option<ns.core.model.PlatformKind>) -> bool {
     match filter {
         .None => true
         .Some(f) => f == p
@@ -124,11 +117,9 @@ priv fn platform_matches_filter(
 /// Parses `xcrun devicectl device info apps --device <id> --json-output -` stdout into bundle identifiers.
 pub fn parse_devicectl_apps_json(json_str: str) -> Vec<str> {
     let out: Vec<str> = []
-    let parsed = (try std.json.Value.parse(json_str)).ok()
-    let .Some(root) = parsed else { return out }
+    let .Some(root) = (try std.json.Value.parse(json_str)).ok() else { return out }
     let .Some(res_v) = root.get_view("result") else { return out }
-    let res = res_v.to_owned()
-    let .Some(apps_v) = res.get_view("apps") else { return out }
+    let .Some(apps_v) = res_v.to_owned().get_view("apps") else { return out }
     match apps_v.to_owned() {
         .List { items } => {
             for i in 0..items.len() {
@@ -145,24 +136,104 @@ pub fn parse_devicectl_apps_json(json_str: str) -> Vec<str> {
     out
 }
 
-/// Returns `true` when `device_id` matches a physical Apple device reported by `xcrun devicectl`.
-pub fn is_physical_apple_device(device_id: str) -> bool needs { ns.core.ports.ProcessRunner } {
+priv fn json_u64_field(obj: std.json.Value, key: str) -> Option<u64> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    let owned = v.to_owned()
+    if owned.as_u64() is .Some(n) && n > 0u64 {
+        return .Some(n)
+    }
+    if owned.as_str() is .Some(raw) {
+        return try {
+            let parsed = std.num.parse_u64(raw.trim())?
+            if parsed > 0u64 { .Some(parsed) } else { .None }
+        } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+    }
+    .None
+}
+
+/// Parses `xcrun devicectl device info processes --device <id> --json-output -` stdout
+/// and returns the running PID matching `app_id` (by `bundleIdentifier` or `executable` path).
+pub fn parse_devicectl_process_pid(json_str: str, app_id: str) -> Option<u64> {
+    let .Some(root) = (try std.json.Value.parse(json_str)).ok() else { return .None }
+    let .Some(res_v) = root.get_view("result") else { return .None }
+    let .Some(procs_v) = res_v.to_owned().get_view("runningProcesses") else { return .None }
+    let target_low = std.text.ascii_lower_str(app_id.trim())
+    let parts = target_low.split(".")
+    let app_tail = if !parts.is_empty() { parts[parts.len() - 1u64].clone() } else { target_low.clone() }
+    let fallback_pid: Option<u64> = .None
+    match procs_v.to_owned() {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = std.buf.get(items, i)
+                let .Some(pid) = json_u64_field(item, "processIdentifier") else { continue }
+                if item.get_view("bundleIdentifier") is .Some(bv) {
+                    if bv.to_owned().as_str() is .Some(bid) && std.text.ascii_lower_str(bid) == target_low {
+                        return .Some(pid)
+                    }
+                }
+                if item.get_view("executable") is .Some(ev) {
+                    if ev.to_owned().as_str() is .Some(exe) {
+                        let exe_low = std.text.ascii_lower_str(exe)
+                        if exe_low.contains(target_low) {
+                            return .Some(pid)
+                        }
+                        if fallback_pid.is_none() && !app_tail.is_empty() && exe_low.contains("/$app_tail.app/") {
+                            fallback_pid = .Some(pid)
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    fallback_pid
+}
+
+/// Fetches all physical Apple devices in a single `xcrun devicectl list devices --json-output -` call.
+pub fn list_physical_apple_devices() -> Vec<ns.core.ports.DeviceInfo> needs { ns.core.ports.ProcessRunner } {
     let devicectl_opt = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
         program: "xcrun",
         args: ["devicectl", "list", "devices", "--json-output", "-"],
     })).ok()
     if devicectl_opt is .Some(out) && out.exit_code == 0 {
-        let physical = (try parse_devicectl_devices_json(out.stdout)).ok() ?? []
-        for d in physical {
-            if d.id == device_id {
-                return true
-            }
-        }
+        return (try parse_devicectl_devices_json(out.stdout)).ok() ?? []
     }
-    false
+    []
 }
 
-/// Builds `xcrun` arguments for installing an Apple app on either a physical device (`devicectl`) or simulator (`simctl`).
+/// Fetches the set of connected physical Apple device IDs in ONE `xcrun devicectl` invocation.
+pub fn list_physical_apple_device_ids() -> Set<str> needs { ns.core.ports.ProcessRunner } {
+    let ids: Set<str> = Set.new()
+    for d in list_physical_apple_devices() {
+        let _ = ids.insert(d.id.clone())
+    }
+    ids
+}
+
+/// O(1) membership test against a pre-fetched physical Apple device ID set (zero subprocesses).
+pub fn is_physical_apple_device_in(device_id: str, physical_ids: Set<str>) -> bool {
+    physical_ids.contains(device_id)
+}
+
+/// Batches physical Apple device classification for multiple `device_ids` in a SINGLE `devicectl` call.
+pub fn classify_physical_apple_devices(device_ids: Vec<str>) -> Map<str, bool> needs { ns.core.ports.ProcessRunner } {
+    let physical_ids = list_physical_apple_device_ids()
+    let out: Map<str, bool> = Map.new()
+    for id in device_ids {
+        out.insert(id.clone(), is_physical_apple_device_in(id, physical_ids))
+    }
+    out
+}
+
+/// Returns `true` when `device_id` matches a physical Apple device reported by `xcrun devicectl`.
+pub fn is_physical_apple_device(device_id: str) -> bool needs { ns.core.ports.ProcessRunner } {
+    is_physical_apple_device_in(device_id, list_physical_apple_device_ids())
+}
+
+/// Builds `xcrun` arguments for installing an Apple app on a physical device (`devicectl`) or simulator (`simctl`).
 pub fn build_apple_install_args(device_id: str, artifact_path: str, is_physical: bool) -> Vec<str> {
     if is_physical {
         ["devicectl", "device", "install", "app", "--device", device_id.clone(), artifact_path.clone()]
@@ -171,7 +242,7 @@ pub fn build_apple_install_args(device_id: str, artifact_path: str, is_physical:
     }
 }
 
-/// Builds `xcrun` arguments for launching an Apple app on either a physical device (`devicectl`) or simulator (`simctl`).
+/// Builds `xcrun` arguments for launching an Apple app on a physical device (`devicectl`) or simulator (`simctl`).
 pub fn build_apple_launch_args(device_id: str, app_id: str, is_physical: bool) -> Vec<str> {
     if is_physical {
         ["devicectl", "device", "process", "launch", "--device", device_id.clone(), app_id.clone()]
@@ -180,7 +251,15 @@ pub fn build_apple_launch_args(device_id: str, app_id: str, is_physical: bool) -
     }
 }
 
-/// Builds `xcrun` arguments for uninstalling an Apple app on either a physical device (`devicectl`) or simulator (`simctl`).
+/// Builds `xcrun` arguments for stopping an Apple app on a physical device (`devicectl` by PID) or simulator (`simctl`).
+pub fn build_apple_stop_args(device_id: str, app_id: str, physical_pid: Option<u64>) -> Vec<str> {
+    match physical_pid {
+        .Some(pid) => ["devicectl", "device", "process", "terminate", "--device", device_id.clone(), "--pid", "$pid"]
+        .None => ["simctl", "terminate", device_id.clone(), app_id.clone()]
+    }
+}
+
+/// Builds `xcrun` arguments for uninstalling an Apple app on a physical device (`devicectl`) or simulator (`simctl`).
 pub fn build_apple_uninstall_args(device_id: str, app_id: str, is_physical: bool) -> Vec<str> {
     if is_physical {
         ["devicectl", "device", "uninstall", "app", "--device", device_id.clone(), app_id.clone()]
@@ -207,44 +286,27 @@ pub struct AppleDeviceCopySpec {
     pub local_path: str
 }
 
+priv fn build_apple_copy_args(direction: str, from_device: bool, spec: AppleDeviceCopySpec) -> Vec<str> {
+    let src = if from_device { spec.remote_path.clone() } else { spec.local_path.clone() }
+    let dst = if from_device { spec.local_path.clone() } else { spec.remote_path.clone() }
+    [
+        "devicectl", "device", "copy", direction.clone(),
+        "--device", spec.device_id.clone(),
+        "--domain-type", "appDataContainer",
+        "--domain-identifier", spec.app_id.clone(),
+        "--source", src,
+        "--destination", dst,
+    ]
+}
+
 /// Builds `xcrun devicectl device copy from` arguments for pulling a file from a physical Apple device app container.
 pub fn build_apple_copy_from_args(spec: AppleDeviceCopySpec) -> Vec<str> {
-    [
-        "devicectl",
-        "device",
-        "copy",
-        "from",
-        "--device",
-        spec.device_id.clone(),
-        "--domain-type",
-        "appDataContainer",
-        "--domain-identifier",
-        spec.app_id.clone(),
-        "--source",
-        spec.remote_path.clone(),
-        "--destination",
-        spec.local_path.clone(),
-    ]
+    build_apple_copy_args("from", true, spec)
 }
 
 /// Builds `xcrun devicectl device copy to` arguments for pushing a file to a physical Apple device app container.
 pub fn build_apple_copy_to_args(spec: AppleDeviceCopySpec) -> Vec<str> {
-    [
-        "devicectl",
-        "device",
-        "copy",
-        "to",
-        "--device",
-        spec.device_id.clone(),
-        "--domain-type",
-        "appDataContainer",
-        "--domain-identifier",
-        spec.app_id.clone(),
-        "--source",
-        spec.local_path.clone(),
-        "--destination",
-        spec.remote_path.clone(),
-    ]
+    build_apple_copy_args("to", false, spec)
 }
 
 /// Collects Apple simulators (`simctl`) and physical devices (`devicectl`), applying platform and emulator filters.
@@ -255,32 +317,19 @@ pub fn collect_apple_devices(
     let out: Vec<ns.core.ports.DeviceInfo> = []
     let seen_ids: Set<str> = Set.new()
 
-    // 1. Physical Apple devices via `xcrun devicectl list devices --json-output -`.
-    let devicectl_opt = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
-        program: "xcrun",
-        args: ["devicectl", "list", "devices", "--json-output", "-"],
-    })).ok()
-    if devicectl_opt is .Some(dctl_out) && dctl_out.exit_code == 0 {
-        let physical = (try parse_devicectl_devices_json(dctl_out.stdout)).ok() ?? []
-        for d in physical {
-            if !platform_matches_filter(d.platform, platform_filter) {
-                continue
-            }
-            if !seen_ids.contains(d.id) {
-                let _ = seen_ids.insert(d.id.clone())
-                out.push(d.clone())
-            }
+    for d in list_physical_apple_devices() {
+        if platform_matches_filter(d.platform, platform_filter) && !seen_ids.contains(d.id) {
+            let _ = seen_ids.insert(d.id.clone())
+            out.push(d.clone())
         }
     }
 
-    // 2. Apple simulators via `xcrun simctl list --json devices`.
     let sim_opt = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
         program: "xcrun",
         args: ["simctl", "list", "--json", "devices"],
     })).ok()
     if sim_opt is .Some(sim_out) && sim_out.exit_code == 0 {
-        let parsed = (try parse_simctl_devices_json(sim_out.stdout)).ok() ?? []
-        for d in parsed {
+        for d in (try parse_simctl_devices_json(sim_out.stdout)).ok() ?? [] {
             if !platform_matches_filter(d.platform, platform_filter) {
                 continue
             }
@@ -293,7 +342,6 @@ pub fn collect_apple_devices(
             }
         }
     }
-
     out
 }
 
@@ -310,12 +358,15 @@ priv fn is_ascii_digits(s: str) -> bool {
     true
 }
 
-priv fn resolve_custom_project_dir(artifact_hint: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
-    if std.sys.Env.var("NS_PROJECT_DIR") is .Some(raw) {
-        let trimmed = raw.trim()
-        if !trimmed.is_empty() {
-            return trimmed
-        }
+priv fn resolve_custom_project_dir(
+    explicit_project_dir: Option<str>,
+    artifact_hint: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Env } {
+    if explicit_project_dir is .Some(dir) && !dir.trim().is_empty() {
+        return dir.trim()
+    }
+    if std.sys.Env.var("NS_PROJECT_DIR") is .Some(raw) && !raw.trim().is_empty() {
+        return raw.trim()
     }
     if artifact_hint is .Some(hint) {
         let cur = hint.trim()
@@ -335,19 +386,34 @@ priv fn resolve_custom_project_dir(artifact_hint: Option<str>) -> str needs { st
             }
         }
     }
-    if std.sys.Env.var("PWD") is .Some(pwd) {
-        let trimmed = pwd.trim()
-        if !trimmed.is_empty() {
-            return trimmed
-        }
+    if std.sys.Env.var("PWD") is .Some(pwd) && !pwd.trim().is_empty() {
+        return pwd.trim()
     }
     "."
 }
 
-pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
+priv fn cleanup_android_tmp(adb: str, device_id: str, tmp_remote: str) needs { ns.core.ports.ProcessRunner } {
+    let _ = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+        program: adb.clone(),
+        args: build_adb_remote_args(device_id, "shell", ["rm", "-f", tmp_remote.clone()]),
+    })).ok()
+}
+
+priv fn require_non_empty_remote(remote_path: str) -> str fails { ns.core.error.CliError } {
+    let rpath = remote_path.trim()
+    if rpath.is_empty() {
+        fail ns.core.error.usage("Remote path must not be empty")
+    }
+    rpath
+}
+
+/// Production `DeviceBridge` scoped to an optional `--path <project_dir>` so custom platform
+/// device discovery and runner dispatch respect explicit project roots.
+pub layer DeviceBridge.LiveIn(project_dir: Option<str>): ns.core.ports.DeviceBridge
     needs {
         std.sys.Fs,
         std.sys.Env,
+        ns.core.ports.ConfigLoader,
         ns.core.ports.ProcessRunner,
         ns.core.progress.ProgressSink,
     }
@@ -358,7 +424,6 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
     ) -> Vec<ns.core.ports.DeviceInfo> fails { ns.core.error.CliError } {
         let result: Vec<ns.core.ports.DeviceInfo> = []
 
-        // 1. Android devices & deduplicated available AVDs
         let want_android = match platform_filter {
             .None | .Some(.Android) => true
             _ => false
@@ -385,16 +450,15 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
             }
             if include_available_emulators {
                 for avd in scan_available_avds() {
-                    let id_low = std.text.ascii_lower_str(avd.id)
-                    let name_low = std.text.ascii_lower_str(avd.name)
-                    if !running_avd_keys.contains(id_low) && !running_avd_keys.contains(name_low) {
+                    if !running_avd_keys.contains(std.text.ascii_lower_str(avd.id))
+                        && !running_avd_keys.contains(std.text.ascii_lower_str(avd.name))
+                    {
                         result.push(avd.clone())
                     }
                 }
             }
         }
 
-        // 2. Apple physical devices (devicectl) & simulators (simctl) on macOS
         let want_apple = match platform_filter {
             .None => true
             .Some(p) => p.is_apple()
@@ -405,37 +469,17 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
             }
         }
 
-        // 3. Pluggable custom platform local host target
         if platform_filter is .Some(.Custom(name)) {
-            let clean = name.trim()
-            let host_os = match std.os.target() {
-                .Windows => "windows"
-                .MacOs => "macos"
-                .Linux => "linux"
-                _ => "host"
+            let proj = resolve_custom_project_dir(project_dir, .None)
+            for d in ns.platforms.custom_platform.discover_custom_devices(proj, name)? {
+                result.push(d.clone())
             }
-            result.push(ns.core.ports.DeviceInfo {
-                id: "$clean-local",
-                name: "$clean local host",
-                platform: .Custom(clean.clone()),
-                os_version: host_os,
-                is_emulator: false,
-                state: .Connected,
-            })
         }
-
         result
     }
 
-    fn install_app(
-        device_id: str,
-        platform: ns.core.model.PlatformKind,
-        artifact_path: str,
-    ) fails { ns.core.error.CliError } {
-        ns.core.progress.ProgressSink.emit(.StageStart {
-            stage: "install",
-            detail: "Installing $artifact_path onto $device_id",
-        })
+    fn install_app(device_id: str, platform: ns.core.model.PlatformKind, artifact_path: str) fails { ns.core.error.CliError } {
+        ns.core.progress.ProgressSink.emit(.StageStart { stage: "install", detail: "Installing $artifact_path onto $device_id" })
         match platform {
             .Android => {
                 if std.text.ascii_lower_str(artifact_path.trim()).ends_with(".aab") {
@@ -457,13 +501,9 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
                 })?
             }
             .Custom(name) => {
-                let project_dir = resolve_custom_project_dir(.Some(artifact_path.clone()))
+                let proj = resolve_custom_project_dir(project_dir, .Some(artifact_path.clone()))
                 ns.platforms.custom_platform.install_custom_app(
-                    ns.platforms.custom_platform.CustomAppTarget {
-                        project_dir,
-                        platform_name: name.clone(),
-                        device_id: device_id.clone(),
-                    },
+                    ns.platforms.custom_platform.CustomAppTarget { project_dir: proj, platform_name: name.clone(), device_id: device_id.clone() },
                     artifact_path,
                 )?
             }
@@ -471,12 +511,7 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
         ns.core.progress.ProgressSink.emit(.StageDone { stage: "install", elapsed_ms: 0, ok: true })
     }
 
-    fn run_app(
-        device_id: str,
-        platform: ns.core.model.PlatformKind,
-        app_id: str,
-        just_launch: bool,
-    ) fails { ns.core.error.CliError } {
+    fn run_app(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, just_launch: bool) fails { ns.core.error.CliError } {
         let valid_app = ns.core.validate_app_id(app_id)?
         match platform {
             .Android => {
@@ -499,30 +534,18 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
                 })?
             }
             .Custom(name) => {
-                let project_dir = resolve_custom_project_dir(.None)
+                let proj = resolve_custom_project_dir(project_dir, .None)
                 ns.platforms.custom_platform.run_custom_app(
-                    ns.platforms.custom_platform.CustomAppTarget {
-                        project_dir,
-                        platform_name: name.clone(),
-                        device_id: device_id.clone(),
-                    },
+                    ns.platforms.custom_platform.CustomAppTarget { project_dir: proj, platform_name: name.clone(), device_id: device_id.clone() },
                     valid_app,
                     just_launch,
                 )?
             }
         }
-        ns.core.progress.ProgressSink.emit(.LogLine {
-            source: "device",
-            level: .Success,
-            text: "Launched $valid_app on $device_id",
-        })
+        ns.core.progress.ProgressSink.emit(.LogLine { source: "device", level: .Success, text: "Launched $valid_app on $device_id" })
     }
 
-    fn stop_app(
-        device_id: str,
-        platform: ns.core.model.PlatformKind,
-        app_id: str,
-    ) fails { ns.core.error.CliError } {
+    fn stop_app(device_id: str, platform: ns.core.model.PlatformKind, app_id: str) fails { ns.core.error.CliError } {
         let valid_app = ns.core.validate_app_id(app_id)?
         match platform {
             .Android => {
@@ -533,20 +556,35 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
             }
             .Ios | .VisionOs | .Tvos => {
                 ns.platforms.apple.ensure_macos("Stopping Apple app")?
-                let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
-                    program: "xcrun",
-                    args: ["simctl", "terminate", device_id.clone(), valid_app],
-                })?
+                if is_physical_apple_device(device_id) {
+                    let procs = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                        program: "xcrun",
+                        args: ["devicectl", "device", "info", "processes", "--device", device_id.clone(), "--json-output", "-"],
+                    })?
+                    if parse_devicectl_process_pid(procs.stdout, valid_app) is .Some(pid) {
+                        let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                            program: "xcrun",
+                            args: build_apple_stop_args(device_id, valid_app, .Some(pid)),
+                        })?
+                    } else {
+                        ns.core.progress.ProgressSink.emit(.LogLine {
+                            source: "device",
+                            level: .Info,
+                            text: "$valid_app is not currently running on $device_id.",
+                        })
+                    }
+                } else {
+                    let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                        program: "xcrun",
+                        args: build_apple_stop_args(device_id, valid_app, .None),
+                    })?
+                }
             }
             .Custom(name) => fail unsupported_device_op("Device stop", name)
         }
     }
 
-    fn uninstall_app(
-        device_id: str,
-        platform: ns.core.model.PlatformKind,
-        app_id: str,
-    ) fails { ns.core.error.CliError } {
+    fn uninstall_app(device_id: str, platform: ns.core.model.PlatformKind, app_id: str) fails { ns.core.error.CliError } {
         let valid_app = ns.core.validate_app_id(app_id)?
         match platform {
             .Android => {
@@ -567,10 +605,7 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
         }
     }
 
-    fn list_applications(
-        device_id: str,
-        platform: ns.core.model.PlatformKind,
-    ) -> Vec<str> fails { ns.core.error.CliError } {
+    fn list_applications(device_id: str, platform: ns.core.model.PlatformKind) -> Vec<str> fails { ns.core.error.CliError } {
         let apps: Vec<str> = []
         match platform {
             .Android => {
@@ -594,15 +629,11 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
                     args: build_apple_list_apps_args(device_id, physical),
                 })?
                 if physical {
-                    for bid in parse_devicectl_apps_json(out.stdout) {
-                        apps.push(bid.clone())
-                    }
+                    for bid in parse_devicectl_apps_json(out.stdout) { apps.push(bid.clone()) }
                 } else {
                     for line in out.stdout.lines() {
                         let trimmed = line.trim()
-                        if trimmed.contains("CFBundleIdentifier") {
-                            apps.push(trimmed)
-                        }
+                        if trimmed.contains("CFBundleIdentifier") { apps.push(trimmed) }
                     }
                 }
             }
@@ -611,12 +642,7 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
         apps
     }
 
-    fn list_files(
-        device_id: str,
-        platform: ns.core.model.PlatformKind,
-        app_id: str,
-        remote_path: str,
-    ) -> Vec<str> fails { ns.core.error.CliError } {
+    fn list_files(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, remote_path: str) -> Vec<str> fails { ns.core.error.CliError } {
         let files: Vec<str> = []
         match platform {
             .Android => {
@@ -628,37 +654,23 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
                 })?
                 for line in out.stdout.lines() {
                     let trimmed = line.trim()
-                    if !trimmed.is_empty() {
-                        files.push(trimmed)
-                    }
+                    if !trimmed.is_empty() { files.push(trimmed) }
                 }
             }
             .Ios | .VisionOs | .Tvos => {
                 let container = apple_app_data_dir("Listing Apple app files", device_id, app_id)?
                 let dir = resolve_simulator_container_path(container, remote_path, true)?
-                let entries = ns.fs.list_dir_cli(dir)?
-                for e in entries {
-                    files.push(e.name.clone())
-                }
+                for e in ns.fs.list_dir_cli(dir)? { files.push(e.name.clone()) }
             }
             .Custom(name) => fail unsupported_device_op("Listing device files", name)
         }
         files
     }
 
-    fn get_file(
-        device_id: str,
-        platform: ns.core.model.PlatformKind,
-        app_id: str,
-        remote_path: str,
-        local_dest: str,
-    ) fails { ns.core.error.CliError } {
+    fn get_file(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, remote_path: str, local_dest: str) fails { ns.core.error.CliError } {
         match platform {
             .Android => {
-                let rpath = remote_path.trim()
-                if rpath.is_empty() {
-                    fail ns.core.error.usage("Remote path must not be empty")
-                }
+                let rpath = require_non_empty_remote(remote_path)?
                 let adb = adb_program()
                 ns.fs.ensure_parent_dir(local_dest)?
                 if !app_id.trim().is_empty() {
@@ -673,14 +685,8 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
                         program: adb.clone(),
                         args: ["-s", device_id.clone(), "pull", tmp_remote.clone(), local_dest.clone()],
                     })
-                    let _ = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
-                        program: adb,
-                        args: build_adb_remote_args(device_id, "shell", ["rm", "-f", tmp_remote]),
-                    })).ok()
-                    match pull_res {
-                        .Ok(_) => {}
-                        .Err(e) => fail e
-                    }
+                    cleanup_android_tmp(adb, device_id, tmp_remote)
+                    match pull_res { .Ok(_) => {}, .Err(e) => fail e }
                 } else {
                     let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
                         program: adb,
@@ -690,62 +696,44 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
             }
             .Ios | .VisionOs | .Tvos => {
                 ns.platforms.apple.ensure_macos("Pulling file from Apple device")?
-                let rpath = remote_path.trim()
-                if rpath.is_empty() {
-                    fail ns.core.error.usage("Remote path must not be empty")
-                }
+                let rpath = require_non_empty_remote(remote_path)?
                 if is_physical_apple_device(device_id) {
                     let valid_app = ns.core.validate_app_id(app_id)?
                     ns.fs.ensure_parent_dir(local_dest)?
                     let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
                         program: "xcrun",
                         args: build_apple_copy_from_args(AppleDeviceCopySpec {
-                            device_id: device_id.clone(),
-                            app_id: valid_app,
-                            remote_path: rpath,
-                            local_path: local_dest.clone(),
+                            device_id: device_id.clone(), app_id: valid_app, remote_path: rpath, local_path: local_dest.clone(),
                         }),
                     })?
                 } else {
                     let container = apple_app_data_dir("Pulling file from Apple simulator", device_id, app_id)?
-                    let src = resolve_simulator_container_path(container, remote_path, false)?
-                    ns.fs.copy_file_ensured(src, local_dest)?
+                    ns.fs.copy_file_ensured(resolve_simulator_container_path(container, remote_path, false)?, local_dest)?
                 }
             }
             .Custom(name) => fail unsupported_device_op("Getting files", name)
         }
     }
 
-    fn put_file(
-        device_id: str,
-        platform: ns.core.model.PlatformKind,
-        app_id: str,
-        local_src: str,
-        remote_path: str,
-    ) fails { ns.core.error.CliError } {
+    fn put_file(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, local_src: str, remote_path: str) fails { ns.core.error.CliError } {
         match platform {
             .Android => {
-                let rpath = remote_path.trim()
-                if rpath.is_empty() {
-                    fail ns.core.error.usage("Remote path must not be empty")
-                }
+                let rpath = require_non_empty_remote(remote_path)?
                 let adb = adb_program()
                 if !app_id.trim().is_empty() {
                     let valid_app = ns.core.validate_app_id(app_id)?
-                    let tmp_id = ns.core.short_hash(ns.core.hashes.sha256_hex(std.bytes.of_str(rpath)))
+                    let tmp_id = ns.core.short_hash(ns.core.hashes.sha256_hex(std.bytes.of_str("$valid_app:$rpath")))
                     let tmp_remote = "/data/local/tmp/ns-put-$tmp_id"
                     let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
                         program: adb.clone(),
                         args: ["-s", device_id.clone(), "push", local_src.clone(), tmp_remote.clone()],
                     })?
-                    let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    let cp_res = try ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
                         program: adb.clone(),
                         args: build_adb_remote_args(device_id, "shell", ["run-as", valid_app, "cp", tmp_remote.clone(), rpath]),
-                    })?
-                    let _ = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
-                        program: adb,
-                        args: build_adb_remote_args(device_id, "shell", ["rm", "-f", tmp_remote]),
-                    })).ok()
+                    })
+                    cleanup_android_tmp(adb, device_id, tmp_remote)
+                    match cp_res { .Ok(_) => {}, .Err(e) => fail e }
                 } else {
                     let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
                         program: adb,
@@ -755,36 +743,25 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
             }
             .Ios | .VisionOs | .Tvos => {
                 ns.platforms.apple.ensure_macos("Pushing file to Apple device")?
-                let rpath = remote_path.trim()
-                if rpath.is_empty() {
-                    fail ns.core.error.usage("Remote path must not be empty")
-                }
+                let rpath = require_non_empty_remote(remote_path)?
                 if is_physical_apple_device(device_id) {
                     let valid_app = ns.core.validate_app_id(app_id)?
                     let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
                         program: "xcrun",
                         args: build_apple_copy_to_args(AppleDeviceCopySpec {
-                            device_id: device_id.clone(),
-                            app_id: valid_app,
-                            remote_path: rpath,
-                            local_path: local_src.clone(),
+                            device_id: device_id.clone(), app_id: valid_app, remote_path: rpath, local_path: local_src.clone(),
                         }),
                     })?
                 } else {
                     let container = apple_app_data_dir("Pushing file to Apple simulator", device_id, app_id)?
-                    let dst = resolve_simulator_container_path(container, remote_path, false)?
-                    ns.fs.copy_file_ensured(local_src, dst)?
+                    ns.fs.copy_file_ensured(local_src, resolve_simulator_container_path(container, remote_path, false)?)?
                 }
             }
             .Custom(name) => fail unsupported_device_op("Putting files", name)
         }
     }
 
-    fn stream_logs(
-        device_id: str,
-        platform: ns.core.model.PlatformKind,
-        app_id: Option<str>,
-    ) fails { ns.core.error.CliError } {
+    fn stream_logs(device_id: str, platform: ns.core.model.PlatformKind, app_id: Option<str>) fails { ns.core.error.CliError } {
         match platform {
             .Android => {
                 let adb = adb_program()
@@ -797,52 +774,34 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
                     })).ok()
                     if pid_opt is .Some(pid_out) && pid_out.exit_code == 0 {
                         let pid_str = pid_out.stdout.trim()
-                        if is_ascii_digits(pid_str) {
-                            args.push("--pid=$pid_str")
-                        }
+                        if is_ascii_digits(pid_str) { args.push("--pid=$pid_str") }
                     }
                 }
                 args.push("JS:V")
                 args.push("TNS.Native:V")
                 args.push("*:S")
                 let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
-                    program: adb,
-                    args,
-                    stream_tag: .Some("logcat"),
+                    program: adb, args, stream_tag: .Some("logcat"),
                 })?
-                if code != 0 {
-                    fail ns.core.error.process_failed("adb logcat", code, "logcat stream exited abnormally")
-                }
+                if code != 0 { fail ns.core.error.process_failed("adb logcat", code, "logcat stream exited abnormally") }
             }
             .Ios | .VisionOs | .Tvos => {
                 ns.platforms.apple.ensure_macos("Streaming Apple simulator logs")?
                 let args: Vec<str> = ["simctl", "spawn", device_id.clone(), "log", "stream", "--style", "compact"]
                 if app_id is .Some(aid) && !aid.trim().is_empty() {
-                    let predicate = build_simctl_log_predicate(aid)?
                     args.push("--predicate")
-                    args.push(predicate)
+                    args.push(build_simctl_log_predicate(aid)?)
                 }
                 let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
-                    program: "xcrun",
-                    args,
-                    stream_tag: .Some("simctl-log"),
+                    program: "xcrun", args, stream_tag: .Some("simctl-log"),
                 })?
-                if code != 0 {
-                    fail ns.core.error.process_failed("xcrun simctl", code, "simulator log stream exited abnormally")
-                }
+                if code != 0 { fail ns.core.error.process_failed("xcrun simctl", code, "simulator log stream exited abnormally") }
             }
             .Custom(name) => fail unsupported_device_op("Log streaming", name)
         }
     }
 
-    fn start_debug(
-        device_id: str,
-        platform: ns.core.model.PlatformKind,
-        app_id: str,
-        port: u16,
-        brk: bool,
-        inspector: bool,
-    ) -> str fails { ns.core.error.CliError } {
+    fn start_debug(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, port: u16, brk: bool, inspector: bool) -> str fails { ns.core.error.CliError } {
         let valid_app = ns.core.validate_app_id(app_id)?
         match platform {
             .Android => {
@@ -854,51 +813,72 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
                 if brk {
                     let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
                         program: adb,
-                        args: build_adb_remote_args(
-                            device_id,
-                            "shell",
-                            ["am", "broadcast", "-a", "$valid_app-debug", "--ez", "debugBrk", "true"],
-                        ),
+                        args: build_adb_remote_args(device_id, "shell", ["am", "broadcast", "-a", "$valid_app-debug", "--ez", "debugBrk", "true"]),
                     })?
                 }
-                let url = if inspector {
-                    "devtools://devtools/bundled/inspector.html?ws=localhost:$port"
-                } else {
-                    "ws://localhost:$port"
-                }
-                ns.core.progress.ProgressSink.emit(.LogLine {
-                    source: "debug",
-                    level: .Info,
-                    text: "Android debugger listening: $url",
-                })
+                let url = if inspector { "devtools://devtools/bundled/inspector.html?ws=localhost:$port" } else { "ws://localhost:$port" }
+                ns.core.progress.ProgressSink.emit(.LogLine { source: "debug", level: .Info, text: "Android debugger listening: $url" })
                 url
             }
             .Ios | .VisionOs | .Tvos => {
                 ns.platforms.apple.ensure_macos("Debugging Apple application")?
                 let url = "devtools://devtools/bundled/inspector.html?ws=localhost:$port"
-                ns.core.progress.ProgressSink.emit(.LogLine {
-                    source: "debug",
-                    level: .Info,
-                    text: "Apple inspector target for $valid_app on $device_id: $url",
-                })
+                ns.core.progress.ProgressSink.emit(.LogLine { source: "debug", level: .Info, text: "Apple inspector target for $valid_app on $device_id: $url" })
                 url
             }
             .Custom(name) => {
-                let project_dir = resolve_custom_project_dir(.None)
+                let proj = resolve_custom_project_dir(project_dir, .None)
                 ns.platforms.custom_platform.debug_custom_app(
-                    ns.platforms.custom_platform.CustomAppTarget {
-                        project_dir,
-                        platform_name: name.clone(),
-                        device_id: device_id.clone(),
-                    },
+                    ns.platforms.custom_platform.CustomAppTarget { project_dir: proj, platform_name: name.clone(), device_id: device_id.clone() },
                     valid_app,
-                    ns.platforms.custom_platform.CustomDebugOptions {
-                        port,
-                        brk,
-                        inspector,
-                    },
+                    ns.platforms.custom_platform.CustomDebugOptions { port, brk, inspector },
                 )?
             }
         }
+    }
+}
+
+/// Default production `DeviceBridge` delegating to `DeviceBridge.LiveIn(.None)` so existing callers compile unchanged.
+pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
+    needs {
+        std.sys.Fs,
+        std.sys.Env,
+        ns.core.ports.ConfigLoader,
+        ns.core.ports.ProcessRunner,
+        ns.core.progress.ProgressSink,
+    }
+{
+    fn list_devices(platform_filter: Option<ns.core.model.PlatformKind>, include_available_emulators: bool) -> Vec<ns.core.ports.DeviceInfo> fails { ns.core.error.CliError } {
+        provide { DeviceBridge.LiveIn(.None) } { ns.core.ports.DeviceBridge.list_devices(platform_filter, include_available_emulators)? }
+    }
+    fn install_app(device_id: str, platform: ns.core.model.PlatformKind, artifact_path: str) fails { ns.core.error.CliError } {
+        provide { DeviceBridge.LiveIn(.None) } { ns.core.ports.DeviceBridge.install_app(device_id, platform, artifact_path)? }
+    }
+    fn run_app(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, just_launch: bool) fails { ns.core.error.CliError } {
+        provide { DeviceBridge.LiveIn(.None) } { ns.core.ports.DeviceBridge.run_app(device_id, platform, app_id, just_launch)? }
+    }
+    fn stop_app(device_id: str, platform: ns.core.model.PlatformKind, app_id: str) fails { ns.core.error.CliError } {
+        provide { DeviceBridge.LiveIn(.None) } { ns.core.ports.DeviceBridge.stop_app(device_id, platform, app_id)? }
+    }
+    fn uninstall_app(device_id: str, platform: ns.core.model.PlatformKind, app_id: str) fails { ns.core.error.CliError } {
+        provide { DeviceBridge.LiveIn(.None) } { ns.core.ports.DeviceBridge.uninstall_app(device_id, platform, app_id)? }
+    }
+    fn list_applications(device_id: str, platform: ns.core.model.PlatformKind) -> Vec<str> fails { ns.core.error.CliError } {
+        provide { DeviceBridge.LiveIn(.None) } { ns.core.ports.DeviceBridge.list_applications(device_id, platform)? }
+    }
+    fn list_files(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, remote_path: str) -> Vec<str> fails { ns.core.error.CliError } {
+        provide { DeviceBridge.LiveIn(.None) } { ns.core.ports.DeviceBridge.list_files(device_id, platform, app_id, remote_path)? }
+    }
+    fn get_file(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, remote_path: str, local_dest: str) fails { ns.core.error.CliError } {
+        provide { DeviceBridge.LiveIn(.None) } { ns.core.ports.DeviceBridge.get_file(device_id, platform, app_id, remote_path, local_dest)? }
+    }
+    fn put_file(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, local_src: str, remote_path: str) fails { ns.core.error.CliError } {
+        provide { DeviceBridge.LiveIn(.None) } { ns.core.ports.DeviceBridge.put_file(device_id, platform, app_id, local_src, remote_path)? }
+    }
+    fn stream_logs(device_id: str, platform: ns.core.model.PlatformKind, app_id: Option<str>) fails { ns.core.error.CliError } {
+        provide { DeviceBridge.LiveIn(.None) } { ns.core.ports.DeviceBridge.stream_logs(device_id, platform, app_id)? }
+    }
+    fn start_debug(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, port: u16, brk: bool, inspector: bool) -> str fails { ns.core.error.CliError } {
+        provide { DeviceBridge.LiveIn(.None) } { ns.core.ports.DeviceBridge.start_debug(device_id, platform, app_id, port, brk, inspector)? }
     }
 }

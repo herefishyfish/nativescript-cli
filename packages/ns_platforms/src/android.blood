@@ -66,127 +66,6 @@ pub fn prune_android_values_v_dirs(
     removed
 }
 
-/// Resolves `bundletool.jar` from `NS_BUNDLETOOL_PATH` or the per-user NativeScript CLI cache directory.
-pub fn resolve_bundletool_jar() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    if std.sys.Env.var("NS_BUNDLETOOL_PATH") is .Some(raw) {
-        let trimmed = raw.trim()
-        if !trimmed.is_empty() && ns.fs.is_file(trimmed) {
-            return .Some(trimmed)
-        }
-    }
-    let cache_root = ns.fs.embedded_assets_cache_root()
-    let in_cache = ns.fs.join_path(cache_root, "bundletool.jar")
-    if ns.fs.is_file(in_cache) {
-        return .Some(in_cache)
-    }
-    if ns.fs.parent_dir(cache_root) is .Some(parent) {
-        let sibling = ns.fs.join_path(parent, "bundletool.jar")
-        if ns.fs.is_file(sibling) {
-            return .Some(sibling)
-        }
-    }
-    .None
-}
-
-/// Builds `java -jar <bundletool> build-apks ...` arguments for converting an `.aab` into `.apks`.
-pub fn build_bundletool_build_apks_args(
-    bundletool_jar: str,
-    aab_path: str,
-    apks_out: str,
-    device_id: Option<str>,
-) -> Vec<str> {
-    let args: Vec<str> = [
-        "-jar",
-        bundletool_jar.clone(),
-        "build-apks",
-        "--bundle=$aab_path",
-        "--output=$apks_out",
-        "--overwrite",
-    ]
-    match device_id {
-        .Some(id) if !id.trim().is_empty() => {
-            args.push("--connected-device")
-            args.push("--device-id=${id.trim()}")
-        }
-        _ => {
-            args.push("--mode=universal")
-        }
-    }
-    args
-}
-
-/// Builds `java -jar <bundletool> install-apks ...` arguments for deploying `.apks` to a connected device.
-pub fn build_bundletool_install_apks_args(
-    bundletool_jar: str,
-    apks_path: str,
-    device_id: str,
-) -> Vec<str> {
-    [
-        "-jar",
-        bundletool_jar.clone(),
-        "install-apks",
-        "--apks=$apks_path",
-        "--device-id=$device_id",
-    ]
-}
-
-/// Converts an Android App Bundle (`.aab`) into an `.apks` archive using `bundletool.jar`.
-pub fn build_apks_from_aab(
-    aab_path: str,
-    apks_out: str,
-    device_id: Option<str>,
-) -> str needs {
-    std.sys.Fs,
-    std.sys.Env,
-    ns.core.ports.ProcessRunner,
-} fails { ns.core.error.CliError } {
-    let .Some(jar) = resolve_bundletool_jar() else {
-        fail ns.core.error.tool_missing(
-            "bundletool.jar",
-            "Set NS_BUNDLETOOL_PATH to your bundletool-all.jar or place bundletool.jar in the NativeScript CLI cache directory.",
-        )
-    }
-    ns.fs.ensure_parent_dir(apks_out)?
-    let java = ns.core.ports.ProcessRunner.which("java") ?? "java"
-    let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
-        program: java,
-        args: build_bundletool_build_apks_args(jar, aab_path, apks_out, device_id),
-    })?
-    apks_out.clone()
-}
-
-/// Builds `.apks` from an `.aab` and installs it onto `device_id` via `bundletool.jar`.
-pub fn install_aab_via_bundletool(
-    device_id: str,
-    aab_path: str,
-) needs {
-    std.sys.Fs,
-    std.sys.Env,
-    ns.core.ports.ProcessRunner,
-} fails { ns.core.error.CliError } {
-    let .Some(jar) = resolve_bundletool_jar() else {
-        fail ns.core.error.tool_missing(
-            "bundletool.jar",
-            "Set NS_BUNDLETOOL_PATH to your bundletool-all.jar or place bundletool.jar in the NativeScript CLI cache directory.",
-        )
-    }
-    let apks_out = if std.text.ascii_lower_str(aab_path).ends_with(".aab") {
-        let stem_v: view str = aab_path[0..(aab_path.len() - 4)]
-        "${stem_v.to_owned()}.apks"
-    } else {
-        "$aab_path.apks"
-    }
-    let java = ns.core.ports.ProcessRunner.which("java") ?? "java"
-    let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
-        program: java.clone(),
-        args: build_bundletool_build_apks_args(jar, aab_path, apks_out, .Some(device_id.clone())),
-    })?
-    let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
-        program: java,
-        args: build_bundletool_install_apks_args(jar, apks_out, device_id),
-    })?
-}
-
 pub fn add_platform(
     project_dir: str,
     version: Option<str>,
@@ -224,7 +103,7 @@ pub fn add_platform(
         cfg,
     )?
 
-    let app_id = ns.core.config.effective_app_id(cfg, .Android)
+    let app_id = cfg.effective_app_id(.Android)
     let effective_id = if app_id.is_empty() { "org.nativescript.app" } else { app_id }
     let proj_name = if cfg.project_name.is_empty() {
         ns.fs.file_basename(project_dir)

@@ -34,6 +34,36 @@ pub fn record_own_write(mut own_writes: Map<str, i64>, rel_path: str, mtime_ns: 
     own_writes.insert(ns.fs.normalize_slashes(rel_path), mtime_ns)
 }
 
+/// Shared signal-watcher helper for graceful `SIGINT`/`SIGTERM` termination across watch sessions.
+pub fn open_termination_signal_watcher() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    try {
+        .Some(std.sys.Signals.open([.Int, .Term])?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Closes an optional termination signal watcher cleanly.
+pub fn close_termination_signal_watcher(move watcher: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match move watcher {
+        .Some(sw) => {
+            let _closed = (try std.sys.Signals.close(move sw)).ok()
+        }
+        .None => {}
+    }
+}
+
+/// Non-blocking check for whether `SIGINT` or `SIGTERM` has been delivered.
+pub fn termination_signal_received(sig_watcher: view Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    match sig_watcher {
+        .Some(sw) => match try std.sys.Signals.try_recv(sw) {
+            .Ok(.Some(_)) => true
+            _ => false
+        }
+        .None => false
+    }
+}
+
 priv fn is_ignored_dir(name: str, ignore_dirs: Vec<str>) -> bool {
     for ig in ignore_dirs {
         if ig == name {
@@ -162,6 +192,35 @@ pub fn setup_vite_hmr_origin(
     }
 }
 
+/// Performs upfront HMR session setup BEFORE entering any watch loop, honoring the resolved
+/// platform directory (`ns.platforms.driver.resolve_platform_dir`) rather than hardcoded `platforms/android`.
+/// Returns `(cleartext_manifest, hmr_origin)`.
+pub fn setup_hmr_session(
+    req: ns.core.ports.WatchSessionRequest,
+    build_path: str,
+) -> (Option<str>, Option<str>) needs {
+    std.sys.Fs,
+    ns.core.ports.ProcessRunner,
+} fails { ns.core.error.CliError } {
+    if !req.hmr {
+        return (.None, .None)
+    }
+    let cleartext_manifest: Option<str> = .None
+    let hmr_origin: Option<str> = .None
+    if req.bundler == .Vite && req.platform == .Android {
+        let plat_dir = ns.platforms.driver.resolve_platform_dir(
+            req.project_dir,
+            build_path,
+            "android",
+        )?
+        cleartext_manifest = .Some(write_android_cleartext_debug_manifest(plat_dir)?)
+    }
+    if req.hmr_port is .Some(hp) {
+        hmr_origin = .Some(setup_vite_hmr_origin(req.device_id, req.platform, hp, req.is_emulator)?)
+    }
+    (cleartext_manifest, hmr_origin)
+}
+
 /// Pushes incremental file mutations to Android via `adb forward` + LiveSync binary TCP frames.
 pub fn sync_changes_to_android(
     device_id: str,
@@ -258,25 +317,16 @@ priv fn sync_platform_changes(
     }
 }
 
-priv fn filter_changes_for_output(output_dir: str, src_changes: Vec<SyncChange>) -> Vec<SyncChange> needs { std.sys.Fs } {
-    let out: Vec<SyncChange> = []
-    for ch in src_changes {
-        let cand_opt = (try ns.fs.resolve_contained_descendant(output_dir, ch.rel_path)).ok()
-        if cand_opt is .Some(p) {
-            if (ch.kind is .Deleted) || ns.fs.is_file(p) {
-                out.push(ch.clone())
-            }
-        }
-    }
-    out
-}
-
-/// Runs the LiveSync watch loop with snapshot diffing, settle debounce, own-write suppression,
-/// lifecycle hooks (`before-watch`, `before-liveSync`, `after-liveSync`), and optional bounded `max_cycles`.
-pub fn run_watch_loop(
+priv fn execute_watch_sync_cycle(
     req: ns.core.ports.WatchSessionRequest,
-) -> ns.core.ports.WatchSessionReport needs {
+    cfg: ns.core.config.NativeScriptConfig,
+    src_changes: Vec<SyncChange>,
+    out_changes: Vec<SyncChange>,
+    prev_out: TreeSnapshot,
+    own_writes: Map<str, i64>,
+) -> (u64, TreeSnapshot) needs {
     std.sys.Fs,
+    std.sys.Env,
     std.sys.Net,
     std.sys.Clock,
     std.sys.Random,
@@ -284,28 +334,59 @@ pub fn run_watch_loop(
     ns.core.ports.HookRunner,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
-    let report = ns.core.ports.WatchSessionReport {}
-
-    if req.hmr && req.bundler == .Vite {
-        if req.platform == .Android {
-            let plat_dir = ns.fs.join_path(req.project_dir, "platforms/android")
-            let manifest = write_android_cleartext_debug_manifest(plat_dir)?
-            report.cleartext_manifest = .Some(manifest)
-        }
-        if req.hmr_port is .Some(hp) {
-            let origin = setup_vite_hmr_origin(req.device_id, req.platform, hp, req.is_emulator)?
-            report.hmr_origin = .Some(origin)
-        }
+    let final_out_snap = snapshot_tree(req.output_dir, [])
+    let to_sync: Vec<SyncChange> = if !out_changes.is_empty() {
+        out_changes
+    } else if !src_changes.is_empty() {
+        // Recompile when sources changed and push ONLY compiled artifacts from `req.output_dir`.
+        let _ = ns.platforms.bundler.compile_bundle_with_cfg(
+            ns.core.ports.BundleRequest {
+                project_dir: req.project_dir.clone(),
+                platform: req.platform.clone(),
+                bundler: req.bundler.clone(),
+                config_path: req.config_path.clone(),
+                release: false,
+                watch: true,
+                hmr: req.hmr,
+                env_vars: req.env_vars.clone(),
+            },
+            cfg,
+            .Some(req.output_dir.clone()),
+        )?
+        final_out_snap = snapshot_tree(req.output_dir, [])
+        diff_snapshots(prev_out, final_out_snap, own_writes)
+    } else {
+        []
     }
 
-    let watch_payload = build_hook_json(req, 0u64)
-    ns.core.ports.HookRunner.run_hook(req.project_dir, "before-watch", watch_payload)?
+    if to_sync.is_empty() {
+        return (0u64, final_out_snap)
+    }
 
-    ns.core.progress.ProgressSink.emit(.LogLine {
-        source: "watch",
-        level: .Info,
-        text: "Watching ${req.project_dir} for ${req.platform.canonical_name()} LiveSync...",
-    })
+    let sync_payload = build_hook_json(req, to_sync.len())
+    ns.core.ports.HookRunner.run_hook(req.project_dir, "before-liveSync", sync_payload)?
+    let pushed = sync_platform_changes(req, to_sync)?
+    ns.core.ports.HookRunner.run_hook(req.project_dir, "after-liveSync", sync_payload)?
+    (pushed, final_out_snap)
+}
+
+priv fn run_watch_loop_inner(
+    req: ns.core.ports.WatchSessionRequest,
+    cfg: ns.core.config.NativeScriptConfig,
+    mut report: ns.core.ports.WatchSessionReport,
+) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Signals,
+    ns.core.ports.ProcessRunner,
+    ns.core.ports.HookRunner,
+    ns.core.progress.ProgressSink,
+} {
+    let sig_watcher = open_termination_signal_watcher()
+    defer close_termination_signal_watcher(move sig_watcher)
 
     let ignore = default_ignore_dirs()
     let prev_src = snapshot_tree(req.project_dir, ignore)
@@ -314,6 +395,14 @@ pub fn run_watch_loop(
 
     loop {
         if req.max_cycles is .Some(limit) && report.cycles >= limit {
+            break
+        }
+        if termination_signal_received(sig_watcher) {
+            ns.core.progress.ProgressSink.emit(.LogLine {
+                source: "watch",
+                level: .Info,
+                text: "Received termination signal; stopping LiveSync watch cleanly.",
+            })
             break
         }
         if req.poll_interval_ms > 0u64 {
@@ -335,30 +424,90 @@ pub fn run_watch_loop(
                 out_changes = diff_snapshots(prev_out, next_out, own_writes)
             }
 
-            let to_sync: Vec<SyncChange> = if !out_changes.is_empty() {
-                out_changes
-            } else {
-                filter_changes_for_output(req.output_dir, src_changes)
+            let step_res = try execute_watch_sync_cycle(req, cfg, src_changes, out_changes, prev_out, own_writes)
+            match step_res {
+                .Ok((pushed, updated_out)) => {
+                    report.syncs += 1u64
+                    report.files_synced += pushed
+                    if pushed > 0u64 {
+                        ns.core.progress.ProgressSink.emit(.LogLine {
+                            source: "livesync",
+                            level: .Success,
+                            text: "Synced $pushed file(s) to ${req.device_id}.",
+                        })
+                    }
+                    prev_src = next_src
+                    prev_out = updated_out
+                }
+                .Err(err) => {
+                    // Recover from transient compile/sync errors instead of aborting the watch loop.
+                    ns.core.progress.ProgressSink.emit(.LogLine {
+                        source: "watch",
+                        level: .Error,
+                        text: "LiveSync cycle error (${err.code}): ${err.message} (recovering; waiting for next change)",
+                    })
+                    prev_src = next_src
+                }
             }
-
-            let sync_payload = build_hook_json(req, to_sync.len())
-            ns.core.ports.HookRunner.run_hook(req.project_dir, "before-liveSync", sync_payload)?
-            let pushed = sync_platform_changes(req, to_sync)?
-            ns.core.ports.HookRunner.run_hook(req.project_dir, "after-liveSync", sync_payload)?
-
-            report.syncs += 1u64
-            report.files_synced += pushed
-            if pushed > 0u64 {
-                ns.core.progress.ProgressSink.emit(.LogLine {
-                    source: "livesync",
-                    level: .Success,
-                    text: "Synced $pushed file(s) to ${req.device_id}.",
-                })
-            }
-            prev_src = next_src
-            prev_out = next_out
         }
     }
+}
 
+/// Runs the unified LiveSync + HMR watch loop (`--watch` and `--hmr`):
+/// - Runs upfront HMR setup (resolved platform dir for Android cleartext manifest + `adb reverse`)
+/// - Runs lifecycle hooks (`before-watch`, `before-liveSync`, `after-liveSync`)
+/// - Uses shared `SIGINT`/`SIGTERM` signal watcher
+/// - Recompiles on source edits and pushes ONLY compiled output artifacts from `req.output_dir`
+/// - Recovers cleanly from transient compile/sync errors instead of aborting on the first failure.
+pub fn run_watch_loop(
+    req: ns.core.ports.WatchSessionRequest,
+) -> ns.core.ports.WatchSessionReport needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Signals,
+    ns.core.ports.ConfigLoader,
+    ns.core.ports.ProcessRunner,
+    ns.core.ports.HookRunner,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let start_ms = ns.fs.now_ms()
+    ns.core.progress.ProgressSink.emit(.StageStart {
+        stage: "watch",
+        detail: "Watching ${req.project_dir} for ${req.platform.canonical_name()} LiveSync",
+    })
+
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        req.project_dir,
+        ns.core.config.ConfigEnv {
+            command: .Some("watch"),
+            platform: .Some(req.platform.canonical_name()),
+            release: false,
+            env: req.env_vars.clone(),
+            project_dir: req.project_dir.clone(),
+        },
+        .None,
+    )?
+
+    let report = ns.core.ports.WatchSessionReport {}
+    let (cleartext_manifest, hmr_origin) = setup_hmr_session(req, cfg.build_path)?
+    report.cleartext_manifest = cleartext_manifest
+    report.hmr_origin = hmr_origin
+
+    let watch_payload = build_hook_json(req, 0u64)
+    ns.core.ports.HookRunner.run_hook(req.project_dir, "before-watch", watch_payload)?
+
+    ns.core.progress.ProgressSink.emit(.LogLine {
+        source: "watch",
+        level: .Info,
+        text: "Watching ${req.project_dir} for ${req.platform.canonical_name()} LiveSync...",
+    })
+
+    run_watch_loop_inner(req, cfg, mut report)
+
+    let elapsed = ns.fs.now_ms() - start_ms
+    ns.core.progress.ProgressSink.emit(.StageDone { stage: "watch", elapsed_ms: elapsed, ok: true })
     report
 }

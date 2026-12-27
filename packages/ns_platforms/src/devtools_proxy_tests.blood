@@ -19,12 +19,12 @@ test "devtools_origin_allowlist_blocks_external_and_prefix_spoofs" {
     assert !is_allowed_devtools_origin(.Some("http://localhost:abc"))
 }
 
-test "devtools_rfc6455_handshake_accept_and_upgrade_responses" {
+test "devtools_rfc6455_strict_handshake_headers_and_upgrade_responses" {
     // RFC 6455 Section 1.3 canonical test vector
     let accept = compute_websocket_accept("dGhlIHNhbXBsZSBub25jZQ==")
     assert accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
 
-    let raw = "GET / HTTP/1.1\r\nHost: 127.0.0.1:40000\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: devtools://devtools\r\n\r\n"
+    let raw = "GET / HTTP/1.1\r\nHost: 127.0.0.1:40000\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: devtools://devtools\r\n\r\n"
     let parsed = parse_http_upgrade_request(raw)
     assert parsed.is_some()
     let (key, orig) = parsed ?? ("", .None)
@@ -39,11 +39,19 @@ test "devtools_rfc6455_handshake_accept_and_upgrade_responses" {
     let bad_resp = build_http_forbidden_response()
     assert bad_resp.contains("403 Forbidden")
 
-    assert parse_http_upgrade_request("POST / HTTP/1.1\r\n\r\n").is_none()
-    assert parse_http_upgrade_request("GET / HTTP/1.1\r\nUpgrade: h2c\r\nSec-WebSocket-Key: abc\r\n\r\n").is_none()
+    // Strict header validation rejects missing Upgrade, missing Connection: Upgrade, bad request line, bad key, bad version
+    assert parse_http_upgrade_request("POST / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").is_none()
+    assert parse_http_upgrade_request("GET / HTTP/1.0\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").is_none()
+    assert parse_http_upgrade_request("GET / HTTP/1.1 extra\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").is_none()
+    assert parse_http_upgrade_request("GET / HTTP/1.1\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").is_none()
+    assert parse_http_upgrade_request("GET / HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").is_none()
+    assert parse_http_upgrade_request("GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").is_none()
+    assert parse_http_upgrade_request("GET / HTTP/1.1\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").is_none()
+    assert parse_http_upgrade_request("GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: short\r\n\r\n").is_none()
+    assert parse_http_upgrade_request("GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").is_none()
 }
 
-test "devtools_ws_frame_codec_unmasked_masked_and_extended_lengths" {
+test "devtools_ws_frame_codec_fragmentation_and_interleaved_control" {
     let text_frame = encode_ws_text_frame("{\"id\":1}")
     assert text_frame[0] == 129u8
     let dec1 = decode_ws_frame(text_frame)
@@ -83,7 +91,45 @@ test "devtools_ws_frame_codec_unmasked_masked_and_extended_lengths" {
     assert pay3.len() == 200u64
     assert used3 == 204u64
 
-    // Truncated frame returns .None
+    // Fragmented message with interleaved Ping control frame (RFC 6455 Section 5.4)
+    let f_start = decode_ws_frame_ex(encode_ws_frame(WS_OP_TEXT, false, b"{\"method\":"))
+    let f_ping = decode_ws_frame_ex(encode_ws_frame(WS_OP_PING, true, b"hb"))
+    let f_mid = decode_ws_frame_ex(encode_ws_frame(WS_OP_CONT, false, b"\"Log\""))
+    let f_end = decode_ws_frame_ex(encode_ws_frame(WS_OP_CONT, true, b"}"))
+    assert f_start.is_some() && f_ping.is_some() && f_mid.is_some() && f_end.is_some()
+
+    let asm = WsFragmentAssembler {}
+    if f_start is .Some(fr) { assert WsFragmentAssembler.feed(mut asm, fr) == .NeedMore }
+    if f_ping is .Some(fr) {
+        match WsFragmentAssembler.feed(mut asm, fr) {
+            .Control { opcode, payload } => {
+                assert opcode == WS_OP_PING
+                assert (std.text.from_utf8(payload) ?? "") == "hb"
+            }
+            _ => assert false
+        }
+    }
+    if f_mid is .Some(fr) { assert WsFragmentAssembler.feed(mut asm, fr) == .NeedMore }
+    if f_end is .Some(fr) {
+        match WsFragmentAssembler.feed(mut asm, fr) {
+            .Message { opcode, payload } => {
+                assert opcode == WS_OP_TEXT
+                assert (std.text.from_utf8(payload) ?? "") == "{\"method\":\"Log\"}"
+            }
+            _ => assert false
+        }
+    }
+
+    // Protocol error on unexpected continuation frame
+    if decode_ws_frame_ex(encode_ws_frame(WS_OP_CONT, true, b"orphan")) is .Some(fr) {
+        assert WsFragmentAssembler.feed(mut asm, fr) == .ProtocolError
+    }
+
+    // Reject RSV bits, fragmented control frames, and truncated frames
+    let rsv_frame: Vec<u8> = [0xC1u8, 0x01u8, 'a']
+    assert decode_ws_frame_ex(rsv_frame).is_none()
+    let frag_ping: Vec<u8> = [0x09u8, 0x01u8, 'a']
+    assert decode_ws_frame_ex(frag_ping).is_none()
     let short_v: Vec<u8> = [0x81u8, 0x05u8, 'a']
     assert decode_ws_frame(short_v).is_none()
 }
@@ -109,10 +155,97 @@ test "devtools_apple_inspector_utf16le_packet_roundtrip_and_surrogates" {
     assert decode_apple_inspector_packet(lone_surr).is_none()
 }
 
-test "devtools_bind_localhost_proxy_binds_ephemeral_port" {
+test "devtools_relay_connection_handles_handshake_fragments_apple_bridge_and_origin_reject" {
     provide { std.sys.Net.Live } {
-        let (fd, port) = bind_localhost_proxy(0u16)?
-        defer std.sys.Net.close_quiet(move fd)
-        assert port > 0u16
+        let (proxy_listener, proxy_port) = bind_localhost_proxy(0u16)?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let (up_listener, up_port) = bind_localhost_proxy(0u16)?
+        defer std.sys.Net.close_quiet(move up_listener)
+
+        // 1. Valid DevTools upgrade + fragmented WS payload bridged to Apple inspector UTF-16LE + reply.
+        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+        defer std.sys.Net.close_quiet(move cli)
+        let srv_cli = std.sys.Net.accept(proxy_listener)?
+        defer std.sys.Net.close_quiet(move srv_cli)
+
+        let srv_up = std.sys.Net.connect(std.sys.SocketAddr.localhost(up_port), .None)?
+        defer std.sys.Net.close_quiet(move srv_up)
+        let up_peer = std.sys.Net.accept(up_listener)?
+        defer std.sys.Net.close_quiet(move up_peer)
+
+        let upgrade_req = "GET / HTTP/1.1\r\nHost: 127.0.0.1:$proxy_port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: devtools://devtools\r\n\r\n"
+        let wire = std.bytes.Bytes.new()
+        wire.push_str(upgrade_req)
+        wire.push_bytes(encode_ws_frame(WS_OP_TEXT, false, b"{\"id\":"))
+        wire.push_bytes(encode_ws_frame(WS_OP_CONT, true, b"7}"))
+        std.sys.Net.send(cli, wire.view_of())?
+        std.sys.Net.send(up_peer, encode_apple_inspector_packet("{\"result\":\"ok\"}"))?
+
+        let (c2u, u2c) = relay_devtools_connection(srv_cli, srv_up, true)?
+        assert c2u > 4u64
+        assert u2c > 0u64
+
+        let up_rx = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(up_peer, mut up_rx, 1024u64)?
+        let dec_up = decode_apple_inspector_packet(up_rx.view_of())
+        assert dec_up.is_some()
+        let (up_json, _) = dec_up ?? ("", 0u64)
+        assert up_json == "{\"id\":7}"
+
+        let cli_rx = std.bytes.Bytes.new()
+        let _ = (try std.sys.Net.set_nonblocking(cli, true)).ok()
+        for _iter in 0..4u64 {
+            let n = try {
+                std.sys.Net.recv_upto(cli, mut cli_rx, 4096u64)?
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            if n == 0u64 {
+                break
+            }
+        }
+        let cli_bytes = std.bytes.Bytes.into_vec(move cli_rx)
+        // Find `\r\n\r\n` separator between HTTP 101 headers and binary WebSocket frame.
+        let hdr_end: u64 = 0u64
+        let i: u64 = 0u64
+        while i + 3u64 < cli_bytes.len() {
+            if cli_bytes[i] == 13u8 && cli_bytes[i + 1] == 10u8 && cli_bytes[i + 2] == 13u8 && cli_bytes[i + 3] == 10u8 {
+                hdr_end = i + 4u64
+                break
+            }
+            i += 1u64
+        }
+        assert hdr_end > 0u64
+        let hdr_only = std.bytes.Bytes.with_capacity(hdr_end)
+        for j in 0..hdr_end {
+            hdr_only.push_byte(cli_bytes[j])
+        }
+        let hdr_str = hdr_only.to_str() ?? ""
+        assert hdr_str.contains("101 Switching Protocols")
+        assert hdr_str.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        let ws_slice: [u8] = cli_bytes[hdr_end..cli_bytes.len()]
+        let ws_dec = decode_ws_frame(ws_slice)
+        assert ws_dec.is_some()
+        let (ws_op, ws_pay, _used) = ws_dec ?? (0u8, [], 0u64)
+        assert ws_op == WS_OP_TEXT
+        assert (std.text.from_utf8(ws_pay) ?? "") == "{\"result\":\"ok\"}"
+
+        // 2. Evil Origin rejected with 403 Forbidden.
+        let evil_cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+        defer std.sys.Net.close_quiet(move evil_cli)
+        let evil_srv = std.sys.Net.accept(proxy_listener)?
+        defer std.sys.Net.close_quiet(move evil_srv)
+        let evil_up = std.sys.Net.connect(std.sys.SocketAddr.localhost(up_port), .None)?
+        defer std.sys.Net.close_quiet(move evil_up)
+        let evil_up_peer = std.sys.Net.accept(up_listener)?
+        defer std.sys.Net.close_quiet(move evil_up_peer)
+
+        let bad_req = "GET / HTTP/1.1\r\nHost: 127.0.0.1:$proxy_port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: https://evil.example.com\r\n\r\n"
+        std.sys.Net.send(evil_cli, std.bytes.of_str(bad_req))?
+        let reject_res = try relay_devtools_connection(evil_srv, evil_up, false)
+        assert reject_res.is_err()
+        let evil_resp = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(evil_cli, mut evil_resp, 1024u64)?
+        assert (evil_resp.to_str() ?? "").contains("403 Forbidden")
     }
 }

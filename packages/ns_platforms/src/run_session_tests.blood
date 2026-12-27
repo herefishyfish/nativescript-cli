@@ -4,6 +4,23 @@ priv struct SessionMockState {
     pub calls: Vec<str> = []
     pub hooks: Vec<str> = []
     pub sim_container: str = "/sim/app-container"
+    pub fail_before_livesync_once: bool = false
+    pub failed_once: bool = false
+    pub sleep_ticks: u64 = 0u64
+}
+
+priv layer MutatingWatchClock(state: std.sync.Shared<std.sync.Mutex<SessionMockState>>): std.sys.Clock
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    fn sleep(_dur: std.time.Duration) {
+        let tick = state.with_mutex { mut s =>
+            s.sleep_ticks += 1u64
+            s.sleep_ticks
+        }
+        let _wrote = (try std.sys.write_text("/wproj/out/bundle.js", "console.log('tick-$tick-payload')")).ok()
+    }
+
+    ..
 }
 
 priv layer SessionProcessMock(state: std.sync.Shared<std.sync.Mutex<SessionMockState>>): ns.core.ports.ProcessRunner {
@@ -38,13 +55,44 @@ priv layer SessionProcessMock(state: std.sync.Shared<std.sync.Mutex<SessionMockS
 priv layer SessionHookMock(state: std.sync.Shared<std.sync.Mutex<SessionMockState>>): ns.core.ports.HookRunner {
     fn list_hooks(_project_dir: str) -> Vec<ns.core.ports.DiscoveredHook> fails { ns.core.error.CliError } { [] }
     fn run_hook(_project_dir: str, hook_name: str, _args: str) fails { ns.core.error.CliError } {
-        state.with_mutex { mut s => s.hooks.push(hook_name.clone()) }
+        let should_fail = state.with_mutex { mut s =>
+            s.hooks.push(hook_name.clone())
+            if hook_name == "before-liveSync" && s.fail_before_livesync_once && !s.failed_once {
+                s.failed_once = true
+                true
+            } else {
+                false
+            }
+        }
+        if should_fail {
+            fail ns.core.error.CliError.new(.BundlerFailed, "NS_TRANSIENT_ERR", "transient watch cycle failure")
+        }
     }
     fn install_plugin_hooks(_project_dir: str) fails { ns.core.error.CliError } {}
     fn lock_hooks(_project_dir: str) -> u64 fails { ns.core.error.CliError } { 0u64 }
     fn verify_hooks(_project_dir: str) -> ns.core.ports.HookVerifyResult fails { ns.core.error.CliError } {
         ns.core.ports.HookVerifyResult { ok: true, matched: 0u64 }
     }
+}
+
+priv layer SessionConfigMock(build_path: str): ns.core.ports.ConfigLoader {
+    fn load_project_config(
+        _project_dir: str,
+        _env: ns.core.config.ConfigEnv,
+        _config_override: Option<str>,
+    ) -> ns.core.config.NativeScriptConfig fails { ns.core.error.CliError } {
+        ns.core.config.NativeScriptConfig {
+            id: "org.nativescript.demo",
+            build_path: build_path.clone(),
+        }
+    }
+
+    fn set_config_value(
+        _project_dir: str,
+        _key: str,
+        _value: str,
+        _config_override: Option<str>,
+    ) fails { ns.core.error.CliError } {}
 }
 
 test "run_session_snapshot_diff_and_own_write_suppression" {
@@ -68,14 +116,10 @@ test "run_session_snapshot_diff_and_own_write_suppression" {
         own,
     )
     assert changes.len() == 3
-    assert changes[0].rel_path == "b.ts"
-    assert changes[0].kind == .Modified
-    assert changes[1].rel_path == "new.ts"
-    assert changes[1].kind == .Created
-    assert changes[2].rel_path == "old.ts"
-    assert changes[2].kind == .Deleted
+    assert changes[0].rel_path == "b.ts" && changes[0].kind == .Modified
+    assert changes[1].rel_path == "new.ts" && changes[1].kind == .Created
+    assert changes[2].rel_path == "old.ts" && changes[2].kind == .Deleted
 
-    // snapshot_tree ignores node_modules/.git/platforms/.ns-vite-build
     provide { std.sys.Fs = std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/proj/src")?
         std.sys.Fs.make_dir_all("/proj/node_modules/pkg")?
@@ -147,7 +191,6 @@ test "run_session_apple_sim_sync_containment_and_refresh" {
         assert ns.fs.read_text_cli("/sim/app-container/app/bundle.js")? == "console.log('updated')"
         assert !std.sys.Fs.exists("/sim/app-container/app/stale.js")?
 
-        // Path traversal must be rejected before touching container files.
         let esc = try sync_changes_to_apple_sim(
             "SIM-1",
             "org.nativescript.demo",
@@ -164,20 +207,24 @@ test "run_session_apple_sim_sync_containment_and_refresh" {
         if c == "xcrun simctl terminate SIM-1 org.nativescript.demo" { saw_term = true }
         if c == "xcrun simctl launch SIM-1 org.nativescript.demo" { saw_launch = true }
     }
-    assert saw_term
-    assert saw_launch
+    assert saw_term && saw_launch
 }
 
-test "run_session_watch_loop_runs_hooks_and_hmr_setup_deterministically" {
-    let st = std.sync.Shared.new_mutex(SessionMockState {})
+test "run_session_watch_loop_uses_resolved_platform_dir_and_recovers_from_transient_errors" {
+    let st = std.sync.Shared.new_mutex(SessionMockState { fail_before_livesync_once: true })
     defer std.sync.Shared.release_mutex(move st)
 
     provide {
         std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Empty,
+        std.sys.Process.Test,
         std.sys.Net.Live,
         std.sys.Clock.Fixed,
+        MutatingWatchClock(st),
         std.sys.Random.Live,
+        std.sys.Signals.Live,
         ns.core.progress.ProgressSink.Null,
+        SessionConfigMock("custom-platforms"),
         SessionProcessMock(st),
         SessionHookMock(st),
     } {
@@ -187,27 +234,51 @@ test "run_session_watch_loop_runs_hooks_and_hmr_setup_deterministically" {
 
         let report = run_watch_loop(ns.core.ports.WatchSessionRequest {
             project_dir: "/wproj",
-            platform: .Android,
+            platform: .Custom("windows"),
             bundler: .Vite,
-            device_id: "emulator-5554",
-            is_emulator: true,
+            device_id: "windows-local",
+            is_emulator: false,
             app_id: "org.nativescript.demo",
             output_dir: "/wproj/out",
             hmr: true,
             hmr_port: .Some(5173u16),
-            poll_interval_ms: 0u64,
+            poll_interval_ms: 1u64,
             settle_ms: 0u64,
             max_cycles: .Some(2u64),
         })?
+        // Cycle 1 fails transiently in before-liveSync; watch loop MUST recover and succeed on cycle 2!
         assert report.cycles == 2u64
-        assert report.hmr_origin == .Some("http://10.0.2.2:5173")
-        assert report.cleartext_manifest.is_some()
-        assert std.sys.Fs.exists("/wproj/platforms/android/app/src/debug/AndroidManifest.xml")?
+        assert report.syncs == 1u64
+        assert report.files_synced == 1u64
+        assert report.hmr_origin == .Some("http://127.0.0.1:5173")
+
+        // Verify Android upfront HMR setup writes cleartext manifest into resolved `custom-platforms/android`!
+        let (manifest_opt, android_origin) = setup_hmr_session(
+            ns.core.ports.WatchSessionRequest {
+                project_dir: "/wproj",
+                platform: .Android,
+                bundler: .Vite,
+                device_id: "emulator-5554",
+                is_emulator: true,
+                app_id: "org.nativescript.demo",
+                output_dir: "/wproj/out",
+                hmr: true,
+                hmr_port: .Some(5173u16),
+            },
+            "custom-platforms",
+        )?
+        assert manifest_opt.is_some()
+        assert android_origin == .Some("http://10.0.2.2:5173")
+        assert std.sys.Fs.exists("/wproj/custom-platforms/android/app/src/debug/AndroidManifest.xml")?
+        assert !std.sys.Fs.exists("/wproj/platforms/android/app/src/debug/AndroidManifest.xml")?
     }
 
     let hooks = st.with_mutex { mut s => s.hooks.clone() }
-    assert hooks.len() == 1
+    assert hooks.len() == 4
     assert hooks[0] == "before-watch"
+    assert hooks[1] == "before-liveSync"
+    assert hooks[2] == "before-liveSync"
+    assert hooks[3] == "after-liveSync"
 }
 
 test "run_session_livesync_forward_and_batch_uid" {

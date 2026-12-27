@@ -133,7 +133,7 @@ pub fn build_gradle_args(
     args.push("-PappResourcesPath=$rel_res")
     args.push("-Pnativescript.factsFile=$norm_facts")
 
-    let app_id = ns.core.config.effective_app_id(cfg, .Android)
+    let app_id = cfg.effective_app_id(.Android)
     if !app_id.is_empty() {
         args.push("-PapplicationId=$app_id")
     }

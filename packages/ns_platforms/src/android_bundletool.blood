@@ -1,9 +1,11 @@
 namespace ns.platforms.android_bundletool
 
-/// Pinned Google bundletool version and release artifact coordinates.
+/// Pinned Google bundletool version, release artifact coordinates, and verified SHA-256 digest.
 pub const BUNDLETOOL_VERSION: str = "1.18.2"
 pub const BUNDLETOOL_JAR_NAME: str = "bundletool-all-1.18.2.jar"
 pub const BUNDLETOOL_URL: str = "https://github.com/google/bundletool/releases/download/1.18.2/bundletool-all-1.18.2.jar"
+/// Official verified SHA-256 digest of `bundletool-all-1.18.2.jar` from `google/bundletool` release 1.18.2.
+pub const BUNDLETOOL_SHA256: str = "378b5434cd1378bef6b2bc527b8c7f0ff2584b273830335bce54d6d0813c8584"
 
 priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var(name) is .Some(raw) {
@@ -15,45 +17,23 @@ priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
     .None
 }
 
-/// Resolves the NativeScript CLI profile directory purely from environment variables
-/// (matching `ns.infra.settings.resolve_profile_dir` without requiring `SettingsStore`).
-pub fn resolve_profile_dir_from_env() -> Option<str> needs { std.sys.Env } {
-    if env_non_empty("NATIVESCRIPT_PROFILE_DIR") is .Some(dir) {
-        return .Some(dir)
-    }
-    if std.os.target() is .Windows {
-        if env_non_empty("APPDATA") is .Some(appdata) {
-            return .Some(ns.fs.join_path(appdata, ".nativescript-cli"))
-        }
-        if env_non_empty("AppData") is .Some(appdata) {
-            return .Some(ns.fs.join_path(appdata, ".nativescript-cli"))
-        }
-        if env_non_empty("USERPROFILE") is .Some(home) {
-            return .Some(ns.fs.join_path3(home, "AppData/Roaming", ".nativescript-cli"))
-        }
-        if env_non_empty("UserProfile") is .Some(home) {
-            return .Some(ns.fs.join_path3(home, "AppData/Roaming", ".nativescript-cli"))
-        }
-        return .None
-    }
-    if env_non_empty("HOME") is .Some(home) {
-        return .Some(ns.fs.join_path3(home, ".local/share", ".nativescript-cli"))
-    }
-    .None
+/// Returns the expected SHA-256 hex digest (`NS_BUNDLETOOL_SHA256` override or pinned `BUNDLETOOL_SHA256`).
+pub fn expected_bundletool_sha256() -> str needs { std.sys.Env } {
+    env_non_empty("NS_BUNDLETOOL_SHA256") ?? BUNDLETOOL_SHA256
 }
 
-/// Resolves the `bundletool` JAR path.
-/// Order:
+/// Resolves the `bundletool` JAR path without falling back to world-writable `/tmp`:
 /// 1. `NS_BUNDLETOOL_PATH` environment variable override (must exist as a file)
-/// 2. `<profileDir>/bundletool/bundletool-all-1.18.2.jar`
-/// 3. Fallback `<profileDir>/bundletool/bundletool.jar` or `<assetsCacheRoot>/bundletool-all-1.18.2.jar` / `bundletool.jar`
+/// 2. `<profileDir>/bundletool/bundletool-all-1.18.2.jar` or `bundletool.jar` (via `ns.fs.resolve_profile_dir`)
+/// 3. `<assetsCacheRoot>/bundletool-all-1.18.2.jar`, `<assetsCacheRoot>/bundletool.jar`, or sibling `bundletool.jar`
+///    (via `ns.fs.resolve_embedded_assets_cache_root`)
 pub fn resolve_bundletool_jar() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     if env_non_empty("NS_BUNDLETOOL_PATH") is .Some(override_path) {
         if ns.fs.is_file(override_path) {
             return .Some(override_path)
         }
     }
-    if resolve_profile_dir_from_env() is .Some(profile_dir) {
+    if (try ns.fs.resolve_profile_dir(.None)).ok() is .Some(profile_dir) {
         let pinned = ns.fs.join_path3(profile_dir, "bundletool", BUNDLETOOL_JAR_NAME)
         if ns.fs.is_file(pinned) {
             return .Some(pinned)
@@ -63,14 +43,21 @@ pub fn resolve_bundletool_jar() -> Option<str> needs { std.sys.Fs, std.sys.Env }
             return .Some(generic)
         }
     }
-    let cache_root = ns.fs.embedded_assets_cache_root()
-    let cache_pinned = ns.fs.join_path(cache_root, BUNDLETOOL_JAR_NAME)
-    if ns.fs.is_file(cache_pinned) {
-        return .Some(cache_pinned)
-    }
-    let cache_generic = ns.fs.join_path(cache_root, "bundletool.jar")
-    if ns.fs.is_file(cache_generic) {
-        return .Some(cache_generic)
+    if (try ns.fs.resolve_embedded_assets_cache_root()).ok() is .Some(cache_root) {
+        let cache_pinned = ns.fs.join_path(cache_root, BUNDLETOOL_JAR_NAME)
+        if ns.fs.is_file(cache_pinned) {
+            return .Some(cache_pinned)
+        }
+        let cache_generic = ns.fs.join_path(cache_root, "bundletool.jar")
+        if ns.fs.is_file(cache_generic) {
+            return .Some(cache_generic)
+        }
+        if ns.fs.parent_dir(cache_root) is .Some(parent) {
+            let sibling = ns.fs.join_path(parent, "bundletool.jar")
+            if ns.fs.is_file(sibling) {
+                return .Some(sibling)
+            }
+        }
     }
     .None
 }
@@ -102,6 +89,18 @@ pub fn verify_jar_sha256(path: str, expected_hex: str) needs { std.sys.Fs } fail
     }
 }
 
+/// Resolves `bundletool.jar` and unconditionally verifies its SHA-256 against `NS_BUNDLETOOL_SHA256 ?? BUNDLETOOL_SHA256`.
+pub fn resolve_and_verify_bundletool_jar() -> str needs { std.sys.Fs, std.sys.Env } fails { ns.core.error.CliError } {
+    let .Some(jar) = resolve_bundletool_jar() else {
+        fail ns.core.error.tool_missing(
+            BUNDLETOOL_JAR_NAME,
+            "Download $BUNDLETOOL_URL into <profileDir>/bundletool/$BUNDLETOOL_JAR_NAME or set NS_BUNDLETOOL_PATH.",
+        )
+    }
+    verify_jar_sha256(jar, expected_bundletool_sha256())?
+    jar
+}
+
 /// Derives the default `.apks` output path beside an `.aab` artifact.
 pub fn default_apks_output_path(aab_path: str) -> str {
     let trimmed = aab_path.trim()
@@ -114,15 +113,17 @@ pub fn default_apks_output_path(aab_path: str) -> str {
 }
 
 /// Parameters for `bundletool build-apks` conversion from `.aab` to `.apks`.
+/// When `device_id` is `.Some(id)` (non-empty), targets `--connected-device --device-id=<id>`;
+/// otherwise emits `--mode=universal` for standalone universal APK generation.
 @derive(Eq, Show)
 pub struct BundletoolApksSpec {
     pub bundletool_jar: str
     pub aab_path: str
     pub out_apks_path: str
-    pub device_id: str
+    pub device_id: Option<str> = .None
 }
 
-/// Builds `java` arguments for `bundletool build-apks --bundle=... --output=... --connected-device`.
+/// Builds `java` arguments for `bundletool build-apks` (connected device or `--mode=universal`).
 pub fn build_apks_args(spec: BundletoolApksSpec) -> Vec<str> {
     let args: Vec<str> = [
         "-jar",
@@ -131,16 +132,20 @@ pub fn build_apks_args(spec: BundletoolApksSpec) -> Vec<str> {
         "--bundle=${spec.aab_path}",
         "--output=${spec.out_apks_path}",
         "--overwrite",
-        "--connected-device",
     ]
-    let dev = spec.device_id.trim()
-    if !dev.is_empty() {
-        args.push("--device-id=$dev")
+    match spec.device_id {
+        .Some(raw) if !raw.trim().is_empty() => {
+            args.push("--connected-device")
+            args.push("--device-id=${raw.trim()}")
+        }
+        _ => {
+            args.push("--mode=universal")
+        }
     }
     args
 }
 
-/// Builds `java` arguments for `bundletool install-apks --apks=... --device-id=...`.
+/// Builds `java` arguments for `bundletool install-apks --apks=... [--device-id=...]`.
 pub fn install_apks_args(
     bundletool_jar: str,
     apks_path: str,
@@ -159,8 +164,58 @@ pub fn install_apks_args(
     args
 }
 
+priv fn run_build_apks_with_jar(
+    jar: str,
+    aab_path: str,
+    out_apks_path: str,
+    device_id: Option<str>,
+) -> str needs {
+    std.sys.Fs,
+    ns.core.ports.ProcessRunner,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let apks_out = if out_apks_path.trim().is_empty() {
+        default_apks_output_path(aab_path)
+    } else {
+        out_apks_path.trim()
+    }
+    ns.fs.ensure_parent_dir(apks_out)?
+    let java = ns.core.ports.ProcessRunner.which("java") ?? "java"
+    ns.core.progress.ProgressSink.emit(.LogLine {
+        source: "bundletool",
+        level: .Info,
+        text: "Building APKs from $aab_path using $jar",
+    })
+    let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+        program: java,
+        args: build_apks_args(BundletoolApksSpec {
+            bundletool_jar: jar.clone(),
+            aab_path: aab_path.clone(),
+            out_apks_path: apks_out.clone(),
+            device_id: device_id.clone(),
+        }),
+    })?
+    apks_out
+}
+
+/// Converts an Android App Bundle (`.aab`) into `.apks` (connected-device or `--mode=universal`),
+/// always verifying the bundletool JAR SHA-256 before execution.
+pub fn build_apks_from_aab(
+    aab_path: str,
+    out_apks_path: str,
+    device_id: Option<str>,
+) -> str needs {
+    std.sys.Fs,
+    std.sys.Env,
+    ns.core.ports.ProcessRunner,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let jar = resolve_and_verify_bundletool_jar()?
+    run_build_apks_with_jar(jar, aab_path, out_apks_path, device_id)?
+}
+
 /// Builds `.apks` from an Android App Bundle (`.aab`) and installs it onto `device_id` using `bundletool`.
-/// Automatically verifies `NS_BUNDLETOOL_SHA256` when configured in the environment.
+/// Always verifies the bundletool JAR SHA-256 against `NS_BUNDLETOOL_SHA256 ?? BUNDLETOOL_SHA256` before executing.
 pub fn build_and_install_aab(
     aab_path: str,
     device_id: str,
@@ -171,41 +226,15 @@ pub fn build_and_install_aab(
     ns.core.ports.ProcessRunner,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
-    let .Some(jar) = resolve_bundletool_jar() else {
-        fail ns.core.error.tool_missing(
-            BUNDLETOOL_JAR_NAME,
-            "Download $BUNDLETOOL_URL into <profileDir>/bundletool/$BUNDLETOOL_JAR_NAME or set NS_BUNDLETOOL_PATH.",
-        )
-    }
-
-    if env_non_empty("NS_BUNDLETOOL_SHA256") is .Some(expected_sha) {
-        verify_jar_sha256(jar, expected_sha)?
-    }
-
-    let apks_out = if out_apks_path.trim().is_empty() {
-        default_apks_output_path(aab_path)
+    let jar = resolve_and_verify_bundletool_jar()?
+    let target_dev: Option<str> = if device_id.trim().is_empty() {
+        .None
     } else {
-        out_apks_path.trim()
+        .Some(device_id.trim())
     }
-    ns.fs.ensure_parent_dir(apks_out)?
+    let apks_out = run_build_apks_with_jar(jar, aab_path, out_apks_path, target_dev)?
 
     let java = ns.core.ports.ProcessRunner.which("java") ?? "java"
-
-    ns.core.progress.ProgressSink.emit(.LogLine {
-        source: "bundletool",
-        level: .Info,
-        text: "Building APKs from $aab_path using $jar",
-    })
-    let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
-        program: java.clone(),
-        args: build_apks_args(BundletoolApksSpec {
-            bundletool_jar: jar.clone(),
-            aab_path: aab_path.clone(),
-            out_apks_path: apks_out.clone(),
-            device_id: device_id.clone(),
-        }),
-    })?
-
     ns.core.progress.ProgressSink.emit(.LogLine {
         source: "bundletool",
         level: .Info,

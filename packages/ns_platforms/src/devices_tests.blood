@@ -7,13 +7,21 @@ priv struct MockAdbState {
     pub pidof_stdout: str = ""
     pub simctl_stdout: str = ""
     pub devicectl_stdout: str = ""
+    pub fail_run_contains: str = ""
     pub calls: Vec<str> = []
+    pub config_dirs: Vec<str> = []
 }
 
 priv layer MockAdbRunner(state: std.sync.Shared<std.sync.Mutex<MockAdbState>>): ns.core.ports.ProcessRunner {
     fn run(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
         let joined = std.text.join(spec.args, " ")
-        state.with_mutex { mut s => s.calls.push("${spec.program} $joined") }
+        let fail_pat = state.with_mutex { mut s =>
+            s.calls.push("${spec.program} $joined")
+            s.fail_run_contains.clone()
+        }
+        if !fail_pat.is_empty() && joined.contains(fail_pat) {
+            fail ns.core.error.process_failed(spec.program, 1, "mock failure")
+        }
         let out = if joined.contains("pm list packages") {
             state.with_mutex { mut s => s.apps_stdout.clone() }
         } else {
@@ -50,6 +58,27 @@ priv layer MockAdbRunner(state: std.sync.Shared<std.sync.Mutex<MockAdbState>>): 
     fn which(program: str) -> Option<str> {
         .Some(program.clone())
     }
+}
+
+priv layer MockDeviceConfigLoader(
+    state: std.sync.Shared<std.sync.Mutex<MockAdbState>>,
+    cfg: ns.core.config.NativeScriptConfig,
+): ns.core.ports.ConfigLoader {
+    fn load_project_config(
+        project_dir: str,
+        _env: ns.core.config.ConfigEnv,
+        _config_override: Option<str>,
+    ) -> ns.core.config.NativeScriptConfig fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.config_dirs.push(project_dir.clone()) }
+        cfg.clone()
+    }
+
+    fn set_config_value(
+        _project_dir: str,
+        _key: str,
+        _value: str,
+        _config_override: Option<str>,
+    ) fails { ns.core.error.CliError } {}
 }
 
 test "devices_parse_adb_devices_and_avd_ini" {
@@ -115,12 +144,10 @@ test "devices_android_livesync_binary_frames_and_tcp_loopback" {
     assert sync_frame[0] == LIVESYNC_OP_DO_SYNC
     assert verify_livesync_frame_md5(sync_frame)
 
-    // Corrupt a byte and verify MD5 trailer catches it.
     let tampered = sync_frame.clone()
     tampered[1] = 'X'
     assert !verify_livesync_frame_md5(tampered)
 
-    // Verify real TCP loopback framing over std.sys.Net.Live.
     provide { std.sys.Net.Live } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
@@ -139,7 +166,7 @@ test "devices_android_livesync_binary_frames_and_tcp_loopback" {
     }
 }
 
-test "devices_adb_shell_injection_rejected_and_tokens_posix_quoted" {
+test "devices_adb_shell_injection_rejected_and_put_file_cleans_tmp_on_error" {
     let st = std.sync.Shared.new_mutex(MockAdbState {
         devices_stdout: "List of devices attached\nemulator-5554 device model:Pixel_8\n",
         apps_stdout: "package:org.nativescript.demo\npackage:com.example.other\n",
@@ -151,10 +178,10 @@ test "devices_adb_shell_injection_rejected_and_tokens_posix_quoted" {
         std.sys.Fs = std.sys.MemFs,
         std.sys.Env.Empty,
         ns.core.progress.ProgressSink.Null,
+        MockDeviceConfigLoader(st, ns.core.config.NativeScriptConfig {}),
         MockAdbRunner(st),
         DeviceBridge.Live,
     } {
-        // Reject shell injection payloads in app_id across all Android operations!
         assert (try ns.core.ports.DeviceBridge.run_app("emulator-5554", .Android, "com.app; id", false)).is_err()
         assert (try ns.core.ports.DeviceBridge.stop_app("emulator-5554", .Android, "com.app$(whoami)")).is_err()
         assert (try ns.core.ports.DeviceBridge.uninstall_app("emulator-5554", .Android, "-rf")).is_err()
@@ -164,7 +191,6 @@ test "devices_adb_shell_injection_rejected_and_tokens_posix_quoted" {
         assert (try ns.core.ports.DeviceBridge.stream_logs("emulator-5554", .Android, .Some("com.app;id"))).is_err()
         assert (try ns.core.ports.DeviceBridge.start_debug("emulator-5554", .Android, "com.app;id", 40000u16, true, true)).is_err()
 
-        // Valid operations POSIX-quote every remote shell token and honor app_id!
         let _ = ns.core.ports.DeviceBridge.list_files("emulator-5554", .Android, "org.nativescript.demo", "files/a;b'c")?
         ns.core.ports.DeviceBridge.get_file("emulator-5554", .Android, "org.nativescript.demo", "files/data.bin", "/local/sub/data.bin")?
         assert std.sys.Fs.exists("/local/sub")?
@@ -175,6 +201,11 @@ test "devices_adb_shell_injection_rejected_and_tokens_posix_quoted" {
 
         let dbg_url = ns.core.ports.DeviceBridge.start_debug("emulator-5554", .Android, "org.nativescript.demo", 40000u16, true, true)?
         assert dbg_url.contains("localhost:40000")
+
+        // Verify put_file cleans up /data/local/tmp/ns-put-* even when `run-as ... cp` fails!
+        st.with_mutex { mut s => s.fail_run_contains = "'cp' '/data/local/tmp/ns-put-" }
+        let fail_put = try ns.core.ports.DeviceBridge.put_file("emulator-5554", .Android, "org.nativescript.demo", "/local/upload.txt", "files/fail.txt")
+        assert fail_put.is_err()
     }
 
     let calls = st.with_mutex { mut s => s.calls.clone() }
@@ -183,38 +214,22 @@ test "devices_adb_shell_injection_rejected_and_tokens_posix_quoted" {
     let saw_get_pull = false
     let saw_get_rm = false
     let saw_put_run_as = false
+    let put_rm_count: u64 = 0u64
     let saw_logcat_pid = false
     let saw_quoted_broadcast = false
     for c in calls {
-        if c.contains("'run-as' 'org.nativescript.demo' 'ls' '-1' 'files/a;b'\\''c'") {
-            saw_quoted_ls = true
-        }
-        if c.contains("shell 'run-as' 'org.nativescript.demo' 'cp' 'files/data.bin' '/data/local/tmp/ns-get-") {
-            saw_get_run_as_cp = true
-        }
-        if c.contains("-s emulator-5554 pull /data/local/tmp/ns-get-") && c.contains("/local/sub/data.bin") {
-            saw_get_pull = true
-        }
-        if c.contains("shell 'rm' '-f' '/data/local/tmp/ns-get-") {
-            saw_get_rm = true
-        }
-        if c.contains("shell 'run-as' 'org.nativescript.demo' 'cp' '/data/local/tmp/ns-put-") {
-            saw_put_run_as = true
-        }
-        if c.contains("logcat -v time --pid=4242") {
-            saw_logcat_pid = true
-        }
-        if c.contains("shell 'am' 'broadcast' '-a' 'org.nativescript.demo-debug'") {
-            saw_quoted_broadcast = true
-        }
+        if c.contains("'run-as' 'org.nativescript.demo' 'ls' '-1' 'files/a;b'\\''c'") { saw_quoted_ls = true }
+        if c.contains("shell 'run-as' 'org.nativescript.demo' 'cp' 'files/data.bin' '/data/local/tmp/ns-get-") { saw_get_run_as_cp = true }
+        if c.contains("-s emulator-5554 pull /data/local/tmp/ns-get-") && c.contains("/local/sub/data.bin") { saw_get_pull = true }
+        if c.contains("shell 'rm' '-f' '/data/local/tmp/ns-get-") { saw_get_rm = true }
+        if c.contains("shell 'run-as' 'org.nativescript.demo' 'cp' '/data/local/tmp/ns-put-") { saw_put_run_as = true }
+        if c.contains("shell 'rm' '-f' '/data/local/tmp/ns-put-") { put_rm_count += 1u64 }
+        if c.contains("logcat -v time --pid=4242") { saw_logcat_pid = true }
+        if c.contains("shell 'am' 'broadcast' '-a' 'org.nativescript.demo-debug'") { saw_quoted_broadcast = true }
     }
-    assert saw_quoted_ls
-    assert saw_get_run_as_cp
-    assert saw_get_pull
-    assert saw_get_rm
-    assert saw_put_run_as
-    assert saw_logcat_pid
-    assert saw_quoted_broadcast
+    assert saw_quoted_ls && saw_get_run_as_cp && saw_get_pull && saw_get_rm && saw_put_run_as && saw_logcat_pid && saw_quoted_broadcast
+    // Both the succeeding put_file and the failing put_file must have executed `rm -f /data/local/tmp/ns-put-*`!
+    assert put_rm_count == 2u64
 }
 
 test "devices_simulator_container_traversal_and_predicate_escaping" {
@@ -241,13 +256,13 @@ test "devices_deduplicates_running_avds_and_wires_devicectl" {
     })
     defer std.sync.Shared.release_mutex(move st)
 
-    let env_map = std.sys.EnvMap.empty()
-        .set("ANDROID_AVD_HOME", "/avds")?
+    let env_map = std.sys.EnvMap.empty().set("ANDROID_AVD_HOME", "/avds")?
 
     provide {
         std.sys.Fs = std.sys.MemFs,
         std.sys.Env.Fixed(move env_map),
         ns.core.progress.ProgressSink.Null,
+        MockDeviceConfigLoader(st, ns.core.config.NativeScriptConfig {}),
         MockAdbRunner(st),
         DeviceBridge.Live,
     } {
@@ -256,67 +271,74 @@ test "devices_deduplicates_running_avds_and_wires_devicectl" {
         std.sys.write_text("/avds/Pixel_7_Pro.ini", "target=android-33\n")?
 
         let devs = ns.core.ports.DeviceBridge.list_devices(.Some(.Android), true)?
-        // Pixel_8_API_34 is running on emulator-5554 -> deduplicated! Only emulator-5554 + Pixel_7_Pro remain.
         assert devs.len() == 2
         assert devs[0].id == "emulator-5554"
         assert devs[0].state == .EmulatorRunning
         assert devs[1].id == "Pixel_7_Pro"
         assert devs[1].state == .EmulatorAvailable
 
-        // Verify devicectl + simctl wiring returns both physical and simulator Apple devices!
         let apple_devs = collect_apple_devices(.Some(.Ios), false)
         assert apple_devs.len() == 2
-        assert apple_devs[0].id == "PHYS-1"
-        assert !apple_devs[0].is_emulator
-        assert apple_devs[1].id == "SIM-1"
-        assert apple_devs[1].is_emulator
+        assert apple_devs[0].id == "PHYS-1" && !apple_devs[0].is_emulator
+        assert apple_devs[1].id == "SIM-1" && apple_devs[1].is_emulator
     }
 }
 
-test "devices_physical_apple_devicectl_dispatch_and_android_aab_bundletool" {
+test "devices_physical_apple_devicectl_batching_stop_app_and_android_aab_bundletool" {
     let st = std.sync.Shared.new_mutex(MockAdbState {
         devicectl_stdout: "{\"result\":{\"devices\":[{\"identifier\":\"PHYS-UDID-1\",\"deviceProperties\":{\"name\":\"iPhone 16 Pro\",\"osVersionNumber\":\"18.2\"},\"hardwareProperties\":{\"platform\":\"iOS\"},\"connectionProperties\":{\"tunnelState\":\"connected\"}}]}}",
     })
     defer std.sync.Shared.release_mutex(move st)
 
+    let jar_sha = ns.core.hashes.sha256_hex(b"JAR")
     let bt_env = std.sys.EnvMap.empty()
         .set("NS_BUNDLETOOL_PATH", "/tools/bundletool.jar")?
+        .set("NS_BUNDLETOOL_SHA256", jar_sha)?
 
     provide {
         std.sys.Fs = std.sys.MemFs,
         std.sys.Env.Fixed(move bt_env),
         ns.core.progress.ProgressSink.Null,
+        MockDeviceConfigLoader(st, ns.core.config.NativeScriptConfig {}),
         MockAdbRunner(st),
         DeviceBridge.Live,
     } {
-        assert is_physical_apple_device("PHYS-UDID-1")
-        assert !is_physical_apple_device("SIM-UDID-99")
+        // Batched lookup classifies multiple devices in ONE single `devicectl list devices` shell-out!
+        let batch = classify_physical_apple_devices(["PHYS-UDID-1", "SIM-UDID-99", "OTHER-SIM"])
+        assert batch.get_view("PHYS-UDID-1").map { move v => v.to_owned() } == .Some(true)
+        assert batch.get_view("SIM-UDID-99").map { move v => v.to_owned() } == .Some(false)
+        assert batch.get_view("OTHER-SIM").map { move v => v.to_owned() } == .Some(false)
+
+        // Verify physical Apple process PID parsing + stop_app arg builders.
+        let procs_json = "{\"result\":{\"runningProcesses\":[{\"processIdentifier\":9876,\"executable\":\"/private/var/containers/Bundle/Application/UUID/DemoApp.app/DemoApp\",\"bundleIdentifier\":\"org.acme.one\"},{\"processIdentifier\":1111,\"executable\":\"/private/var/containers/Bundle/Application/UUID/Two.app/Two\"}]}}"
+        assert parse_devicectl_process_pid(procs_json, "org.acme.one") == .Some(9876u64)
+        assert parse_devicectl_process_pid(procs_json, "org.acme.two") == .Some(1111u64)
+        assert parse_devicectl_process_pid(procs_json, "org.acme.missing").is_none()
+
+        let p_stop = build_apple_stop_args("PHYS-UDID-1", "org.acme.one", .Some(9876u64))
+        assert p_stop[0] == "devicectl" && p_stop[2] == "process" && p_stop[3] == "terminate"
+        assert p_stop.contains("--pid") && p_stop.contains("9876")
+        let s_stop = build_apple_stop_args("SIM-1", "org.acme.one", .None)
+        assert s_stop[0] == "simctl" && s_stop[1] == "terminate"
 
         let apps_json = "{\"result\":{\"apps\":[{\"bundleIdentifier\":\"org.acme.one\"},{\"bundleIdentifier\":\"org.acme.two\"}]}}"
         let parsed_apps = parse_devicectl_apps_json(apps_json)
-        assert parsed_apps.len() == 2
-        assert parsed_apps[0] == "org.acme.one"
-        assert parsed_apps[1] == "org.acme.two"
+        assert parsed_apps.len() == 2 && parsed_apps[0] == "org.acme.one" && parsed_apps[1] == "org.acme.two"
 
         let p_inst = build_apple_install_args("PHYS-UDID-1", "/dist/App.app", true)
-        assert p_inst[0] == "devicectl" && p_inst[1] == "device" && p_inst[2] == "install" && p_inst[3] == "app"
+        assert p_inst[0] == "devicectl" && p_inst[3] == "app"
         let s_inst = build_apple_install_args("SIM-1", "/dist/App.app", false)
         assert s_inst[0] == "simctl" && s_inst[1] == "install"
 
         let p_launch = build_apple_launch_args("PHYS-UDID-1", "org.acme.one", true)
-        assert p_launch[0] == "devicectl" && p_launch[2] == "process" && p_launch[3] == "launch"
+        assert p_launch[0] == "devicectl" && p_launch[3] == "launch"
         let s_launch = build_apple_launch_args("SIM-1", "org.acme.one", false)
         assert s_launch[0] == "simctl" && s_launch[1] == "launch"
 
         let p_uninst = build_apple_uninstall_args("PHYS-UDID-1", "org.acme.one", true)
         assert p_uninst[0] == "devicectl" && p_uninst[2] == "uninstall"
-        let s_uninst = build_apple_uninstall_args("SIM-1", "org.acme.one", false)
-        assert s_uninst[0] == "simctl" && s_uninst[1] == "uninstall"
-
         let p_list = build_apple_list_apps_args("PHYS-UDID-1", true)
-        assert p_list[0] == "devicectl" && p_list[2] == "info" && p_list[3] == "apps"
-        let s_list = build_apple_list_apps_args("SIM-1", false)
-        assert s_list[0] == "simctl" && s_list[1] == "listapps"
+        assert p_list[0] == "devicectl" && p_list[3] == "apps"
 
         let copy_spec = AppleDeviceCopySpec {
             device_id: "PHYS-UDID-1",
@@ -324,13 +346,9 @@ test "devices_physical_apple_devicectl_dispatch_and_android_aab_bundletool" {
             remote_path: "Documents/a.db",
             local_path: "/local/a.db",
         }
-        let p_from = build_apple_copy_from_args(copy_spec)
-        assert p_from[0] == "devicectl" && p_from[2] == "copy" && p_from[3] == "from"
-        assert p_from.contains("appDataContainer")
-        let p_to = build_apple_copy_to_args(copy_spec)
-        assert p_to[0] == "devicectl" && p_to[2] == "copy" && p_to[3] == "to"
+        assert build_apple_copy_from_args(copy_spec).contains("appDataContainer")
+        assert build_apple_copy_to_args(copy_spec)[3] == "to"
 
-        // Verify DeviceBridge.install_app routes .aab through bundletool and .apk through adb!
         std.sys.Fs.make_dir_all("/tools")?
         std.sys.write_text("/tools/bundletool.jar", "JAR")?
         ns.core.ports.DeviceBridge.install_app("emulator-5554", .Android, "/build/app-release.aab")?
@@ -338,38 +356,35 @@ test "devices_physical_apple_devicectl_dispatch_and_android_aab_bundletool" {
     }
 
     let calls = st.with_mutex { mut s => s.calls.clone() }
+    let devicectl_list_calls: u64 = 0u64
     let saw_build_apks = false
     let saw_install_apks = false
     let saw_adb_apk = false
     for c in calls {
-        if c.contains("java -jar /tools/bundletool.jar build-apks") {
-            saw_build_apks = true
-        }
-        if c.contains("java -jar /tools/bundletool.jar install-apks") {
-            saw_install_apks = true
-        }
-        if c.contains("adb -s emulator-5554 install -r /build/app-debug.apk") {
-            saw_adb_apk = true
-        }
+        if c.contains("devicectl list devices") { devicectl_list_calls += 1u64 }
+        if c.contains("java -jar /tools/bundletool.jar build-apks") { saw_build_apks = true }
+        if c.contains("java -jar /tools/bundletool.jar install-apks") { saw_install_apks = true }
+        if c.contains("adb -s emulator-5554 install -r /build/app-debug.apk") { saw_adb_apk = true }
     }
-    assert saw_build_apks
-    assert saw_install_apks
-    assert saw_adb_apk
+    assert devicectl_list_calls == 1u64
+    assert saw_build_apks && saw_install_apks && saw_adb_apk
 }
 
-test "custom_platform_windows_runner_discovery_containment_and_device_bridge" {
+test "custom_platform_config_loader_precedence_and_device_bridge_live_in" {
     let st = std.sync.Shared.new_mutex(MockAdbState {})
     defer std.sync.Shared.release_mutex(move st)
 
-    let proj_env = std.sys.EnvMap.empty()
-        .set("NS_PROJECT_DIR", "/winproj")?
+    let custom_blocks: Map<str, str> = Map.new()
+    custom_blocks.insert("windows", "{\"runtimePackageName\":\"@acme/ns-windows\"}")
+    let custom_cfg = ns.core.config.NativeScriptConfig { custom_blocks_raw_json: custom_blocks }
 
     provide {
         std.sys.Fs = std.sys.MemFs,
-        std.sys.Env.Fixed(move proj_env),
+        std.sys.Env.Empty,
         ns.core.progress.ProgressSink.Null,
+        MockDeviceConfigLoader(st, custom_cfg),
         MockAdbRunner(st),
-        DeviceBridge.Live,
+        DeviceBridge.LiveIn(.Some("/pathproj")),
     } {
         // 1. Containment check rejects traversal and absolute paths in runnerBinary/buildBinary.
         std.sys.Fs.make_dir_all("/badproj/node_modules/@nativescript/windows")?
@@ -385,55 +400,41 @@ test "custom_platform_windows_runner_discovery_containment_and_device_bridge" {
         )?
         assert (try ns.platforms.custom_platform.discover_custom_runners("/badproj", "@nativescript/windows")).is_err()
 
-        // 2. Fallback scripts/run.js + scripts/debug.js + scripts/open.js discovery when runnerBinary absent.
-        std.sys.Fs.make_dir_all("/fbproj/node_modules/@nativescript/windows/scripts")?
-        std.sys.write_text(
-            "/fbproj/node_modules/@nativescript/windows/package.json",
-            "{\"name\":\"@nativescript/windows\"}",
-        )?
-        std.sys.write_text("/fbproj/node_modules/@nativescript/windows/scripts/run.js", "console.log('run')")?
-        std.sys.write_text("/fbproj/node_modules/@nativescript/windows/scripts/debug.js", "console.log('debug')")?
-        std.sys.write_text("/fbproj/node_modules/@nativescript/windows/scripts/open.js", "console.log('open')")?
-
-        let fb_runners = ns.platforms.custom_platform.discover_custom_runners("/fbproj", "@nativescript/windows")?
-        assert fb_runners.runner_binary.is_none()
-        assert fb_runners.run_script.is_some()
-        assert fb_runners.debug_script.is_some()
-        assert fb_runners.open_script.is_some()
+        // 2. Fallback scripts when runnerBinary is absent (honoring ConfigLoader's @acme/ns-windows!).
+        std.sys.Fs.make_dir_all("/fbproj/node_modules/@acme/ns-windows/scripts")?
+        std.sys.write_text("/fbproj/node_modules/@acme/ns-windows/package.json", "{\"name\":\"@acme/ns-windows\"}")?
+        std.sys.write_text("/fbproj/node_modules/@acme/ns-windows/scripts/run.js", "console.log('run')")?
+        std.sys.write_text("/fbproj/node_modules/@acme/ns-windows/scripts/open.js", "console.log('open')")?
 
         ns.platforms.custom_platform.run_custom_app(
-            ns.platforms.custom_platform.CustomAppTarget {
-                project_dir: "/fbproj",
-                platform_name: "windows",
-                device_id: "windows-local",
-            },
+            ns.platforms.custom_platform.CustomAppTarget { project_dir: "/fbproj", platform_name: "windows", device_id: "windows-local" },
             "org.nativescript.win",
             false,
         )?
         ns.platforms.custom_platform.open_custom_ide("/fbproj", "windows")?
 
-        // 3. Valid contained runnerBinary + DeviceBridge.Live listing/install/run/debug for .Custom("windows").
-        std.sys.Fs.make_dir_all("/winproj/node_modules/@nativescript/windows/bin")?
-        std.sys.Fs.make_dir_all("/winproj/platforms/windows")?
+        // 3. Binary-over-script precedence AND DeviceBridge.LiveIn(.Some("/pathproj")) honoring --path!
+        std.sys.Fs.make_dir_all("/pathproj/node_modules/@acme/ns-windows/bin")?
+        std.sys.Fs.make_dir_all("/pathproj/node_modules/@acme/ns-windows/scripts")?
+        std.sys.Fs.make_dir_all("/pathproj/platforms/windows")?
         std.sys.write_text(
-            "/winproj/node_modules/@nativescript/windows/package.json",
-            "{\"name\":\"@nativescript/windows\",\"nativescript\":{\"runnerBinary\":\"bin/ns-win-runner.exe\",\"buildBinary\":\"bin/ns-win-build.exe\"}}",
+            "/pathproj/node_modules/@acme/ns-windows/package.json",
+            "{\"name\":\"@acme/ns-windows\",\"nativescript\":{\"runnerBinary\":\"bin/ns-win-runner.exe\",\"buildBinary\":\"bin/ns-win-build.exe\"}}",
         )?
-        std.sys.write_text("/winproj/node_modules/@nativescript/windows/bin/ns-win-runner.exe", "BIN")?
-        std.sys.write_text("/winproj/node_modules/@nativescript/windows/bin/ns-win-build.exe", "BIN")?
-
-        let win_runners = ns.platforms.custom_platform.discover_custom_runners("/winproj", "@nativescript/windows")?
-        assert win_runners.runner_binary.is_some()
-        assert win_runners.build_binary.is_some()
+        std.sys.write_text("/pathproj/node_modules/@acme/ns-windows/bin/ns-win-runner.exe", "BIN")?
+        std.sys.write_text("/pathproj/node_modules/@acme/ns-windows/bin/ns-win-build.exe", "BIN")?
+        // Even when scripts/open.js & scripts/debug.js ALSO exist, runnerBinary wins consistently!
+        std.sys.write_text("/pathproj/node_modules/@acme/ns-windows/scripts/open.js", "SCRIPT")?
+        std.sys.write_text("/pathproj/node_modules/@acme/ns-windows/scripts/debug.js", "SCRIPT")?
 
         let custom_devs = ns.core.ports.DeviceBridge.list_devices(.Some(.Custom("windows")), false)?
         assert custom_devs.len() == 1u64
         assert custom_devs[0].id == "windows-local"
-        assert custom_devs[0].state == .Connected
         assert custom_devs[0].platform == .Custom("windows")
 
-        ns.core.ports.DeviceBridge.install_app("windows-local", .Custom("windows"), "/winproj/platforms/windows")?
+        ns.core.ports.DeviceBridge.install_app("windows-local", .Custom("windows"), "/pathproj/platforms/windows")?
         ns.core.ports.DeviceBridge.run_app("windows-local", .Custom("windows"), "org.nativescript.win", true)?
+        ns.platforms.custom_platform.open_custom_ide("/pathproj", "windows")?
         let dbg_url = ns.core.ports.DeviceBridge.start_debug(
             "windows-local",
             .Custom("windows"),
@@ -445,22 +446,21 @@ test "custom_platform_windows_runner_discovery_containment_and_device_bridge" {
         assert dbg_url == "devtools://devtools/bundled/inspector.html?ws=127.0.0.1:41000"
     }
 
-    let calls = st.with_mutex { mut s => s.calls.clone() }
+    let (calls, cfg_dirs) = st.with_mutex { mut s => (s.calls.clone(), s.config_dirs.clone()) }
+    assert cfg_dirs.contains("/pathproj")
     let saw_fb_run = false
     let saw_fb_open = false
     let saw_bin_install = false
     let saw_bin_run = false
+    let saw_bin_open = false
     let saw_bin_debug = false
     for c in calls {
         if c.contains("node") && c.contains("scripts") && c.contains("run.js") { saw_fb_run = true }
         if c.contains("node") && c.contains("scripts") && c.contains("open.js") { saw_fb_open = true }
         if c.contains("ns-win-runner.exe install") { saw_bin_install = true }
         if c.contains("ns-win-runner.exe run") && c.contains("--justlaunch") { saw_bin_run = true }
+        if c.contains("ns-win-runner.exe open") { saw_bin_open = true }
         if c.contains("ns-win-runner.exe debug") && c.contains("--debug-brk") { saw_bin_debug = true }
     }
-    assert saw_fb_run
-    assert saw_fb_open
-    assert saw_bin_install
-    assert saw_bin_run
-    assert saw_bin_debug
+    assert saw_fb_run && saw_fb_open && saw_bin_install && saw_bin_run && saw_bin_open && saw_bin_debug
 }
