@@ -158,13 +158,62 @@ pub fn build_cli_args_with_globals(
     out
 }
 
-/// Builds the CLI subcommand arguments for re-invoking our own compiled `ns` binary non-interactively.
+priv fn push_opt_flag(mut out: Vec<str>, flag: str, val: Option<str>) {
+    if val is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            out.push(flag.clone())
+            out.push(trimmed)
+        }
+    }
+}
+
+priv fn collect_tui_global_flags(
+    profile_dir: Option<str>,
+    config_name: Option<str>,
+    no_hooks: bool,
+    json_mode: bool,
+) -> Vec<str> {
+    let globals: Vec<str> = []
+    if json_mode {
+        globals.push("--json")
+    }
+    if no_hooks {
+        globals.push("--no-hooks")
+    }
+    push_opt_flag(mut globals, "--profile-dir", profile_dir)
+    push_opt_flag(mut globals, "--config", config_name)
+    globals
+}
+
+/// Builds the CLI subcommand arguments for re-invoking our own compiled `ns` binary non-interactively,
+/// forwarding `--no-hooks`, `--profile-dir`, `--config`, and `--path` before subcommand tokens.
 pub fn build_cli_subcommand_args(
     command_id: str,
     args: Vec<str>,
     project_dir: Option<str>,
+    profile_dir: Option<str>,
+    config_name: Option<str>,
+    no_hooks: bool,
 ) -> Vec<str> {
-    build_cli_args_with_globals([], command_id, args, project_dir)
+    let globals = collect_tui_global_flags(profile_dir, config_name, no_hooks, false)
+    build_cli_args_with_globals(globals, command_id, args, project_dir)
+}
+
+/// Convenience wrapper that builds subprocess CLI arguments directly from `TuiState` launch options.
+pub fn build_cli_subcommand_args_for_state(
+    state: ns.tui.state.TuiState,
+    command_id: str,
+    args: Vec<str>,
+) -> Vec<str> {
+    build_cli_subcommand_args(
+        command_id,
+        args,
+        state.project_dir,
+        state.profile_dir,
+        state.config_name,
+        state.no_hooks,
+    )
 }
 
 priv fn utf8_lead_len(b: u8) -> u64 {
@@ -258,23 +307,117 @@ priv fn spawn_piped_group(cmd: std.sys.Command) -> std.sys.IoChild needs { std.s
     child
 }
 
-priv fn terminate_io_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+priv fn signal_unix_pgroup(pid: u64, sig_name: str, fallback_sig: i32) needs { std.sys.Process } {
+    let cmd = std.sys.command("kill")
+    std.sys.arg(mut cmd, "-s")
+    std.sys.arg(mut cmd, sig_name)
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "-$pid")
+    cmd.timeout_ns = 1_000_000_000u64
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(_) => {}
+        .Err(_) => {
+            let _ = (try std.sys.Process.kill(pid, fallback_sig)).ok()
+        }
+    }
+}
+
+/// Terminates the full descendant process tree for a still-running `IoChild` without consuming it.
+/// On Windows runs `taskkill /T /F /PID <pid>` to terminate Gradle/Webpack/Vite/Node grandchildren;
+/// on Unix signals the child's own process group (`-pid`) with `SIGTERM`, waits briefly, then `SIGKILL`.
+priv fn kill_io_child_tree(mut child: std.sys.IoChild) needs { std.sys.Process } {
     let already_exited = (try child.try_wait()).ok() ?? .None
-    if already_exited.is_none() {
-        let pid = child.pid().to_u64()
-        if pid > 0 {
-            match try std.sys.Process.kill(pid, std.os.SIGTERM) {
-                .Ok(_) => {
-                    match try child.wait_within(25_000_000u64) {
-                        .Ok(_) => {}
-                        .Err(_) => {}
-                    }
+    if already_exited.is_some() {
+        return
+    }
+    let pid = child.pid().to_u64()
+    if pid == 0 {
+        return
+    }
+    if std.os.target() is .Windows {
+        let kill_cmd = std.sys.command("taskkill")
+        std.sys.arg(mut kill_cmd, "/T")
+        std.sys.arg(mut kill_cmd, "/F")
+        std.sys.arg(mut kill_cmd, "/PID")
+        std.sys.arg(mut kill_cmd, "$pid")
+        kill_cmd.timeout_ns = 2_000_000_000u64
+        let _ = (try std.sys.Process.run_status(kill_cmd)).ok()
+    } else {
+        signal_unix_pgroup(pid, "TERM", std.os.SIGTERM)
+        let waited = (try child.wait_within(50_000_000u64)).ok() ?? .None
+        if waited.is_none() {
+            signal_unix_pgroup(pid, "KILL", std.sys.SIGKILL)
+        }
+    }
+}
+
+priv fn terminate_io_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    kill_io_child_tree(mut child)
+    std.sys.IoChild.abort(move child)
+}
+
+@derive(Copy, Eq, Show)
+priv struct PipeDrainResult {
+    pub bytes_added: u64 = 0
+    pub eof: bool = false
+    pub truncated: bool = false
+}
+
+/// Shared non-blocking pipe drain helper for both `LiveCommandJob` and `AsyncRefreshJob`.
+/// When `max_bytes > 0`, stops immediately and sets `truncated = true` as soon as `buf.len() >= max_bytes`.
+priv fn drain_child_pipe_burst(
+    mut child: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    is_stderr: bool,
+    already_eof: bool,
+    first_timeout_ns: u64,
+    max_reads: u64,
+    max_bytes: u64,
+) -> PipeDrainResult {
+    let added: u64 = 0
+    let eof = already_eof
+    let truncated = false
+    let reads: u64 = 0
+    let wait_ns = first_timeout_ns
+    while reads < max_reads && !eof {
+        if max_bytes > 0 && buf.len() >= max_bytes {
+            truncated = true
+            eof = true
+            break
+        }
+        let res = if is_stderr {
+            try child.read_stderr_within(mut buf, wait_ns)
+        } else {
+            try child.read_stdout_within(mut buf, wait_ns)
+        }
+        match res {
+            .Ok(n) => {
+                if n == 0 {
+                    eof = true
+                    break
                 }
-                .Err(_) => {}
+                added += n
+                if max_bytes > 0 && buf.len() >= max_bytes {
+                    truncated = true
+                    eof = true
+                    break
+                }
+                wait_ns = 500_000u64
+                reads += 1
+            }
+            .Err(e) => {
+                if !(e.kind is .TimedOut | .WouldBlock) {
+                    eof = true
+                }
+                break
             }
         }
     }
-    std.sys.IoChild.abort(move child)
+    PipeDrainResult {
+        bytes_added: added,
+        eof,
+        truncated,
+    }
 }
 
 /// Active non-blocking subprocess streaming stdout/stderr live into the TUI Output Drawer.
@@ -314,48 +457,30 @@ pub fn spawn_live_command_job(
     }
 }
 
-priv fn drain_stream_burst(
+priv fn drain_live_stream(
     mut job: LiveCommandJob,
     mut state: ns.tui.state.TuiState,
     is_stderr: bool,
     first_timeout_ns: u64,
     max_reads: u64,
 ) -> u64 {
-    let level: ns.core.progress.ProgressLevel = if is_stderr { .Warn } else { .Info }
-    let added: u64 = 0
-    let reads: u64 = 0
-    let wait_ns = first_timeout_ns
-    while reads < max_reads {
-        let eof = if is_stderr { job.stderr_eof } else { job.stdout_eof }
-        if eof { break }
-        let res = if is_stderr {
-            try job.child.read_stderr_within(mut job.stderr_buf, wait_ns)
-        } else {
-            try job.child.read_stdout_within(mut job.stdout_buf, wait_ns)
-        }
-        match res {
-            .Ok(n) => {
-                if n == 0 {
-                    if is_stderr { job.stderr_eof = true } else { job.stdout_eof = true }
-                    break
-                }
-                added += if is_stderr {
-                    flush_stream_bytes_to_state(mut job.stderr_buf, mut state, job.source, level, false)
-                } else {
-                    flush_stream_bytes_to_state(mut job.stdout_buf, mut state, job.source, level, false)
-                }
-                wait_ns = 500_000u64
-                reads += 1
-            }
-            .Err(e) => {
-                if !(e.kind is .TimedOut | .WouldBlock) {
-                    if is_stderr { job.stderr_eof = true } else { job.stdout_eof = true }
-                }
-                break
-            }
-        }
+    let dr = if is_stderr {
+        let r = drain_child_pipe_burst(mut job.child, mut job.stderr_buf, true, job.stderr_eof, first_timeout_ns, max_reads, 0)
+        job.stderr_eof = r.eof
+        r
+    } else {
+        let r = drain_child_pipe_burst(mut job.child, mut job.stdout_buf, false, job.stdout_eof, first_timeout_ns, max_reads, 0)
+        job.stdout_eof = r.eof
+        r
     }
-    added
+    if dr.bytes_added == 0 {
+        return 0
+    }
+    if is_stderr {
+        flush_stream_bytes_to_state(mut job.stderr_buf, mut state, job.source, .Warn, false)
+    } else {
+        flush_stream_bytes_to_state(mut job.stdout_buf, mut state, job.source, .Info, false)
+    }
 }
 
 /// Polls stdout/stderr within `read_timeout_ns` (typically 2ms), flushes complete ANSI-stripped lines
@@ -366,13 +491,13 @@ pub fn poll_live_job(
     read_timeout_ns: u64,
 ) -> JobPollResult {
     let added: u64 = 0
-    added += drain_stream_burst(mut job, mut state, false, read_timeout_ns, 4)
-    added += drain_stream_burst(mut job, mut state, true, read_timeout_ns, 4)
+    added += drain_live_stream(mut job, mut state, false, read_timeout_ns, 4)
+    added += drain_live_stream(mut job, mut state, true, read_timeout_ns, 4)
 
     match try job.child.try_wait() {
         .Ok(.Some(exit_st)) => {
-            added += drain_stream_burst(mut job, mut state, false, read_timeout_ns, 16)
-            added += drain_stream_burst(mut job, mut state, true, read_timeout_ns, 16)
+            added += drain_live_stream(mut job, mut state, false, read_timeout_ns, 16)
+            added += drain_live_stream(mut job, mut state, true, read_timeout_ns, 16)
             added += flush_stream_bytes_to_state(mut job.stdout_buf, mut state, job.source, .Info, true)
             added += flush_stream_bytes_to_state(mut job.stderr_buf, mut state, job.source, .Warn, true)
             JobPollResult {
@@ -425,35 +550,23 @@ pub enum RefreshKind {
 }
 
 @derive(std.Json)
-priv struct DevicesJsonEnvelope {
+priv struct RefreshJsonEnvelope<T> {
     pub ok: bool = false
     pub command: Option<str> = .None
-    pub data: Option<Vec<ns.core.ports.DeviceInfo>> = .None
-    pub error: Option<ns.core.error.CliError> = .None
-}
-
-@derive(std.Json)
-priv struct DoctorJsonEnvelope {
-    pub ok: bool = false
-    pub command: Option<str> = .None
-    pub data: Option<ns.core.ports.DoctorReport> = .None
+    pub data: Option<T> = .None
     pub error: Option<ns.core.error.CliError> = .None
 }
 
 /// Builds non-interactive JSON CLI arguments for background device/doctor refresh subprocesses.
+/// ALWAYS includes `--no-hooks` (plus `--profile-dir` and `--config`) so background refreshes
+/// never silently execute project hooks.
 pub fn build_refresh_cli_args(
     kind: RefreshKind,
     project_dir: Option<str>,
     profile_dir: Option<str>,
+    config_name: Option<str>,
 ) -> Vec<str> {
-    let globals: Vec<str> = ["--json"]
-    if profile_dir is .Some(pdir) {
-        let trimmed = pdir.trim()
-        if !trimmed.is_empty() {
-            globals.push("--profile-dir")
-            globals.push(trimmed)
-        }
-    }
+    let globals = collect_tui_global_flags(profile_dir, config_name, true, true)
     match kind {
         .Devices => build_cli_args_with_globals(globals, "device|*list", ["--available-devices"], project_dir)
         .Doctor { bypass_cache } => {
@@ -463,31 +576,33 @@ pub fn build_refresh_cli_args(
     }
 }
 
-/// Decodes a `ns device --json` envelope into `Vec<DeviceInfo>`.
-pub fn parse_devices_refresh_json(raw: str) -> std.Result<Vec<ns.core.ports.DeviceInfo>, str> {
-    match try std.json.decode<DevicesJsonEnvelope>(raw.trim()) {
+/// Decodes a `ns <cmd> --json` refresh envelope into `T`, surfacing structured `error.message` if present.
+pub fn parse_refresh_envelope<T: std.Json>(raw: str, label: str) -> std.Result<T, str> {
+    match try std.json.decode<RefreshJsonEnvelope<T>>(raw.trim()) {
         .Ok(env) => match env.data {
-            .Some(devs) => .Ok(move devs)
+            .Some(payload) => .Ok(move payload)
             .None => match env.error {
                 .Some(e) => .Err(e.message)
-                .None => .Err("Device refresh returned no device list.")
+                .None => .Err("Async $label refresh returned no payload.")
             }
         }
-        .Err(_) => .Err("Failed to decode device refresh JSON output.")
+        .Err(_) => .Err("Failed to decode $label refresh JSON output.")
     }
 }
 
-/// Decodes a `ns doctor --json` envelope into `DoctorReport`.
-pub fn parse_doctor_refresh_json(raw: str) -> std.Result<ns.core.ports.DoctorReport, str> {
-    match try std.json.decode<DoctorJsonEnvelope>(raw.trim()) {
-        .Ok(env) => match env.data {
-            .Some(rep) => .Ok(move rep)
-            .None => match env.error {
-                .Some(e) => .Err(e.message)
-                .None => .Err("Doctor refresh returned no report.")
+/// Applies an async refresh completion toast without wiping unrelated active toasts.
+pub fn apply_refresh_toast(
+    mut state: ns.tui.state.TuiState,
+    toast: Option<str>,
+    clear_if_matching: str,
+) {
+    match toast {
+        .Some(msg) => state.toast = .Some(msg.clone())
+        .None => {
+            if state.toast is .Some(cur) && cur == clear_if_matching {
+                state.toast = .None
             }
         }
-        .Err(_) => .Err("Failed to decode doctor refresh JSON output.")
     }
 }
 
@@ -500,6 +615,7 @@ pub struct AsyncRefreshJob {
     pub stdout_eof: bool = false
     pub stderr_eof: bool = false
     pub truncated: bool = false
+    pub max_output_bytes: u64 = MAX_REFRESH_OUTPUT_BYTES
     pub toast_on_done: Option<str> = .None
 }
 
@@ -524,61 +640,59 @@ pub fn spawn_async_refresh_job(
     }
 }
 
-priv fn drain_refresh_stream_burst(
+priv fn drain_refresh_stream(
     mut job: AsyncRefreshJob,
     is_stderr: bool,
     first_timeout_ns: u64,
     max_reads: u64,
 ) -> u64 {
-    let added: u64 = 0
-    let reads: u64 = 0
-    let wait_ns = first_timeout_ns
-    while reads < max_reads {
-        let eof = if is_stderr { job.stderr_eof } else { job.stdout_eof }
-        if eof { break }
-        let cur_len = if is_stderr { job.stderr_buf.len() } else { job.stdout_buf.len() }
-        if cur_len >= MAX_REFRESH_OUTPUT_BYTES {
-            job.truncated = true
-            if is_stderr { job.stderr_eof = true } else { job.stdout_eof = true }
-            break
-        }
-        let res = if is_stderr {
-            try job.child.read_stderr_within(mut job.stderr_buf, wait_ns)
-        } else {
-            try job.child.read_stdout_within(mut job.stdout_buf, wait_ns)
-        }
-        match res {
-            .Ok(n) => {
-                if n == 0 {
-                    if is_stderr { job.stderr_eof = true } else { job.stdout_eof = true }
-                    break
-                }
-                added += n
-                wait_ns = 500_000u64
-                reads += 1
-            }
-            .Err(e) => {
-                if !(e.kind is .TimedOut | .WouldBlock) {
-                    if is_stderr { job.stderr_eof = true } else { job.stdout_eof = true }
-                }
-                break
-            }
-        }
+    let limit = if job.max_output_bytes == 0 { MAX_REFRESH_OUTPUT_BYTES } else { job.max_output_bytes }
+    let dr = if is_stderr {
+        let r = drain_child_pipe_burst(mut job.child, mut job.stderr_buf, true, job.stderr_eof, first_timeout_ns, max_reads, limit)
+        job.stderr_eof = r.eof
+        r
+    } else {
+        let r = drain_child_pipe_burst(mut job.child, mut job.stdout_buf, false, job.stdout_eof, first_timeout_ns, max_reads, limit)
+        job.stdout_eof = r.eof
+        r
     }
-    added
+    if dr.truncated {
+        job.truncated = true
+        job.stdout_eof = true
+        job.stderr_eof = true
+    }
+    dr.bytes_added
 }
 
 pub fn poll_async_refresh_job(
     mut job: AsyncRefreshJob,
     read_timeout_ns: u64,
-) -> RefreshPollResult {
+) -> RefreshPollResult needs { std.sys.Process } {
     let added: u64 = 0
-    added += drain_refresh_stream_burst(mut job, false, read_timeout_ns, 4)
-    added += drain_refresh_stream_burst(mut job, true, read_timeout_ns, 4)
+    added += drain_refresh_stream(mut job, false, read_timeout_ns, 4)
+    if !job.truncated {
+        added += drain_refresh_stream(mut job, true, read_timeout_ns, 4)
+    }
+    if job.truncated {
+        kill_io_child_tree(mut job.child)
+        return RefreshPollResult {
+            bytes_added: added,
+            exited: .Some(1u8),
+        }
+    }
     match try job.child.try_wait() {
         .Ok(.Some(exit_st)) => {
-            added += drain_refresh_stream_burst(mut job, false, read_timeout_ns, 16)
-            added += drain_refresh_stream_burst(mut job, true, read_timeout_ns, 16)
+            added += drain_refresh_stream(mut job, false, read_timeout_ns, 16)
+            if !job.truncated {
+                added += drain_refresh_stream(mut job, true, read_timeout_ns, 16)
+            }
+            if job.truncated {
+                kill_io_child_tree(mut job.child)
+                return RefreshPollResult {
+                    bytes_added: added,
+                    exited: .Some(1u8),
+                }
+            }
             RefreshPollResult {
                 bytes_added: added,
                 exited: .Some(exit_status_to_u8(exit_st)),
@@ -604,18 +718,18 @@ pub fn finish_async_refresh_job(
     let toast = job.toast_on_done.clone()
     let truncated = job.truncated
     let raw_out = std.text.from_utf8_lossy(job.stdout_buf.view_of())
-    let close_err: Option<str> = match try std.sys.IoChild.close_exit(move job.child) {
-        .Ok(_) => .None
-        .Err(e) => .Some(e.kind.message())
-    }
-
     let source = match kind {
         .Devices => "devices"
         .Doctor { .. } => "doctor"
     }
     if truncated {
+        terminate_io_child(move job.child)
         state.push_log(source, .Warn, "Async $source refresh output exceeded size cap.")
         return
+    }
+    let close_err: Option<str> = match try std.sys.IoChild.close_exit(move job.child) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.kind.message())
     }
     if raw_out.trim().is_empty() {
         if close_err is .Some(msg) {
@@ -626,12 +740,10 @@ pub fn finish_async_refresh_job(
     match kind {
         .Devices => {
             state.devices_loaded = true
-            match parse_devices_refresh_json(raw_out) {
+            match parse_refresh_envelope<Vec<ns.core.ports.DeviceInfo>>(raw_out, "device") {
                 .Ok(devs) => {
                     let _ = ns.tui.update.update(mut state, .DevicesLoaded(move devs))
-                    if toast is .Some(msg) {
-                        state.toast = .Some(msg)
-                    }
+                    apply_refresh_toast(mut state, toast, ns.tui.state.TOAST_LOADING_DEVICES)
                 }
                 .Err(err_msg) => {
                     state.push_log("devices", .Warn, err_msg)
@@ -640,13 +752,10 @@ pub fn finish_async_refresh_job(
         }
         .Doctor { .. } => {
             state.doctor_loaded = true
-            match parse_doctor_refresh_json(raw_out) {
+            match parse_refresh_envelope<ns.core.ports.DoctorReport>(raw_out, "doctor") {
                 .Ok(rep) => {
                     let _ = ns.tui.update.update(mut state, .DoctorLoaded(move rep))
-                    match toast {
-                        .Some(msg) => state.toast = .Some(msg)
-                        .None => state.toast = .None
-                    }
+                    apply_refresh_toast(mut state, toast, ns.tui.state.TOAST_LOADING_DOCTOR)
                 }
                 .Err(err_msg) => {
                     state.push_log("doctor", .Warn, err_msg)

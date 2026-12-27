@@ -72,6 +72,8 @@ pub enum PendingAction {
 
 pub const LOG_MAX_LINES: u64 = 4096
 pub const LOG_TRIM_BATCH: u64 = 256
+pub const TOAST_LOADING_DEVICES: str = "Loading devices..."
+pub const TOAST_LOADING_DOCTOR: str = "Loading doctor diagnostics..."
 
 @derive(Eq, Show)
 pub enum TuiMsg {
@@ -107,6 +109,7 @@ pub enum TuiMsg {
     RefreshAll
     RefreshDevices
     RefreshDoctor
+    OpenDoctorAndRefresh
     RefreshPluginsHooks
     SetToast(str)
     ClearToast
@@ -122,6 +125,9 @@ pub struct TuiState {
     pub last_command_name: str = ""
     pub last_elapsed_ms: u64 = 0
     pub project_dir: Option<str> = .None
+    pub profile_dir: Option<str> = .None
+    pub config_name: Option<str> = .None
+    pub no_hooks: bool = false
     pub project: Option<ns.core.ports.ProjectSnapshot> = .None
     pub devices: Vec<ns.core.ports.DeviceInfo> = []
     pub plugins: Option<ns.core.plugins.PluginScanReport> = .None
@@ -257,6 +263,15 @@ pub fn compute_drawer_viewport_h(rows: u32) -> i64 {
     let pct_h: u32 = (content_rows * 30u32) / 100u32
     let drawer_h: u32 = if pct_h < 6u32 { 6u32 } else { pct_h }
     if drawer_h > 3u32 { (drawer_h - 3u32).to_i64() } else { 3i64 }
+}
+
+/// Updates both Runner log viewport and docked Output Drawer viewport heights for a terminal height of `rows`.
+pub fn TuiState.update_viewport_for_rows(mut s: TuiState, rows: u32) {
+    s.log_viewport_h = if rows > 10u32 { (rows - 10u32).to_i64() } else { 4i64 }
+    s.drawer_viewport_h = compute_drawer_viewport_h(rows)
+    if s.follow_tail {
+        s.log_vlist.set_follow_tail(true, s.active_log_viewport_h())
+    }
 }
 
 /// Builds `tui.CommandSpec` entries and parallel canonical command IDs from `default_registry()`.

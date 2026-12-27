@@ -340,12 +340,23 @@ test "L/l toggles docked output drawer and Overview single-key p/b/d shortcuts w
     assert b_acts.len() == 1
     assert b_acts[0] == .RunCommand { command_id: "build|android", args: [] }
 
-    // Overview 'd' switches to Doctor and queues RefreshDoctor
+    // Overview 'd' switches to Doctor via OpenDoctorAndRefresh and queues only RefreshDoctor
     let _ = ns.tui.update.handle_event(mut state, .Key { code: 'd', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     assert state.active_tab == .Doctor
+    assert state.doctor_loaded
     let d_acts = state.drain_pending_actions()
     assert d_acts.len() == 1
     assert d_acts[0] is .RefreshDoctor
+
+    // Starting on Overview with doctor_loaded = false, 'd' still queues only RefreshDoctor (never LoadDoctorCached)
+    let fresh = ns.tui.state.TuiState.new(.Some("/workspace/demo-app"), .Overview)
+    assert !fresh.doctor_loaded
+    let _ = ns.tui.update.handle_event(mut fresh, .Key { code: 'd', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert fresh.active_tab == .Doctor
+    assert fresh.doctor_loaded
+    let fresh_acts = fresh.drain_pending_actions()
+    assert fresh_acts.len() == 1
+    assert fresh_acts[0] is .RefreshDoctor
 }
 
 test "ansi log stripping, vlist scroll, follow-tail toggle, and clear logs" {
@@ -639,9 +650,12 @@ test "running-state transitions: StartJob -> live LogEvent -> CancelJob, StartJo
     assert pending_cancel.len() == 1
     assert pending_cancel[0] is .CancelJob
 
-    // 2. StartJob -> CommandFinished -> idle with exit code
-    let _ = ns.tui.update.update(mut state, .StartJob { command_id: "build|android" })
+    // 2. CommandStarted shares the same transition as StartJob -> CommandFinished -> idle with exit code
+    state.toast = .Some("Old toast")
+    let _ = ns.tui.update.update(mut state, .CommandStarted { command_id: "build|android" })
     assert state.running
+    assert state.active_command == .Some("build|android")
+    assert state.toast is .None
     let _ = ns.tui.update.update(mut state, .CommandFinished { command_id: "build|android", exit_code: 0u8, summary: "APK ready" })
     assert !state.running
     assert state.active_command is .None
@@ -652,96 +666,6 @@ test "running-state transitions: StartJob -> live LogEvent -> CancelJob, StartJo
     let ctrl_c_idle = ns.tui.update.handle_event(mut state, .Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
     assert ctrl_c_idle is .Quit
     assert state.user_quit
-}
-
-test "build_cli_subcommand_args prepends global flags before subcommand and before -- passthrough" {
-    let args1 = ns.tui.app.build_cli_subcommand_args("build|android", ["--release"], .Some("/work/app"))
-    assert args1 == ["--no-local-cli", "--no-tui", "--no-color", "--path", "/work/app", "build", "android", "--release"]
-
-    let args2 = ns.tui.app.build_cli_subcommand_args("device|log", ["--device", "emu-5554"], .None)
-    assert args2 == ["--no-local-cli", "--no-tui", "--no-color", "device", "log", "--device", "emu-5554"]
-
-    let args3 = ns.tui.app.build_cli_subcommand_args("run|*all", [], .Some("/work/app"))
-    assert args3 == ["--no-local-cli", "--no-tui", "--no-color", "--path", "/work/app", "run", "all"]
-
-    // Regression: global flags (--path, --no-hooks, etc.) must precede subcommand AND `--` passthrough
-    let args_dd = ns.tui.app.build_cli_args_with_globals(
-        ["--no-hooks"],
-        "build|android",
-        ["--release", "--", "--gradle-arg", "--path", "/ignored"],
-        .Some("/work/app"),
-    )
-    assert args_dd == [
-        "--no-local-cli",
-        "--no-tui",
-        "--no-color",
-        "--no-hooks",
-        "--path",
-        "/work/app",
-        "build",
-        "android",
-        "--release",
-        "--",
-        "--gradle-arg",
-        "--path",
-        "/ignored",
-    ]
-
-    // Async refresh argv also prepends global flags (--json, --profile-dir, --path) before subcommand
-    let dev_args = ns.tui.app.build_refresh_cli_args(.Devices, .Some("/work/app"), .Some("/prof"))
-    assert dev_args == [
-        "--no-local-cli",
-        "--no-tui",
-        "--no-color",
-        "--json",
-        "--profile-dir",
-        "/prof",
-        "--path",
-        "/work/app",
-        "device",
-        "list",
-        "--available-devices",
-    ]
-    let doc_args = ns.tui.app.build_refresh_cli_args(.Doctor { bypass_cache: true }, .Some("/work/app"), .None)
-    assert doc_args == [
-        "--no-local-cli",
-        "--no-tui",
-        "--no-color",
-        "--json",
-        "--path",
-        "/work/app",
-        "doctor",
-        "all",
-        "--force",
-    ]
-}
-
-test "flush_stream_bytes_to_state bounds partial lines without newline at MAX_STREAM_LINE_BYTES and preserves UTF-8" {
-    let state = ns.tui.state.TuiState.new(.None, .Runner)
-    let _ = ns.tui.update.update(mut state, .ClearLogs)
-
-    // 4095 'a' bytes + 2-byte UTF-8 'é' straddling the 4096-byte cap + 4100 'b' bytes, NO newline
-    let buf = std.bytes.Bytes.new()
-    for _ in 0..4095u64 {
-        buf.push_byte('a')
-    }
-    buf.push_str("é")
-    for _ in 0..4100u64 {
-        buf.push_byte('b')
-    }
-
-    let pushed = ns.tui.app.flush_stream_bytes_to_state(mut buf, mut state, "stream", .Info, false)
-    assert pushed == 2
-    assert state.logs.len() == 2
-    assert state.logs[0].text.len() == 4095
-    assert state.logs[1].text.starts_with("é")
-    assert state.logs[1].text.len() <= ns.tui.app.MAX_STREAM_LINE_BYTES
-    assert buf.len() < ns.tui.app.MAX_STREAM_LINE_BYTES
-
-    let tail_pushed = ns.tui.app.flush_stream_bytes_to_state(mut buf, mut state, "stream", .Info, true)
-    assert tail_pushed == 1
-    assert buf.len() == 0
-    assert state.logs.len() == 3
 }
 
 test "Unicode palette cursor movement, character-boundary slicing, and cursor_col rendering" {
@@ -815,121 +739,4 @@ test "output drawer dynamically scales past 10 lines on tall terminals and scrol
     assert !state.follow_tail
     let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
     assert app.contains("drawer-entry-0")
-}
-
-test "async refresh JSON decoding, non-blocking refresh abort, and Quit cancels active job" {
-    // 1. Decode Devices JSON envelope matching `ns device --json` output schema
-    let state = sample_state()
-    let dev_json = "{\"ok\":true,\"command\":\"device|*list\",\"data\":${std.json.encode(state.devices)}}"
-    let .Ok(devs) = ns.tui.app.parse_devices_refresh_json(dev_json) else {
-        assert false
-        return
-    }
-    assert devs == state.devices
-
-    // 2. Decode Doctor JSON envelope even when ok=false (failed checks still carry full DoctorReport)
-    let doc_json = "{\"ok\":false,\"command\":\"doctor|*all\",\"data\":{\"host_os\":\"Windows\",\"cli_version\":\"9.0.0\",\"checks\":[{\"id\":\"adb\",\"category\":\"Android\",\"title\":\"ADB\",\"status\":\"Fail\",\"detail\":\"missing\"}],\"cached\":false}}"
-    let .Ok(rep) = ns.tui.app.parse_doctor_refresh_json(doc_json) else {
-        assert false
-        return
-    }
-    assert rep.checks.len() == 1
-    assert rep.checks[0].status == .Fail
-
-    // 3. Quitting while a command is running clears running state and queues CancelJob
-    let _ = ns.tui.update.update(mut state, .StartJob { command_id: "device|log" })
-    assert state.running
-    let quit_act = ns.tui.update.handle_event(mut state, .Key { code: 'q', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
-    assert quit_act is .Quit
-    assert state.user_quit
-    assert !state.running
-    assert state.active_command is .None
-    let quit_pending = state.drain_pending_actions()
-    assert quit_pending.len() == 1
-    assert quit_pending[0] is .CancelJob
-
-    // 4. Non-blocking async refresh job poll + SIGTERM/abort cleanup
-    provide { std.sys.SystemProcess } {
-        let sleep_cmd = if std.os.target() is .Windows {
-            let c = std.sys.command("ping")
-            std.sys.arg(mut c, "-n")
-            std.sys.arg(mut c, "30")
-            std.sys.arg(mut c, "127.0.0.1")
-            c
-        } else {
-            let c = std.sys.command("sleep")
-            std.sys.arg(mut c, "30")
-            c
-        }
-        let .Ok(rjob) = try ns.tui.app.spawn_async_refresh_job(sleep_cmd, .Devices, .Some("Devices refreshed")) else {
-            assert false
-            return
-        }
-        let rpoll = ns.tui.app.poll_async_refresh_job(mut rjob, 2_000_000u64)
-        assert rpoll.exited.is_none()
-        ns.tui.app.abort_async_refresh_job(move rjob)
-    }
-}
-
-test "native spawn_io live streaming flushes ANSI-stripped lines and abort_live_job cancels cleanly" {
-    provide { std.sys.SystemProcess } {
-        let state = ns.tui.state.TuiState.new(.None, .Runner)
-        let _ = ns.tui.update.update(mut state, .ClearLogs)
-
-        // 1. Live streaming echo on real OS pipes
-        let echo_cmd = if std.os.target() is .Windows {
-            let c = std.sys.command("cmd")
-            std.sys.arg(mut c, "/c")
-            std.sys.arg(mut c, "echo tui-stream-ok")
-            c
-        } else {
-            let c = std.sys.command("sh")
-            std.sys.arg(mut c, "-c")
-            std.sys.arg(mut c, "echo tui-stream-ok")
-            c
-        }
-        let .Ok(job) = try ns.tui.app.spawn_live_command_job(echo_cmd, "test|echo", "echo", 0u64) else {
-            assert false
-            return
-        }
-        let exit_code: Option<u8> = .None
-        let ticks: u64 = 0
-        while exit_code.is_none() && ticks < 200 {
-            let poll = ns.tui.app.poll_live_job(mut job, mut state, 10_000_000u64)
-            if poll.exited is .Some(code) {
-                exit_code = .Some(code)
-                break
-            }
-            ticks += 1
-        }
-        let final_code = ns.tui.app.finish_live_job(move job, mut state, exit_code)
-        assert final_code == 0u8
-        let saw_stream_ok = false
-        for entry in state.logs {
-            if entry.text.contains("tui-stream-ok") {
-                saw_stream_ok = true
-            }
-        }
-        assert saw_stream_ok
-
-        // 2. Live cancellation via abort_live_job terminates a long-running child immediately
-        let sleep_cmd = if std.os.target() is .Windows {
-            let c = std.sys.command("ping")
-            std.sys.arg(mut c, "-n")
-            std.sys.arg(mut c, "30")
-            std.sys.arg(mut c, "127.0.0.1")
-            c
-        } else {
-            let c = std.sys.command("sleep")
-            std.sys.arg(mut c, "30")
-            c
-        }
-        let .Ok(long_job) = try ns.tui.app.spawn_live_command_job(sleep_cmd, "test|sleep", "sleep", 0u64) else {
-            assert false
-            return
-        }
-        let first_poll = ns.tui.app.poll_live_job(mut long_job, mut state, 2_000_000u64)
-        assert first_poll.exited.is_none()
-        ns.tui.app.abort_live_job(move long_job)
-    }
 }

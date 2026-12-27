@@ -1,0 +1,354 @@
+namespace ns.tui.tests
+
+test "TuiLaunchOptions forwards --no-hooks, --profile-dir, and --config to subprocesses and fallback sync requests" {
+    let opts = ns.tui.app.TuiLaunchOptions {
+        project_dir: .Some("/work/app"),
+        profile_dir: .Some("/custom/profile"),
+        config_name: .Some("nativescript.staging.config.ts"),
+        no_hooks: true,
+        initial_tab: .Devices,
+    }
+    let state = ns.tui.app.init_tui_state(opts)
+    assert state.active_tab == .Devices
+    assert state.project_dir == .Some("/work/app")
+    assert state.profile_dir == .Some("/custom/profile")
+    assert state.config_name == .Some("nativescript.staging.config.ts")
+    assert state.no_hooks
+
+    // Subprocess argv forwards --no-hooks, --profile-dir, --config, and --path before subcommand and `--` passthrough
+    let sub_args = ns.tui.app.build_cli_subcommand_args_for_state(
+        state,
+        "build|android",
+        ["--release", "--", "--gradle-arg", "--path", "/ignored"],
+    )
+    assert sub_args == [
+        "--no-local-cli",
+        "--no-tui",
+        "--no-color",
+        "--no-hooks",
+        "--profile-dir",
+        "/custom/profile",
+        "--config",
+        "nativescript.staging.config.ts",
+        "--path",
+        "/work/app",
+        "build",
+        "android",
+        "--release",
+        "--",
+        "--gradle-arg",
+        "--path",
+        "/ignored",
+    ]
+
+    // Fallback in-process CommandRequest preserves all global launch flags
+    let req = ns.tui.app.build_fallback_command_request(state, "build|android", ["--release"])
+    assert req.command_id == "build|android"
+    assert req.args == ["--release"]
+    assert req.global.project_path == .Some("/work/app")
+    assert req.global.profile_dir == .Some("/custom/profile")
+    assert req.global.config_name == .Some("nativescript.staging.config.ts")
+    assert req.global.no_hooks
+    assert req.global.no_local_cli
+    assert req.global.no_tui
+
+    // When no_hooks is false and optional globals are absent, only baseline flags are emitted
+    let plain_args = ns.tui.app.build_cli_subcommand_args("device|log", ["--device", "emu-5554"], .None, .None, .None, false)
+    assert plain_args == ["--no-local-cli", "--no-tui", "--no-color", "device", "log", "--device", "emu-5554"]
+
+    let run_args = ns.tui.app.build_cli_subcommand_args("run|*all", [], .Some("/work/app"), .None, .None, false)
+    assert run_args == ["--no-local-cli", "--no-tui", "--no-color", "--path", "/work/app", "run", "all"]
+}
+
+test "build_refresh_cli_args always passes --no-hooks plus --profile-dir and --config for Devices and Doctor" {
+    let dev_args = ns.tui.app.build_refresh_cli_args(
+        .Devices,
+        .Some("/work/app"),
+        .Some("/prof"),
+        .Some("nativescript.alt.config.ts"),
+    )
+    assert dev_args == [
+        "--no-local-cli",
+        "--no-tui",
+        "--no-color",
+        "--json",
+        "--no-hooks",
+        "--profile-dir",
+        "/prof",
+        "--config",
+        "nativescript.alt.config.ts",
+        "--path",
+        "/work/app",
+        "device",
+        "list",
+        "--available-devices",
+    ]
+
+    let doc_force_args = ns.tui.app.build_refresh_cli_args(
+        .Doctor { bypass_cache: true },
+        .Some("/work/app"),
+        .None,
+        .Some("nativescript.ci.config.ts"),
+    )
+    assert doc_force_args == [
+        "--no-local-cli",
+        "--no-tui",
+        "--no-color",
+        "--json",
+        "--no-hooks",
+        "--config",
+        "nativescript.ci.config.ts",
+        "--path",
+        "/work/app",
+        "doctor",
+        "all",
+        "--force",
+    ]
+
+    let doc_cached_args = ns.tui.app.build_refresh_cli_args(
+        .Doctor { bypass_cache: false },
+        .None,
+        .None,
+        .None,
+    )
+    assert doc_cached_args == [
+        "--no-local-cli",
+        "--no-tui",
+        "--no-color",
+        "--json",
+        "--no-hooks",
+        "doctor",
+        "all",
+    ]
+}
+
+test "flush_stream_bytes_to_state bounds partial lines without newline at MAX_STREAM_LINE_BYTES and preserves UTF-8" {
+    let state = ns.tui.state.TuiState.new(.None, .Runner)
+    let _ = ns.tui.update.update(mut state, .ClearLogs)
+
+    // 4095 'a' bytes + 2-byte UTF-8 'é' straddling the 4096-byte cap + 4100 'b' bytes, NO newline
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..4095u64 {
+        buf.push_byte('a')
+    }
+    buf.push_str("é")
+    for _ in 0..4100u64 {
+        buf.push_byte('b')
+    }
+
+    let pushed = ns.tui.app.flush_stream_bytes_to_state(mut buf, mut state, "stream", .Info, false)
+    assert pushed == 2
+    assert state.logs.len() == 2
+    assert state.logs[0].text.len() == 4095
+    assert state.logs[1].text.starts_with("é")
+    assert state.logs[1].text.len() <= ns.tui.app.MAX_STREAM_LINE_BYTES
+    assert buf.len() < ns.tui.app.MAX_STREAM_LINE_BYTES
+
+    let tail_pushed = ns.tui.app.flush_stream_bytes_to_state(mut buf, mut state, "stream", .Info, true)
+    assert tail_pushed == 1
+    assert buf.len() == 0
+    assert state.logs.len() == 3
+}
+
+test "parse_refresh_envelope decodes Devices/Doctor payloads and Doctor toast completion preserves unrelated toasts" {
+    let sample_devs: Vec<ns.core.ports.DeviceInfo> = [
+        ns.core.ports.DeviceInfo {
+            id: "emulator-5554",
+            name: "Pixel_8_API_35",
+            platform: .Android,
+            os_version: "15",
+            is_emulator: true,
+            state: .EmulatorRunning,
+        },
+    ]
+    let dev_json = "{\"ok\":true,\"command\":\"device|*list\",\"data\":${std.json.encode(sample_devs)}}"
+    let .Ok(devs) = ns.tui.app.parse_refresh_envelope<Vec<ns.core.ports.DeviceInfo>>(dev_json, "device") else {
+        assert false
+        return
+    }
+    assert devs == sample_devs
+
+    // Decode Doctor JSON envelope even when ok=false (failed checks still carry full DoctorReport)
+    let doc_json = "{\"ok\":false,\"command\":\"doctor|*all\",\"data\":{\"host_os\":\"Windows\",\"cli_version\":\"9.0.0\",\"checks\":[{\"id\":\"adb\",\"category\":\"Android\",\"title\":\"ADB\",\"status\":\"Fail\",\"detail\":\"missing\"}],\"cached\":false}}"
+    let .Ok(rep) = ns.tui.app.parse_refresh_envelope<ns.core.ports.DoctorReport>(doc_json, "doctor") else {
+        assert false
+        return
+    }
+    assert rep.checks.len() == 1
+    assert rep.checks[0].status == .Fail
+
+    // Structured error envelope surfaces error.message
+    let err_obj = ns.core.error.CliError.new(.ToolMissing, "NS_TOOL_MISSING", "adb missing")
+    let err_json = "{\"ok\":false,\"error\":${std.json.encode(err_obj)}}"
+    let .Err(err_msg) = ns.tui.app.parse_refresh_envelope<ns.core.ports.DoctorReport>(err_json, "doctor") else {
+        assert false
+        return
+    }
+    assert err_msg == "adb missing"
+
+    // Malformed JSON returns descriptive decode error
+    let .Err(bad_msg) = ns.tui.app.parse_refresh_envelope<ns.core.ports.DoctorReport>("not-json", "doctor") else {
+        assert false
+        return
+    }
+    assert bad_msg.contains("doctor")
+
+    // Doctor refresh with toast_on_done = None clears only its own loading toast, never unrelated toasts
+    let state = ns.tui.state.TuiState.new(.None, .Doctor)
+    state.toast = .Some(ns.tui.state.TOAST_LOADING_DOCTOR)
+    ns.tui.app.apply_refresh_toast(mut state, .None, ns.tui.state.TOAST_LOADING_DOCTOR)
+    assert state.toast is .None
+
+    state.toast = .Some("Theme: Blue")
+    ns.tui.app.apply_refresh_toast(mut state, .None, ns.tui.state.TOAST_LOADING_DOCTOR)
+    assert state.toast == .Some("Theme: Blue")
+
+    ns.tui.app.apply_refresh_toast(mut state, .Some("Doctor checks updated"), ns.tui.state.TOAST_LOADING_DOCTOR)
+    assert state.toast == .Some("Doctor checks updated")
+
+    // Quitting while a command is running clears running state and queues CancelJob
+    let _ = ns.tui.update.update(mut state, .StartJob { command_id: "device|log" })
+    assert state.running
+    let quit_act = ns.tui.update.handle_event(mut state, .Key { code: 'q', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert quit_act is .Quit
+    assert state.user_quit
+    assert !state.running
+    assert state.active_command is .None
+    let quit_pending = state.drain_pending_actions()
+    assert quit_pending.len() == 1
+    assert quit_pending[0] is .CancelJob
+}
+
+test "refresh stream cap terminates child cleanly instead of pipe-full deadlock" {
+    provide { std.sys.SystemProcess } {
+        let state = ns.tui.state.TuiState.new(.None, .Doctor)
+        let _ = ns.tui.update.update(mut state, .ClearLogs)
+
+        // Child writes far more bytes than the configured cap and would block forever if unread
+        let flood_cmd = if std.os.target() is .Windows {
+            let c = std.sys.command("cmd")
+            std.sys.arg(mut c, "/c")
+            std.sys.arg(mut c, "for /L %i in (1,1,200000) do @echo refresh-overflow-payload-line-%i")
+            c
+        } else {
+            let c = std.sys.command("sh")
+            std.sys.arg(mut c, "-c")
+            std.sys.arg(mut c, "while true; do echo refresh-overflow-payload-line; done")
+            c
+        }
+
+        let .Ok(rjob) = try ns.tui.app.spawn_async_refresh_job(flood_cmd, .Doctor { bypass_cache: false }, .None) else {
+            assert false
+            return
+        }
+        assert rjob.max_output_bytes == ns.tui.app.MAX_REFRESH_OUTPUT_BYTES
+        // Use a small cap to exercise the exact MAX_REFRESH_OUTPUT_BYTES truncation + child-termination path rapidly
+        rjob.max_output_bytes = 256u64
+
+        let exited: Option<u8> = .None
+        let ticks: u64 = 0
+        while exited.is_none() && ticks < 200 {
+            let poll = ns.tui.app.poll_async_refresh_job(mut rjob, 10_000_000u64)
+            if poll.exited is .Some(code) {
+                exited = .Some(code)
+                break
+            }
+            ticks += 1
+        }
+        assert rjob.truncated
+        assert exited.is_some()
+
+        // finish_async_refresh_job terminates/reaps without hanging and logs cap warning
+        ns.tui.app.finish_async_refresh_job(move rjob, mut state)
+        let saw_cap_warn = false
+        for entry in state.logs {
+            if entry.level == .Warn && entry.text.contains("exceeded size cap") {
+                saw_cap_warn = true
+            }
+        }
+        assert saw_cap_warn
+    }
+}
+
+test "native spawn_io live streaming flushes ANSI-stripped lines and process-tree abort cleans up child trees" {
+    provide { std.sys.SystemProcess } {
+        let state = ns.tui.state.TuiState.new(.None, .Runner)
+        let _ = ns.tui.update.update(mut state, .ClearLogs)
+
+        // 1. Live streaming echo on real OS pipes
+        let echo_cmd = if std.os.target() is .Windows {
+            let c = std.sys.command("cmd")
+            std.sys.arg(mut c, "/c")
+            std.sys.arg(mut c, "echo tui-stream-ok")
+            c
+        } else {
+            let c = std.sys.command("sh")
+            std.sys.arg(mut c, "-c")
+            std.sys.arg(mut c, "echo tui-stream-ok")
+            c
+        }
+        let .Ok(job) = try ns.tui.app.spawn_live_command_job(echo_cmd, "test|echo", "echo", 0u64) else {
+            assert false
+            return
+        }
+        let exit_code: Option<u8> = .None
+        let ticks: u64 = 0
+        while exit_code.is_none() && ticks < 200 {
+            let poll = ns.tui.app.poll_live_job(mut job, mut state, 10_000_000u64)
+            if poll.exited is .Some(code) {
+                exit_code = .Some(code)
+                break
+            }
+            ticks += 1
+        }
+        let final_code = ns.tui.app.finish_live_job(move job, mut state, exit_code)
+        assert final_code == 0u8
+        let saw_stream_ok = false
+        for entry in state.logs {
+            if entry.text.contains("tui-stream-ok") {
+                saw_stream_ok = true
+            }
+        }
+        assert saw_stream_ok
+
+        // 2. Process-tree cancellation via abort_live_job terminates parent + grandchild tree cleanly
+        let tree_cmd = if std.os.target() is .Windows {
+            let c = std.sys.command("cmd")
+            std.sys.arg(mut c, "/c")
+            std.sys.arg(mut c, "ping -n 30 127.0.0.1")
+            c
+        } else {
+            let c = std.sys.command("sh")
+            std.sys.arg(mut c, "-c")
+            std.sys.arg(mut c, "sleep 30 & wait")
+            c
+        }
+        let .Ok(long_job) = try ns.tui.app.spawn_live_command_job(tree_cmd, "test|sleep", "sleep", 0u64) else {
+            assert false
+            return
+        }
+        let first_poll = ns.tui.app.poll_live_job(mut long_job, mut state, 2_000_000u64)
+        assert first_poll.exited.is_none()
+        ns.tui.app.abort_live_job(move long_job)
+
+        // 3. Non-blocking async refresh job poll + process-tree abort cleanup
+        let sleep_cmd = if std.os.target() is .Windows {
+            let c = std.sys.command("ping")
+            std.sys.arg(mut c, "-n")
+            std.sys.arg(mut c, "30")
+            std.sys.arg(mut c, "127.0.0.1")
+            c
+        } else {
+            let c = std.sys.command("sleep")
+            std.sys.arg(mut c, "30")
+            c
+        }
+        let .Ok(rjob) = try ns.tui.app.spawn_async_refresh_job(sleep_cmd, .Devices, .Some("Devices refreshed")) else {
+            assert false
+            return
+        }
+        let rpoll = ns.tui.app.poll_async_refresh_job(mut rjob, 2_000_000u64)
+        assert rpoll.exited.is_none()
+        ns.tui.app.abort_async_refresh_job(move rjob)
+    }
+}

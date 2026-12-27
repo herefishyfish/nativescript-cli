@@ -1,5 +1,24 @@
 namespace ns.tui.app
 
+/// Launch options propagated from CLI global flags into the interactive TUI session.
+@derive(Eq, Show)
+pub struct TuiLaunchOptions {
+    pub project_dir: Option<str> = .None
+    pub profile_dir: Option<str> = .None
+    pub config_name: Option<str> = .None
+    pub no_hooks: bool = false
+    pub initial_tab: ns.tui.state.TuiTab = .Overview
+}
+
+/// Initializes a `TuiState` populated with all `TuiLaunchOptions`.
+pub fn init_tui_state(opts: TuiLaunchOptions) -> ns.tui.state.TuiState {
+    let state = ns.tui.state.TuiState.new(opts.project_dir, opts.initial_tab)
+    state.profile_dir = opts.profile_dir.clone()
+    state.config_name = opts.config_name.clone()
+    state.no_hooks = opts.no_hooks
+    state
+}
+
 priv fn abort_job_opt(move job_opt: Option<LiveCommandJob>) needs { std.sys.Process } {
     match move job_opt {
         .Some(job) => abort_live_job(move job)
@@ -54,7 +73,7 @@ priv fn load_project_and_related(
     }
 
     if target_dir is .Some(pdir) {
-        match try ns.core.ports.ProjectScanner.inspect_project(pdir, .None) {
+        match try ns.core.ports.ProjectScanner.inspect_project(pdir, state.config_name) {
             .Ok(snap) => {
                 let app_path = snap.config.app_path.clone()
                 let cfg_copy = snap.config.clone()
@@ -120,7 +139,6 @@ priv fn start_async_refresh_or_fallback(
     mut state: ns.tui.state.TuiState,
     kind: RefreshKind,
     toast_on_done: Option<str>,
-    profile_dir: Option<str>,
 ) -> Option<AsyncRefreshJob> needs {
     std.sys.Process,
     ns.core.ports.DeviceBridge,
@@ -128,7 +146,7 @@ priv fn start_async_refresh_or_fallback(
 } {
     match try std.sys.Process.self_path() {
         .Ok(exe_path) if !exe_path.trim().is_empty() => {
-            let cli_args = build_refresh_cli_args(kind, state.project_dir, profile_dir)
+            let cli_args = build_refresh_cli_args(kind, state.project_dir, state.profile_dir, state.config_name)
             let cmd = std.sys.command(exe_path)
             for a in cli_args {
                 std.sys.arg(mut cmd, a)
@@ -144,16 +162,34 @@ priv fn start_async_refresh_or_fallback(
     match kind {
         .Devices => {
             load_devices_snapshot(mut state)
-            if toast_on_done is .Some(msg) {
-                state.toast = .Some(msg.clone())
-            }
+            apply_refresh_toast(mut state, toast_on_done, ns.tui.state.TOAST_LOADING_DEVICES)
         }
         .Doctor { bypass_cache } => {
             load_doctor_snapshot(mut state, bypass_cache)
-            state.toast = toast_on_done.clone()
+            apply_refresh_toast(mut state, toast_on_done, ns.tui.state.TOAST_LOADING_DOCTOR)
         }
     }
     .None
+}
+
+/// Builds an in-process `CommandRequest` for the synchronous fallback path, preserving all TUI global options.
+pub fn build_fallback_command_request(
+    state: ns.tui.state.TuiState,
+    command_id: str,
+    args: Vec<str>,
+) -> ns.core.ports.CommandRequest {
+    ns.core.ports.CommandRequest {
+        command_id: command_id.clone(),
+        args: args.clone(),
+        global: ns.core.model.GlobalOptions {
+            project_path: state.project_dir.clone(),
+            profile_dir: state.profile_dir.clone(),
+            config_name: state.config_name.clone(),
+            no_hooks: state.no_hooks,
+            no_local_cli: true,
+            no_tui: true,
+        },
+    }
 }
 
 priv fn run_command_fallback_sync(
@@ -165,14 +201,7 @@ priv fn run_command_fallback_sync(
     state.drawer_open = true
     state.last_command_name = command_id.clone()
     state.last_elapsed_ms = 0u64
-    let req = ns.core.ports.CommandRequest {
-        command_id: command_id.clone(),
-        args: args.clone(),
-        global: ns.core.model.GlobalOptions {
-            project_path: state.project_dir.clone(),
-            no_tui: true,
-        },
-    }
+    let req = build_fallback_command_request(state, command_id, args)
     let sink_buf = std.sync.Shared.share(progress_buf)
     provide { BufferedProgressSink(move sink_buf) } {
         match try ns.core.ports.CommandExecutor.execute(req) {
@@ -209,7 +238,7 @@ priv fn start_live_or_fallback_command(
 } {
     match try std.sys.Process.self_path() {
         .Ok(exe_path) if !exe_path.trim().is_empty() => {
-            let cli_args = build_cli_subcommand_args(command_id, args, state.project_dir)
+            let cli_args = build_cli_subcommand_args_for_state(state, command_id, args)
             let cmd = std.sys.command(exe_path)
             for a in cli_args {
                 std.sys.arg(mut cmd, a)
@@ -275,12 +304,11 @@ priv fn sync_theme_to_runtime(mut rt: tui.Runtime<ns.tui.state.TuiMsg>, mut stat
     rt.set_theme(active_theme)
 }
 
-/// Runs the interactive NativeScript Elm TUI over `ns.core.ports.*` services.
+/// Runs the interactive NativeScript Elm TUI with explicit launch options over `ns.core.ports.*` services.
 /// Holds a single persistent `terminal.Host` loop with 50ms non-blocking ticks so subprocess commands
 /// and background device/doctor refreshes never freeze the UI, with clean child termination on cancel/exit.
-pub fn run_tui(
-    project_dir: Option<str>,
-    initial_tab: ns.tui.state.TuiTab,
+pub fn run_tui_with_options(
+    opts: TuiLaunchOptions,
 ) -> u8 needs {
     std.sys.Env,
     std.sys.Process,
@@ -295,12 +323,14 @@ pub fn run_tui(
     ns.core.ports.DoctorService,
     ns.core.ports.CommandExecutor,
 } {
-    let state = ns.tui.state.TuiState.new(project_dir, initial_tab)
+    let state = init_tui_state(opts)
     load_tui_prefs_into_state(mut state)
-    let profile_dir = (try ns.core.ports.SettingsStore.profile_dir()).ok()
+    if state.profile_dir.is_none() {
+        state.profile_dir = (try ns.core.ports.SettingsStore.profile_dir()).ok()
+    }
     // Load fast local project metadata for frame 1; defer slow external `devices` and `doctor` probes
     // until those tabs are visited or the user triggers Refresh (`r`).
-    load_project_and_related(mut state, project_dir)
+    load_project_and_related(mut state, state.project_dir.clone())
 
     let caps = terminal.caps_from_env()
     let cfg = tui.RunConfig {
@@ -330,12 +360,7 @@ pub fn run_tui(
     if ws.ws_col > 0 && ws.ws_row > 0 {
         rt.resize(ws.ws_col, ws.ws_row)
         rt.note_host_size(ws)
-        let vp = if ws.ws_row > 10 { (ws.ws_row - 10).to_i64() } else { 4i64 }
-        state.log_viewport_h = vp
-        state.drawer_viewport_h = ns.tui.state.compute_drawer_viewport_h(ws.ws_row.to_u32())
-        if state.follow_tail {
-            state.log_vlist.set_follow_tail(true, state.active_log_viewport_h())
-        }
+        state.update_viewport_for_rows(ws.ws_row.to_u32())
     }
 
     let scratch: [u8; 4096] = [0; 4096]
@@ -379,14 +404,12 @@ pub fn run_tui(
                             mut state,
                             .Devices,
                             .Some("Workspace refreshed"),
-                            profile_dir,
                         )
                         abort_refresh_job_opt(std.mem.replace(mut devices_refresh, move dev_job))
                         let doc_job = start_async_refresh_or_fallback(
                             mut state,
                             .Doctor { bypass_cache: false },
                             .Some("Workspace refreshed"),
-                            profile_dir,
                         )
                         abort_refresh_job_opt(std.mem.replace(mut doctor_refresh, move doc_job))
                         rt.mark_dirty()
@@ -396,7 +419,6 @@ pub fn run_tui(
                             mut state,
                             .Devices,
                             .Some("Devices refreshed"),
-                            profile_dir,
                         )
                         abort_refresh_job_opt(std.mem.replace(mut devices_refresh, move dev_job))
                         rt.mark_dirty()
@@ -406,7 +428,6 @@ pub fn run_tui(
                             mut state,
                             .Doctor { bypass_cache: true },
                             .Some("Doctor checks updated"),
-                            profile_dir,
                         )
                         abort_refresh_job_opt(std.mem.replace(mut doctor_refresh, move doc_job))
                         rt.mark_dirty()
@@ -416,7 +437,6 @@ pub fn run_tui(
                             mut state,
                             .Doctor { bypass_cache: false },
                             .None,
-                            profile_dir,
                         )
                         abort_refresh_job_opt(std.mem.replace(mut doctor_refresh, move doc_job))
                         rt.mark_dirty()
@@ -548,4 +568,28 @@ pub fn run_tui(
     terminal.WakeChannel.close(move wch)
 
     if hc != 0 || status != 0 { 1u8 } else { 0u8 }
+}
+
+/// Backward-compatible TUI entrypoint delegating to `run_tui_with_options`.
+pub fn run_tui(
+    project_dir: Option<str>,
+    initial_tab: ns.tui.state.TuiTab,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Process,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    ns.core.ports.SettingsStore,
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.DeviceBridge,
+    ns.core.ports.HookRunner,
+    ns.core.ports.DoctorService,
+    ns.core.ports.CommandExecutor,
+} {
+    run_tui_with_options(TuiLaunchOptions {
+        project_dir: project_dir.clone(),
+        initial_tab,
+    })
 }

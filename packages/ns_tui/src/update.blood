@@ -1,24 +1,29 @@
 namespace ns.tui.update
 
-priv fn clamp_index(cur: u64, delta: i64, len: u64) -> u64 {
-    if len == 0 { return 0 }
+priv fn clamp_u64_delta(cur: u64, delta: i64, max_val: u64) -> u64 {
     if delta < 0 {
         let back = (0i64 - delta).to_u64()
         if back >= cur { 0 } else { cur - back }
     } else {
         let next = cur + delta.to_u64()
-        if next >= len { len - 1 } else { next }
+        if next > max_val { max_val } else { next }
     }
 }
 
-priv fn clamp_cursor(cur: u64, delta: i64, max_col: u64) -> u64 {
-    if delta < 0 {
-        let back = (0i64 - delta).to_u64()
-        if back >= cur { 0 } else { cur - back }
-    } else {
-        let next = cur + delta.to_u64()
-        if next > max_col { max_col } else { next }
-    }
+priv fn clamp_index(cur: u64, delta: i64, len: u64) -> u64 {
+    if len == 0 { 0 } else { clamp_u64_delta(cur, delta, len - 1) }
+}
+
+priv fn begin_command_state(mut state: ns.tui.state.TuiState, command_id: str, stage: str) {
+    state.drawer_open = true
+    state.running = true
+    state.active_command = .Some(command_id.clone())
+    state.last_command_name = command_id.clone()
+    state.last_elapsed_ms = 0u64
+    state.active_stage = stage.clone()
+    state.progress_permille = 0u16
+    state.last_exit_code = .None
+    state.toast = .None
 }
 
 priv fn is_printable_scalar(code: u32) -> bool {
@@ -124,11 +129,11 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
             }
             if tab == .Devices && !state.devices_loaded {
                 state.devices_loaded = true
-                state.toast = .Some("Loading devices...")
+                state.toast = .Some(ns.tui.state.TOAST_LOADING_DEVICES)
                 state.pending_actions.push(.RefreshDevices)
             } else if tab == .Doctor && !state.doctor_loaded {
                 state.doctor_loaded = true
-                state.toast = .Some("Loading doctor diagnostics...")
+                state.toast = .Some(ns.tui.state.TOAST_LOADING_DOCTOR)
                 state.pending_actions.push(.LoadDoctorCached)
             }
             .Redraw
@@ -163,7 +168,7 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
         }
         .PaletteCursorMove(delta) => {
             let max_col = ns.tui.state.unicode_char_count(state.palette_query)
-            state.palette_cursor = clamp_cursor(state.palette_cursor, delta, max_col)
+            state.palette_cursor = clamp_u64_delta(state.palette_cursor, delta, max_col)
             .Redraw
         }
         .PaletteCursorHome => {
@@ -238,15 +243,7 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
         }
         .RunCommand { command_id, args } => {
             let effective_args = enrich_command_args(state, command_id, args)
-            state.drawer_open = true
-            state.running = true
-            state.active_command = .Some(command_id.clone())
-            state.last_command_name = command_id.clone()
-            state.last_elapsed_ms = 0u64
-            state.active_stage = "starting"
-            state.progress_permille = 0u16
-            state.last_exit_code = .None
-            state.toast = .None
+            begin_command_state(mut state, command_id, "starting")
             state.push_log("cmd", .Info, "Running `$command_id`...")
             state.pending_actions.push(.RunCommand {
                 command_id: command_id.clone(),
@@ -254,16 +251,8 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
             })
             .Redraw
         }
-        .StartJob { command_id } => {
-            state.drawer_open = true
-            state.running = true
-            state.active_command = .Some(command_id.clone())
-            state.last_command_name = command_id.clone()
-            state.last_elapsed_ms = 0u64
-            state.active_stage = "running"
-            state.progress_permille = 0u16
-            state.last_exit_code = .None
-            state.toast = .None
+        .StartJob { command_id } | .CommandStarted { command_id } => {
+            begin_command_state(mut state, command_id, "running")
             .Redraw
         }
         .CancelJob => {
@@ -284,17 +273,6 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
         }
         .LogEvent(ev) => {
             apply_progress_event(mut state, ev)
-            .Redraw
-        }
-        .CommandStarted { command_id } => {
-            state.drawer_open = true
-            state.running = true
-            state.active_command = .Some(command_id.clone())
-            state.last_command_name = command_id.clone()
-            state.last_elapsed_ms = 0u64
-            state.active_stage = "running"
-            state.progress_permille = 0u16
-            state.last_exit_code = .None
             .Redraw
         }
         .CommandFinished { command_id, exit_code, summary } => {
@@ -375,6 +353,11 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
             state.pending_actions.push(.RefreshDoctor)
             .Redraw
         }
+        .OpenDoctorAndRefresh => {
+            state.doctor_loaded = true
+            let _ = update(mut state, .SwitchTab(.Doctor))
+            update(mut state, .RefreshDoctor)
+        }
         .RefreshPluginsHooks => {
             state.toast = .Some("Refreshing plugins & hooks...")
             state.pending_actions.push(.RefreshPluginsHooks)
@@ -416,12 +399,7 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
 pub fn handle_event(mut state: ns.tui.state.TuiState, ev: terminal.Event, raw: [u8]) -> tui.Action {
     match ev {
         .Resize { rows, .. } => {
-            let vp = if rows > 10 { (rows - 10).to_i64() } else { 4i64 }
-            state.log_viewport_h = vp
-            state.drawer_viewport_h = ns.tui.state.compute_drawer_viewport_h(rows)
-            if state.follow_tail {
-                state.log_vlist.set_follow_tail(true, state.active_log_viewport_h())
-            }
+            state.update_viewport_for_rows(rows)
             .Redraw
         }
         .Paste { span } => {
@@ -572,9 +550,7 @@ pub fn handle_event(mut state: ns.tui.state.TuiState, ev: terminal.Event, raw: [
                         return update(mut state, .RunCommand { command_id: "build|android", args: [] })
                     }
                     if code == 'd' {
-                        state.active_tab = .Doctor
-                        state.doctor_loaded = true
-                        return update(mut state, .RefreshDoctor)
+                        return update(mut state, .OpenDoctorAndRefresh)
                     }
                 }
                 if code == 'f' {
