@@ -44,6 +44,10 @@ priv layer MockSettings(profile: str): ns.core.ports.SettingsStore {
     fn get_proxy() -> Option<ns.core.ports.ProxySettings> fails { ns.core.error.CliError } { .None }
     fn set_proxy(_proxy: ns.core.ports.ProxySettings) fails { ns.core.error.CliError } {}
     fn clear_proxy() fails { ns.core.error.CliError } {}
+    fn get_tui_prefs() -> ns.core.ports.TuiPreferences fails { ns.core.error.CliError } {
+        ns.core.ports.TuiPreferences {}
+    }
+    fn set_tui_prefs(_prefs: ns.core.ports.TuiPreferences) fails { ns.core.error.CliError } {}
 }
 
 priv struct RecordedPkgs {

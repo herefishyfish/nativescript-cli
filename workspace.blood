@@ -7,4 +7,7 @@ Workspace {
         "packages/ns_tui",
         "packages/ns_cli",
     ]
+    grants: [
+        Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true },
+    ]
 }

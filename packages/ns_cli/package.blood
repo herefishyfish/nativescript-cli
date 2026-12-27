@@ -9,7 +9,7 @@ Package {
         Dep { name: "ns_core" },
         Dep { name: "ns_fs", caps: [.Fs, .Env, .Process, .Clock] },
         Dep { name: "ns_infra", caps: [.Fs, .Env, .Process, .Clock, .Stdio] },
-        Dep { name: "ns_platforms", caps: [.Fs, .Env, .Process, .Net, .Clock, .Stdio, .Random] },
+        Dep { name: "ns_platforms", caps: [.Fs, .Env, .Process, .Net, .Clock, .Stdio, .Random], allow_ffi: true },
         Dep { name: "ns_tui", caps: [.Env, .Fs, .Process, .Tty, .Clock, .Stdio], allow_ffi: true },
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },

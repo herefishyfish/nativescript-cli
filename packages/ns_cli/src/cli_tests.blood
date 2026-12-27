@@ -995,7 +995,47 @@ test "cli_debug_android_launches_app_unless_start_and_dispatches_custom_build_an
             _ => assert false
         }
 
-        // 5. Missing platform positional on custom dispatch returns usage error.
+        // 5. End-to-end custom platform `debug`, `open`, `doctor` via router -> find_spec_by_id -> dispatch.
+        match ns.core.command.route_args(reg, ["debug", "windows", "--start", "--debug-port", "40005"], ctx) {
+            .Matched { command_id, remaining_args } => {
+                assert command_id == "debug|custom"
+                let d_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+                    command_id,
+                    args: remaining_args,
+                    global: g.clone(),
+                })?
+                assert d_out.exit_code == 0
+                assert (d_out.data_json ?? "").contains("windows")
+            }
+            _ => assert false
+        }
+        match ns.core.command.route_args(reg, ["open", "windows"], ctx) {
+            .Matched { command_id, remaining_args } => {
+                assert command_id == "open|custom"
+                let o_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+                    command_id,
+                    args: remaining_args,
+                    global: g.clone(),
+                })?
+                assert o_out.exit_code == 0
+                assert o_out.summary.contains("windows")
+            }
+            _ => assert false
+        }
+        match ns.core.command.route_args(reg, ["doctor", "windows", "--json"], ctx) {
+            .Matched { command_id, remaining_args } => {
+                assert command_id == "doctor|custom"
+                let doc_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+                    command_id,
+                    args: remaining_args,
+                    global: g.clone(),
+                })?
+                assert doc_out.summary.contains("NativeScript Doctor")
+            }
+            _ => assert false
+        }
+
+        // 6. Missing platform positional on custom dispatch returns usage error.
         let bad_custom = try ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
             command_id: "build|custom",
             args: [],
@@ -1005,7 +1045,7 @@ test "cli_debug_android_launches_app_unless_start_and_dispatches_custom_build_an
     }
 
     let events = flow.with_mutex { mut s => s.events.clone() }
-    assert events.len() == 12
+    assert events.len() == 13
     assert events[0] == "prepare:android"
     assert events[1] == "build:android:false"
     assert events[2] == "install:dev-1:android"
@@ -1018,6 +1058,7 @@ test "cli_debug_android_launches_app_unless_start_and_dispatches_custom_build_an
     assert events[9] == "build:windows:false"
     assert events[10] == "install:win-dev:windows"
     assert events[11] == "run:win-dev:windows:org.nativescript.demo:false"
+    assert events[12] == "start_debug:dev-1:windows:org.nativescript.demo:40005:false"
 }
 
 test "cli_run_watch_hmr_and_debug_inspector_sourcemap" {

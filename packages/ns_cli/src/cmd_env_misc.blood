@@ -34,6 +34,10 @@ priv fn handle_doctor(
     let filter: Option<ns.core.model.PlatformKind> = match command_id {
         "doctor|android" => .Some(.Android)
         "doctor|ios" => .Some(.Ios)
+        "doctor|custom" => match parsed.positional(0) {
+            .Some(p) if !p.trim().is_empty() => .Some(ns.core.model.PlatformKind.parse(p))
+            _ => fail ns.core.error.usage("Usage: ns doctor <platform> [--json]")
+        }
         _ => .None
     }
     let project_dir = ns.cli.output.optional_project_dir(global)
@@ -595,7 +599,7 @@ pub fn dispatch(
     ns.core.ports.ProcessRunner,
 } fails { ns.core.error.CliError } {
     match command_id {
-        "doctor|*all" | "doctor|android" | "doctor|ios" => handle_doctor(command_id, parsed, global, use_color)?
+        "doctor|*all" | "doctor|android" | "doctor|ios" | "doctor|custom" => handle_doctor(command_id, parsed, global, use_color)?
         "setup|*" => handle_setup()?
         "package-manager|*get" | "package-manager|set" => handle_package_manager(command_id, parsed, global)?
         "proxy|*get" | "proxy|set" | "proxy|clear" => handle_proxy(command_id, parsed)?

@@ -64,6 +64,12 @@ pub struct ProxySettings {
     pub insecure: bool = false
 }
 
+@derive(Eq, Show, std.Json)
+pub struct TuiPreferences {
+    pub theme: str = "noir"
+    pub drawer_open: bool = true
+}
+
 pub service SettingsStore {
     fn profile_dir() -> str fails { ns.core.error.CliError }
     fn get_setting(key: str) -> Option<str> fails { ns.core.error.CliError }
@@ -74,6 +80,8 @@ pub service SettingsStore {
     fn get_proxy() -> Option<ProxySettings> fails { ns.core.error.CliError }
     fn set_proxy(proxy: ProxySettings) fails { ns.core.error.CliError }
     fn clear_proxy() fails { ns.core.error.CliError }
+    fn get_tui_prefs() -> TuiPreferences fails { ns.core.error.CliError }
+    fn set_tui_prefs(prefs: TuiPreferences) fails { ns.core.error.CliError }
 }
 
 // =========================================================================
@@ -730,4 +738,50 @@ pub struct CommandOutcome {
 
 pub service CommandExecutor {
     fn execute(req: CommandRequest) -> CommandOutcome fails { ns.core.error.CliError }
+}
+
+// =========================================================================
+// 15. LiveSync & Debug Proxy Engine Port
+// =========================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct LiveSyncRequest {
+    pub project_dir: str
+    pub platform: ns.core.model.PlatformKind
+    pub device_id: Option<str> = .None
+    pub app_id: str
+    pub hmr: bool = false
+    pub watch: bool = false
+    pub release: bool = false
+    pub debug_port: Option<u16> = .None
+    pub debug_brk: bool = false
+    pub env_vars: Map<str, str> = Map.new()
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LiveSyncSummary {
+    pub synced_files: u64 = 0
+    pub deleted_files: u64 = 0
+    pub restarts: u64 = 0
+    pub debug_url: Option<str> = .None
+}
+
+pub service LiveSyncEngine {
+    fn sync_once(req: LiveSyncRequest) -> LiveSyncSummary fails { ns.core.error.CliError }
+    fn watch_and_sync(req: LiveSyncRequest, max_cycles: Option<u64>) -> LiveSyncSummary fails { ns.core.error.CliError }
+    fn start_debug_proxy(local_port: u16, target_port: u16, app_id: str) -> str fails { ns.core.error.CliError }
+}
+
+pub layer LiveSyncEngine.Stub: LiveSyncEngine {
+    fn sync_once(_req: LiveSyncRequest) -> LiveSyncSummary fails { ns.core.error.CliError } {
+        LiveSyncSummary {}
+    }
+
+    fn watch_and_sync(_req: LiveSyncRequest, _max_cycles: Option<u64>) -> LiveSyncSummary fails { ns.core.error.CliError } {
+        LiveSyncSummary {}
+    }
+
+    fn start_debug_proxy(local_port: u16, _target_port: u16, _app_id: str) -> str fails { ns.core.error.CliError } {
+        "ws://127.0.0.1:$local_port"
+    }
 }

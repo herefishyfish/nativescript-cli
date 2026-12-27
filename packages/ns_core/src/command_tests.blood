@@ -198,3 +198,117 @@ test "route_args_supports_custom_build_and_run_platforms_without_breaking_regist
         _ => assert false
     }
 }
+
+test "route_args_supports_all_six_custom_platform_verbs_and_preserves_builtins" {
+    let reg = default_registry()
+    let non_tty = RouteContext { is_tty: false, no_tui: false }
+
+    assert reg.commands.len() == 110
+    for cid in ["build|custom", "run|custom", "debug|custom", "open|custom", "doctor|custom", "test|custom"] {
+        let sp = find_spec_by_id(reg, cid)
+        assert sp.is_some()
+        if sp is .Some(s) {
+            assert s.hidden
+        }
+    }
+
+    // Custom platform routing for debug, open, doctor, test
+    match route_args(reg, ["debug", "windows", "--debug-brk"], non_tty) {
+        .Matched { command_id, remaining_args } => {
+            assert command_id == "debug|custom"
+            assert remaining_args.len() == 2 && remaining_args[0] == "windows" && remaining_args[1] == "--debug-brk"
+        }
+        _ => assert false
+    }
+    match route_args(reg, ["open", "windows"], non_tty) {
+        .Matched { command_id, remaining_args } => {
+            assert command_id == "open|custom"
+            assert remaining_args.len() == 1 && remaining_args[0] == "windows"
+        }
+        _ => assert false
+    }
+    match route_args(reg, ["doctor", "windows", "--json"], non_tty) {
+        .Matched { command_id, remaining_args } => {
+            assert command_id == "doctor|custom"
+            assert remaining_args.len() == 2 && remaining_args[0] == "windows" && remaining_args[1] == "--json"
+        }
+        _ => assert false
+    }
+    match route_args(reg, ["test", "windows", "--watch"], non_tty) {
+        .Matched { command_id, remaining_args } => {
+            assert command_id == "test|custom"
+            assert remaining_args.len() == 2 && remaining_args[0] == "windows" && remaining_args[1] == "--watch"
+        }
+        _ => assert false
+    }
+
+    // Built-in subcommands & platform words stay untouched
+    match route_args(reg, ["test", "init", "--framework", "vitest"], non_tty) {
+        .Matched { command_id, remaining_args } => {
+            assert command_id == "test|init"
+            assert remaining_args.len() == 2 && remaining_args[0] == "--framework"
+        }
+        _ => assert false
+    }
+    match route_args(reg, ["doctor", "--json"], non_tty) {
+        .Matched { command_id, remaining_args } => {
+            assert command_id == "doctor|*all"
+            assert remaining_args.len() == 1 && remaining_args[0] == "--json"
+        }
+        _ => assert false
+    }
+    match route_args(reg, ["doctor", "android"], non_tty) {
+        .Matched { command_id, remaining_args } => {
+            assert command_id == "doctor|android"
+            assert remaining_args.is_empty()
+        }
+        _ => assert false
+    }
+    match route_args(reg, ["debug", "tvos"], non_tty) {
+        .Unknown { .. } => {}
+        _ => assert false
+    }
+    match route_args(reg, ["open", "tvos"], non_tty) {
+        .Unknown { .. } => {}
+        _ => assert false
+    }
+    match route_args(reg, ["bld"], non_tty) {
+        .Unknown { suggestions, .. } => assert !suggestions.is_empty()
+        _ => assert false
+    }
+}
+
+test "ports_tui_preferences_and_livesync_engine_stub_contracts" {
+    let prefs = ns.core.ports.TuiPreferences {}
+    assert prefs.theme == "noir"
+    assert prefs.drawer_open
+    let encoded_prefs = std.json.encode(prefs)
+    let decoded_prefs = std.json.decode<ns.core.ports.TuiPreferences>(encoded_prefs)?
+    assert decoded_prefs == prefs
+
+    let req = ns.core.ports.LiveSyncRequest {
+        project_dir: "/work/app",
+        platform: .Android,
+        device_id: .Some("emulator-5554"),
+        app_id: "org.nativescript.demo",
+        hmr: true,
+        watch: true,
+        release: false,
+        debug_port: .Some(40000u16),
+        debug_brk: true,
+    }
+    let encoded_req = std.json.encode(req)
+    let decoded_req = std.json.decode<ns.core.ports.LiveSyncRequest>(encoded_req)?
+    assert decoded_req == req
+
+    provide {
+        ns.core.ports.LiveSyncEngine.Stub,
+    } {
+        let s1 = ns.core.ports.LiveSyncEngine.sync_once(req)?
+        assert s1 == ns.core.ports.LiveSyncSummary {}
+        let s2 = ns.core.ports.LiveSyncEngine.watch_and_sync(req, .Some(1u64))?
+        assert s2 == ns.core.ports.LiveSyncSummary {}
+        let url = ns.core.ports.LiveSyncEngine.start_debug_proxy(40000u16, 40001u16, "org.nativescript.demo")?
+        assert url == "ws://127.0.0.1:40000"
+    }
+}

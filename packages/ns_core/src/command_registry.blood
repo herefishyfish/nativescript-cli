@@ -236,6 +236,25 @@ pub fn default_registry() -> CommandRegistry {
     CommandRegistry { commands: cmds }
 }
 
+priv fn custom_spec(
+    id: str,
+    display: str,
+    category: CommandCategory,
+    summary: str,
+    usage: str,
+    requires_project: bool,
+) -> CommandSpec {
+    CommandSpec {
+        id: id.clone(),
+        display: display.clone(),
+        category,
+        summary: summary.clone(),
+        usage: usage.clone(),
+        requires_project,
+        hidden: true,
+    }
+}
+
 pub fn find_spec_by_id(reg: CommandRegistry, command_id: str) -> Option<CommandSpec> {
     for c in reg.commands {
         if c.id == command_id {
@@ -243,8 +262,12 @@ pub fn find_spec_by_id(reg: CommandRegistry, command_id: str) -> Option<CommandS
         }
     }
     match command_id {
-        "build|custom" => .Some(spec("build|custom", "build", [], .BuildRun, "Prepares and builds a custom NativeScript platform.", "ns build <platform> [--release] [--copy-to <path>]", true))
-        "run|custom" => .Some(spec("run|custom", "run", [], .BuildRun, "Builds, deploys, and runs app on a custom platform.", "ns run <platform> [--device <id>] [--release]", true))
+        "build|custom" => .Some(custom_spec("build|custom", "build", .BuildRun, "Prepares and builds a custom NativeScript platform.", "ns build <platform> [--release] [--copy-to <path>]", true))
+        "run|custom" => .Some(custom_spec("run|custom", "run", .BuildRun, "Builds, deploys, and runs app on a custom platform.", "ns run <platform> [--device <id>] [--release]", true))
+        "debug|custom" => .Some(custom_spec("debug|custom", "debug", .DebugTest, "Launches and attaches debugger on a custom platform.", "ns debug <platform> [--debug-brk] [--start] [--device <id>]", true))
+        "open|custom" => .Some(custom_spec("open|custom", "open", .BuildRun, "Opens custom platform native project in its IDE.", "ns open <platform>", true))
+        "doctor|custom" => .Some(custom_spec("doctor|custom", "doctor", .Environment, "Checks local environment for a custom NativeScript platform.", "ns doctor <platform> [--json]", false))
+        "test|custom" => .Some(custom_spec("test|custom", "test", .DebugTest, "Runs unit tests on a custom NativeScript platform.", "ns test <platform> [--watch] [--device <id>]", true))
         _ => .None
     }
 }

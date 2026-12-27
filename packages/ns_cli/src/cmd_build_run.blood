@@ -333,7 +333,11 @@ priv fn handle_run(
             data_json: .Some("{\"runs\":[$joined_json]}"),
         }
     }
-    let platform = platform_from_suffix(command_id)
+    let platform = if command_id == "test|custom" {
+        parse_custom_platform_arg(parsed, "Usage: ns test <platform> [--watch] [--device <id>]")?
+    } else {
+        platform_from_suffix(command_id)
+    }
     run_single_platform(project_dir, platform, parsed, global)?
 }
 
@@ -532,7 +536,11 @@ priv fn handle_test(
             data_json: .Some(std.json.encode(files)),
         }
     }
-    let platform = platform_from_suffix(command_id)
+    let platform = if command_id == "test|custom" {
+        parse_custom_platform_arg(parsed, "Usage: ns test <platform> [--watch] [--device <id>]")?
+    } else {
+        platform_from_suffix(command_id)
+    }
     let watch = parsed.flag_bool("watch", false)
     let snap = ns.core.ports.ProjectScanner.inspect_project(project_dir, global.config_name)?
     let runner = detect_test_runner(project_dir, snap)
@@ -656,11 +664,19 @@ pub fn dispatch(
         "debug|android" | "debug|ios" | "debug|vision" | "debug|visionos" => {
             handle_debug(platform_from_suffix(command_id), parsed, global)?
         }
+        "debug|custom" => {
+            let platform = parse_custom_platform_arg(parsed, "Usage: ns debug <platform> [--debug-brk] [--start] [--device <id>]")?
+            handle_debug(platform, parsed, global)?
+        }
         "open|android" | "open|ios" | "open|vision" | "open|visionos" => {
             handle_open(platform_from_suffix(command_id), global)?
         }
+        "open|custom" => {
+            let platform = parse_custom_platform_arg(parsed, "Usage: ns open <platform>")?
+            handle_open(platform, global)?
+        }
         "preview" | "live" => handle_preview_or_live(command_id, parsed, global)?
-        "test|init" | "test|android" | "test|ios" | "test|vision" | "test|visionos" | "test|tvos" => {
+        "test|init" | "test|android" | "test|ios" | "test|vision" | "test|visionos" | "test|tvos" | "test|custom" => {
             handle_test(command_id, parsed, global)?
         }
         "typings" => handle_typings(parsed, global)?

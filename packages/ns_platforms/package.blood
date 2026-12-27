@@ -3,6 +3,7 @@ Package {
     src: "src"
     caps: [.Fs, .Env, .Process, .Net, .Clock, .Stdio, .Random]
     test_caps: [.Fs, .Env, .Process, .Net, .Clock, .Stdio, .Random]
+    ffi: Ffi {}
     deps: [
         Dep { name: "ns_core" },
         Dep { name: "ns_fs", caps: [.Fs, .Env, .Process, .Clock] },
@@ -10,5 +11,6 @@ Package {
         Dep { name: "semver", source: .Blood },
         Dep { name: "image", source: .Blood },
         Dep { name: "tar", source: .Blood },
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true },
     ]
 }

@@ -46,6 +46,25 @@ priv fn is_version_flag(tok: str) -> bool {
     tok == "--version" || tok == "-v"
 }
 
+priv fn is_builtin_platform_word(word: str) -> bool {
+    match std.text.ascii_lower_str(word) {
+        "android" | "ios" | "vision" | "visionos" | "tvos" => true
+        _ => false
+    }
+}
+
+priv fn custom_platform_command_id(verb: str) -> Option<str> {
+    match verb {
+        "build" => .Some("build|custom")
+        "run" => .Some("run|custom")
+        "debug" => .Some("debug|custom")
+        "open" => .Some("open|custom")
+        "doctor" => .Some("doctor|custom")
+        "test" => .Some("test|custom")
+        _ => .None
+    }
+}
+
 /// Routes raw CLI args (with global flags optionally mixed in) using longest-prefix
 /// hierarchical matching, `*` default subcommands, aliases, help/version flags, TTY auto-TUI,
 /// and Jaro-Winkler fuzzy suggestions.
@@ -117,9 +136,14 @@ pub fn route_args(reg: CommandRegistry, raw_args: Vec<str>, ctx: RouteContext) -
     }
 
     let verb = std.text.ascii_lower_str(front_words[0])
-    if (verb == "build" || verb == "run") && front_words.len() >= 2 && matched_word_count < 2 {
-        matched_id = .Some(if verb == "build" { "build|custom" } else { "run|custom" })
-        matched_word_count = 1
+    if front_words.len() >= 2 && matched_word_count < 2 {
+        let candidate = front_words[1]
+        if !candidate.starts_with("-") && !is_builtin_platform_word(candidate) {
+            if custom_platform_command_id(verb) is .Some(custom_id) {
+                matched_id = .Some(custom_id)
+                matched_word_count = 1
+            }
+        }
     }
 
     match matched_id {

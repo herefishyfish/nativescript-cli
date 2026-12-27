@@ -3,6 +3,7 @@ namespace ns.infra.settings
 priv const USER_SETTINGS_FILE: str = "user-settings.json"
 priv const PACKAGE_MANAGER_FILE: str = "package-manager.json"
 priv const PROXY_SETTINGS_FILE: str = "proxy-settings.json"
+priv const TUI_PREFS_FILE: str = "tui-prefs.json"
 
 @derive(Eq, Show, std.Json)
 priv struct PackageManagerFile {
@@ -180,5 +181,27 @@ pub layer SettingsStoreLive(override_dir: Option<str>): ns.core.ports.SettingsSt
         let dir = resolve_profile_dir(override_dir)?
         let proxy_path = ns.fs.join_path(dir, PROXY_SETTINGS_FILE)
         ns.fs.remove_file_if_exists(proxy_path)?
+    }
+
+    fn get_tui_prefs() -> ns.core.ports.TuiPreferences fails { ns.core.error.CliError } {
+        let dir = resolve_profile_dir(override_dir)?
+        let prefs_path = ns.fs.join_path(dir, TUI_PREFS_FILE)
+        if !ns.fs.path_exists(prefs_path) {
+            return ns.core.ports.TuiPreferences {}
+        }
+        let text = ns.fs.read_text_cli(prefs_path)?
+        try {
+            std.json.decode<ns.core.ports.TuiPreferences>(text)?
+        } catch {
+            std.json.Bad { .. } => fail ns.core.error.json_parse(prefs_path, "invalid tui-prefs.json")
+        }
+    }
+
+    fn set_tui_prefs(prefs: ns.core.ports.TuiPreferences) fails { ns.core.error.CliError } {
+        let dir = resolve_profile_dir(override_dir)?
+        let prefs_path = ns.fs.join_path(dir, TUI_PREFS_FILE)
+        let raw = std.json.encode(prefs)
+        let pretty = std.json.format_pretty(raw) ?? raw
+        ns.fs.write_text_atomic(prefs_path, pretty)?
     }
 }

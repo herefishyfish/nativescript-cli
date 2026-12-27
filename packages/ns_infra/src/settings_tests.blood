@@ -37,6 +37,13 @@ test "SettingsStoreLive honors --profile-dir override and atomically stores sett
 
         ns.core.ports.SettingsStore.clear_proxy()?
         assert ns.core.ports.SettingsStore.get_proxy()? == .None
+
+        // TUI preferences default + atomic round-trip
+        let default_prefs = ns.core.ports.SettingsStore.get_tui_prefs()?
+        assert default_prefs == ns.core.ports.TuiPreferences { theme: "noir", drawer_open: true }
+        let updated_prefs = ns.core.ports.TuiPreferences { theme: "blue", drawer_open: false }
+        ns.core.ports.SettingsStore.set_tui_prefs(updated_prefs)?
+        assert ns.core.ports.SettingsStore.get_tui_prefs()? == updated_prefs
     }
 }
 
