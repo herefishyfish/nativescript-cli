@@ -7,30 +7,26 @@ pub struct PreparsedCli {
     pub no_color: bool = false
 }
 
-priv fn is_passthrough_delegated_cmd(raw_args: Vec<str>) -> bool {
-    let i: u64 = 0
-    while i < raw_args.len() {
-        let tok = raw_args[i]
-        if tok == "--" {
-            return false
-        }
-        if tok.starts_with("-") {
-            let (flag, inline_val) = ns.core.split_eq(tok)
-            let takes_val = match flag {
-                "--log" | "--profile-dir" | "--path" | "-p" | "--config" | "-c" | "--analytics-client" | "--complete" => true
-                _ => false
-            }
-            if takes_val && inline_val.is_none() && i + 1 < raw_args.len() {
-                i += 2
+priv fn is_delegated_cmd_name(tok: str) -> bool {
+    let low = std.text.ascii_lower_str(tok.trim())
+    low == "preview" || low == "live" || low == "generate"
+}
+
+priv fn take_flag_val(
+    raw_args: Vec<str>,
+    idx: u64,
+    inline_val: Option<str>,
+) -> (Option<str>, u64) {
+    match inline_val {
+        .Some(v) => (.Some(v.clone()), idx + 1)
+        .None => {
+            if idx + 1 < raw_args.len() {
+                (.Some(raw_args[idx + 1].clone()), idx + 2)
             } else {
-                i += 1
+                (.None, idx + 1)
             }
-            continue
         }
-        let low = std.text.ascii_lower_str(tok.trim())
-        return low == "preview" || low == "live" || low == "generate"
     }
-    false
 }
 
 pub fn extract_global_options(raw_args: Vec<str>) -> PreparsedCli {
@@ -38,7 +34,8 @@ pub fn extract_global_options(raw_args: Vec<str>) -> PreparsedCli {
     let rem: Vec<str> = []
     let complete_shell: Option<str> = .None
     let no_color = false
-    let preserve_delegated_flags = is_passthrough_delegated_cmd(raw_args)
+    let saw_cmd_word = false
+    let in_delegated_args = false
     let i: u64 = 0
     let passthrough = false
 
@@ -84,59 +81,47 @@ pub fn extract_global_options(raw_args: Vec<str>) -> PreparsedCli {
                 i += 1
             }
             "--log" => {
-                let val: Option<str> = match inline_val {
-                    .Some(v) => .Some(v)
-                    .None => if i + 1 < raw_args.len() { i += 1; .Some(raw_args[i].clone()) } else { .None }
-                }
+                let (val, next_i) = take_flag_val(raw_args, i, inline_val)
                 if val is .Some(lv) {
                     if ns.core.model.LogLevel.parse(lv) is .Some(parsed_lvl) {
                         global.log_level = parsed_lvl
                         if parsed_lvl is .Trace { global.verbose = true }
                     }
                 }
-                i += 1
+                i = next_i
             }
             "--profile-dir" => {
-                let val: Option<str> = match inline_val {
-                    .Some(v) => .Some(v)
-                    .None => if i + 1 < raw_args.len() { i += 1; .Some(raw_args[i].clone()) } else { .None }
-                }
+                let (val, next_i) = take_flag_val(raw_args, i, inline_val)
                 global.profile_dir = val
-                i += 1
+                i = next_i
             }
-            "--path" | "-p" if !preserve_delegated_flags => {
-                let val: Option<str> = match inline_val {
-                    .Some(v) => .Some(v)
-                    .None => if i + 1 < raw_args.len() { i += 1; .Some(raw_args[i].clone()) } else { .None }
-                }
+            "--path" | "-p" if !in_delegated_args => {
+                let (val, next_i) = take_flag_val(raw_args, i, inline_val)
                 global.project_path = val
-                i += 1
+                i = next_i
             }
-            "--config" | "-c" if !preserve_delegated_flags => {
-                let val: Option<str> = match inline_val {
-                    .Some(v) => .Some(v)
-                    .None => if i + 1 < raw_args.len() { i += 1; .Some(raw_args[i].clone()) } else { .None }
-                }
+            "--config" | "-c" if !in_delegated_args => {
+                let (val, next_i) = take_flag_val(raw_args, i, inline_val)
                 global.config_name = val
-                i += 1
+                i = next_i
             }
             "--analytics-client" => {
-                let val: Option<str> = match inline_val {
-                    .Some(v) => .Some(v)
-                    .None => if i + 1 < raw_args.len() { i += 1; .Some(raw_args[i].clone()) } else { .None }
-                }
+                let (val, next_i) = take_flag_val(raw_args, i, inline_val)
                 global.analytics_client = val
-                i += 1
+                i = next_i
             }
             "--complete" => {
-                let val: Option<str> = match inline_val {
-                    .Some(v) => .Some(v)
-                    .None => if i + 1 < raw_args.len() { i += 1; .Some(raw_args[i].clone()) } else { .None }
-                }
+                let (val, next_i) = take_flag_val(raw_args, i, inline_val)
                 complete_shell = val
-                i += 1
+                i = next_i
             }
             _ => {
+                if !saw_cmd_word && !tok.starts_with("-") {
+                    saw_cmd_word = true
+                    if is_delegated_cmd_name(tok) {
+                        in_delegated_args = true
+                    }
+                }
                 rem.push(tok.clone())
                 i += 1
             }
@@ -267,7 +252,7 @@ priv fn has_all_flag(args: Vec<str>) -> bool {
 priv fn execute_and_report(
     req: ns.core.ports.CommandRequest,
     mode: ns.core.model.OutputMode,
-    use_color: bool,
+    stderr_color: bool,
 ) -> u8 needs {
     std.sys.Stdio,
     ns.core.ports.CommandExecutor,
@@ -279,7 +264,7 @@ priv fn execute_and_report(
             outcome.exit_code
         }
         .Err(err) => {
-            ns.cli.output.print_error(err.clone(), mode, use_color)
+            ns.cli.output.print_error(err.clone(), mode, stderr_color)
             err.exit_code
         }
     }
@@ -289,7 +274,7 @@ priv fn dispatch_wired(
     raw_args: Vec<str>,
     pre: PreparsedCli,
     is_tty: bool,
-    use_color: bool,
+    colors: ns.cli.output.ColorPolicy,
 ) -> u8 needs {
     std.sys.Fs,
     std.sys.Env,
@@ -317,7 +302,7 @@ priv fn dispatch_wired(
                 return 0u8
             }
             .Err(err) => {
-                ns.cli.output.print_error(err.clone(), mode, use_color)
+                ns.cli.output.print_error(err.clone(), mode, colors.stderr)
                 return err.exit_code
             }
         }
@@ -332,8 +317,13 @@ priv fn dispatch_wired(
     match route {
         .VersionRequested => {
             if mode is .Json {
-                let data = "{\"version\":${std.json.encode(ns.core.model.CLI_VERSION)},\"compatVersion\":${std.json.encode(ns.core.model.COMPAT_CLI_VERSION)},\"engine\":\"blood\"}"
-                ns.cli.output.write_stdout_line(ns.cli.output.format_json_ok("version", data))
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("version", ns.core.model.CLI_VERSION)
+                w.field_str("compatVersion", ns.core.model.COMPAT_CLI_VERSION)
+                w.field_str("engine", "blood")
+                w.end_object()
+                ns.cli.output.write_stdout_line(ns.cli.output.format_json_ok("version", w.finish()))
             } else {
                 ns.cli.output.write_stdout_line(ns.core.model.CLI_VERSION)
             }
@@ -344,11 +334,14 @@ priv fn dispatch_wired(
                 .Some(cid) => .Command(cid)
                 .None => if has_all_flag(pre.remaining) { .All } else { .Curated }
             }
-            let help_color = use_color && (mode is .Human)
+            let help_color = colors.stdout && (mode is .Human)
             let text = ns.cli.cmd_env_misc.render_help(scope, help_color)
             if mode is .Json {
-                let data = "{\"help\":${std.json.encode(text)}}"
-                ns.cli.output.write_stdout_line(ns.cli.output.format_json_ok("help", data))
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("help", text)
+                w.end_object()
+                ns.cli.output.write_stdout_line(ns.cli.output.format_json_ok("help", w.finish()))
             } else {
                 ns.cli.output.write_stdout_line(text)
             }
@@ -369,7 +362,7 @@ priv fn dispatch_wired(
                 args: remaining_args,
                 global: pre.global.clone(),
             }
-            execute_and_report(req, mode, use_color)
+            execute_and_report(req, mode, colors.stderr)
         }
         .Unknown { attempted, .. } => {
             if maybe_delegate_local_cli(raw_args, pre.global) is .Some(code) {
@@ -382,7 +375,7 @@ priv fn dispatch_wired(
                 args: ext_args,
                 global: pre.global.clone(),
             }
-            execute_and_report(req, mode, use_color)
+            execute_and_report(req, mode, colors.stderr)
         }
     }
 }
@@ -391,7 +384,7 @@ priv fn run_with_live_layers(
     raw_args: Vec<str>,
     pre: PreparsedCli,
     is_tty: bool,
-    use_color: bool,
+    colors: ns.cli.output.ColorPolicy,
 ) -> u8 needs {
     std.sys.Fs,
     std.sys.Env,
@@ -411,7 +404,7 @@ priv fn run_with_live_layers(
     let output_mode = pre.global.output_mode
 
     provide {
-        ns.cli.output.ProgressSink.Cli(output_mode, verbose, use_color),
+        ns.cli.output.ProgressSink.Cli(output_mode, verbose, colors.stderr),
         ns.infra.process.ProcessRunnerLive,
         ns.infra.settings.SettingsStoreLive(profile_override),
         ns.infra.config_loader.ConfigLoaderLive,
@@ -427,9 +420,9 @@ priv fn run_with_live_layers(
         ns.platforms.scaffold.ScaffoldService.Live,
         ns.platforms.appstore.AppStoreService.Live,
         ns.platforms.livesync_engine.LiveSyncEngine.Live,
-        ns.cli.dispatch.CommandExecutor.Styled(use_color),
+        ns.cli.dispatch.CommandExecutor.Styled(colors.stdout),
     } {
-        dispatch_wired(raw_args, pre, is_tty, use_color)
+        dispatch_wired(raw_args, pre, is_tty, colors)
     }
 }
 
@@ -445,7 +438,7 @@ pub fn main() -> u8 needs {
     let raw_args = std.os.args()
     let pre = extract_global_options(raw_args)
     let is_tty = std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(1i32) && !env_flag_set("CI")
-    let use_color = ns.cli.output.detect_use_color(pre.global.output_mode, pre.no_color)
+    let colors = ns.cli.output.detect_color_policy(pre.global.output_mode, pre.no_color)
 
     provide {
         terminal.HostSys,
@@ -453,6 +446,6 @@ pub fn main() -> u8 needs {
         std.os.Libc,
         std.os.ExitCleanup,
     } {
-        run_with_live_layers(raw_args, pre, is_tty, use_color)
+        run_with_live_layers(raw_args, pre, is_tty, colors)
     }
 }

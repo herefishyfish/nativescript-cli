@@ -302,7 +302,7 @@ test "ports_tui_preferences_and_livesync_engine_stub_contracts" {
     assert decoded_req == req
 
     provide {
-        ns.core.ports.LiveSyncEngine.Stub,
+        ns.core.test_stubs.LiveSyncEngine.Stub,
     } {
         let s1 = ns.core.ports.LiveSyncEngine.sync_once(req)?
         assert s1 == ns.core.ports.LiveSyncSummary {}

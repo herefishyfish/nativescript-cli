@@ -771,17 +771,3 @@ pub service LiveSyncEngine {
     fn watch_and_sync(req: LiveSyncRequest, max_cycles: Option<u64>) -> LiveSyncSummary fails { ns.core.error.CliError }
     fn start_debug_proxy(local_port: u16, target_port: u16, app_id: str) -> str fails { ns.core.error.CliError }
 }
-
-pub layer LiveSyncEngine.Stub: LiveSyncEngine {
-    fn sync_once(_req: LiveSyncRequest) -> LiveSyncSummary fails { ns.core.error.CliError } {
-        LiveSyncSummary {}
-    }
-
-    fn watch_and_sync(_req: LiveSyncRequest, _max_cycles: Option<u64>) -> LiveSyncSummary fails { ns.core.error.CliError } {
-        LiveSyncSummary {}
-    }
-
-    fn start_debug_proxy(local_port: u16, _target_port: u16, _app_id: str) -> str fails { ns.core.error.CliError } {
-        "ws://127.0.0.1:$local_port"
-    }
-}

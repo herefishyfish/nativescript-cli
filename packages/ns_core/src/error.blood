@@ -33,6 +33,7 @@ pub struct CliError {
     pub code: str
     pub message: str
     pub hint: Option<str> = .None
+    pub suggestion: Option<str> = .None
     pub exit_code: u8 = 1
 }
 
@@ -44,6 +45,10 @@ pub fn CliError.with_hint(move e: CliError, hint: str) -> CliError {
     CliError { hint: .Some(hint.clone()), ..e }
 }
 
+pub fn CliError.with_suggestion(move e: CliError, suggestion: str) -> CliError {
+    CliError { suggestion: .Some(suggestion.clone()), ..e }
+}
+
 pub fn CliError.with_exit(move e: CliError, exit_code: u8) -> CliError {
     CliError { exit_code, ..e }
 }
@@ -53,8 +58,19 @@ pub fn usage(message: str) -> CliError {
 }
 
 pub fn unknown_command(attempted: str, suggestion: Option<str>) -> CliError {
-    let hint: Option<str> = match suggestion {
-        .Some(s) => .Some("Did you mean `ns $s`? Run `ns --help` for all commands.")
+    let suggested_cmd: Option<str> = match suggestion {
+        .Some(s) if !s.trim().is_empty() => {
+            let trimmed = s.trim()
+            if trimmed.starts_with("ns ") {
+                .Some(trimmed)
+            } else {
+                .Some("ns $trimmed")
+            }
+        }
+        _ => .None
+    }
+    let hint: Option<str> = match suggested_cmd {
+        .Some(cmd) => .Some("Did you mean `$cmd`? Run `ns --help` for all commands.")
         .None => .Some("Run `ns --help` to list available commands.")
     }
     CliError {
@@ -62,6 +78,7 @@ pub fn unknown_command(attempted: str, suggestion: Option<str>) -> CliError {
         code: "NS_UNKNOWN_COMMAND",
         message: "Unknown command: $attempted",
         hint,
+        suggestion: suggested_cmd,
         exit_code: 2,
     }
 }

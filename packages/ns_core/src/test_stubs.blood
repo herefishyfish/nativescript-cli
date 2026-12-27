@@ -1,0 +1,25 @@
+namespace ns.core.test_stubs
+
+/// Deterministic in-memory stub for `ns.core.ports.LiveSyncEngine` used exclusively by tests.
+pub layer LiveSyncEngine.Stub: ns.core.ports.LiveSyncEngine {
+    fn sync_once(
+        _req: ns.core.ports.LiveSyncRequest,
+    ) -> ns.core.ports.LiveSyncSummary fails { ns.core.error.CliError } {
+        ns.core.ports.LiveSyncSummary {}
+    }
+
+    fn watch_and_sync(
+        _req: ns.core.ports.LiveSyncRequest,
+        _max_cycles: Option<u64>,
+    ) -> ns.core.ports.LiveSyncSummary fails { ns.core.error.CliError } {
+        ns.core.ports.LiveSyncSummary {}
+    }
+
+    fn start_debug_proxy(
+        local_port: u16,
+        _target_port: u16,
+        _app_id: str,
+    ) -> str fails { ns.core.error.CliError } {
+        "ws://127.0.0.1:$local_port"
+    }
+}

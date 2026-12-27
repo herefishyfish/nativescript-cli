@@ -1,10 +1,10 @@
 namespace ns.cli.tests
 
-priv fn release_fake(move s: std.sync.Shared<std.sync.Mutex<ns.infra.process.FakeProcessState>>) {
+pub fn release_fake(move s: std.sync.Shared<std.sync.Mutex<ns.infra.process.FakeProcessState>>) {
     std.sync.Shared.release_mutex(move s)
 }
 
-priv fn seed_sample_project(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn seed_sample_project(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("$root/src/fonts")?
     std.sys.Fs.make_dir_all("$root/App_Resources/Android/src/main/java")?
     std.sys.Fs.make_dir_all("$root/App_Resources/iOS/src")?
@@ -65,7 +65,7 @@ export default {
     std.sys.write_text("$root/platforms/android/.nshashes", "{}\n")?
 }
 
-priv fn make_test_fake() -> ns.infra.process.FakeProcessState {
+pub fn make_test_fake() -> ns.infra.process.FakeProcessState {
     let st = ns.infra.process.FakeProcessState.new()
     st.on_which("adb", "adb")
     st.on_which("node", "node")
@@ -121,7 +121,7 @@ test "cli_end_to_end_project_config_info_clean_and_native_add" {
         ns.platforms.doctor.DoctorService.Live,
         ns.platforms.scaffold.ScaffoldService.Live,
         ns.platforms.appstore.AppStoreService.Live,
-        ns.core.ports.LiveSyncEngine.Stub,
+        ns.core.test_stubs.LiveSyncEngine.Stub,
         ns.cli.dispatch.CommandExecutor.Live,
     } {
         seed_sample_project("/work/demo")?
@@ -210,7 +210,7 @@ test "cli_end_to_end_plugins_hooks_devices_settings_doctor_and_help" {
         ns.platforms.doctor.DoctorService.Live,
         ns.platforms.scaffold.ScaffoldService.Live,
         ns.platforms.appstore.AppStoreService.Live,
-        ns.core.ports.LiveSyncEngine.Stub,
+        ns.core.test_stubs.LiveSyncEngine.Stub,
         ns.cli.dispatch.CommandExecutor.Live,
     } {
         seed_sample_project("/work/demo")?
@@ -337,218 +337,6 @@ test "cli_end_to_end_plugins_hooks_devices_settings_doctor_and_help" {
     }
 }
 
-test "cli_regressions_bom_json_and_non_platform_dirs" {
-    let fake = std.sync.Shared.new(std.sync.Mutex.new(make_test_fake()))
-    defer release_fake(move fake)
-
-    provide {
-        std.sys.MemFs(),
-        std.sys.Env.Empty,
-        std.sys.Clock.Fixed,
-        std.sys.Stdio.Capture,
-        std.sys.Process.Test,
-        std.sys.Net.Live,
-        std.sys.Random.Live,
-        ns.core.progress.ProgressSink.Null,
-        ns.infra.process.ProcessRunnerFake(fake),
-        ns.infra.settings.SettingsStoreLive(.Some("/profile")),
-        ns.infra.config_loader.ConfigLoaderLive,
-        ns.infra.package_manager.PackageManagerLive,
-        ns.infra.hooks.HookRunnerLive(false),
-        ns.infra.extensions.ExtensionHostLive,
-        ns.infra.scanner.ProjectScannerLive,
-        ns.platforms.bundler.Bundler.Live,
-        ns.platforms.driver.PlatformDriver.Live,
-        ns.platforms.driver.PlatformDriver.WithHooks,
-        ns.platforms.devices.DeviceBridge.Live,
-        ns.platforms.doctor.DoctorService.Live,
-        ns.platforms.scaffold.ScaffoldService.Live,
-        ns.platforms.appstore.AppStoreService.Live,
-        ns.core.ports.LiveSyncEngine.Stub,
-        ns.cli.dispatch.CommandExecutor.Live,
-    } {
-        seed_sample_project("/work/bom-demo")?
-        // Overwrite package.json with UTF-8 BOM (EF BB BF) as PowerShell 5.1 does
-        let bom_bytes = std.bytes.Bytes.new()
-        bom_bytes.push_byte(239u8)
-        bom_bytes.push_byte(187u8)
-        bom_bytes.push_byte(191u8)
-        bom_bytes.push_str("{\"name\":\"bom-app\",\"version\":\"1.0.0\",\"dependencies\":{\"@nativescript/core\":\"^9.0.0\"}}")
-        std.sys.Fs.write("/work/bom-demo/package.json", std.bytes.Bytes.into_vec(move bom_bytes))?
-
-        // Create staging subdirs under platforms/ that must NOT be reported as platforms
-        std.sys.Fs.make_dir_all("/work/bom-demo/platforms/tempPlugin")?
-        std.sys.Fs.make_dir_all("/work/bom-demo/platforms/compiled")?
-        // Remove .nshashes and leave legacy build.gradle to test prepared detection
-        std.sys.Fs.remove("/work/bom-demo/platforms/android/.nshashes")?
-        std.sys.write_text("/work/bom-demo/platforms/android/build.gradle", "// gradle\n")?
-
-        let g = ns.core.model.GlobalOptions {
-            project_path: .Some("/work/bom-demo"),
-            profile_dir: .Some("/profile"),
-        }
-
-        let info_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "info",
-            global: g.clone(),
-        })?
-        assert info_out.exit_code == 0
-        assert info_out.summary.contains("bom-app")
-        assert !info_out.summary.contains("tempplugin")
-        assert !info_out.summary.contains("compiled")
-
-        let plat_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "platform|*list",
-            global: g.clone(),
-        })?
-        assert plat_out.exit_code == 0
-        assert plat_out.summary.contains("android")
-        assert plat_out.summary.contains("prepared")
-        assert !plat_out.summary.contains("not prepared")
-        assert !plat_out.summary.contains("tempplugin")
-        assert !plat_out.summary.contains("compiled")
-    }
-}
-
-test "cli_regressions_proxy_redaction_create_nesting_complete_hooks_verify_and_ext_args" {
-    let fake = std.sync.Shared.new(std.sync.Mutex.new(make_test_fake()))
-    defer release_fake(move fake)
-
-    // 1. Strict --complete validation returns exit code 2
-    match try ns.cli.parse_complete_shell_strict("invalid-shell") {
-        .Ok(_) => assert false
-        .Err(err) => assert err.exit_code == 2u8
-    }
-    assert ns.cli.parse_complete_shell_strict("bash")? == .Bash
-
-    // 2. Delegated commands (preview/live/generate) preserve -p and -c flags
-    let pre_live = ns.cli.extract_global_options(["live", "-p", "3000", "-c", "custom.json"])
-    assert pre_live.global.project_path == .None
-    assert pre_live.global.config_name == .None
-    assert pre_live.remaining.len() == 5
-
-    let pre_info = ns.cli.extract_global_options(["info", "-p", "/work/demo", "-c", "alt.ts"])
-    assert pre_info.global.project_path == .Some("/work/demo")
-    assert pre_info.global.config_name == .Some("alt.ts")
-    assert pre_info.remaining.len() == 1
-
-    // 3. Extension arg stripping does NOT leak command words into extension args
-    let stripped = ns.cli.strip_leading_command_words(["deploy", "cloud", "--prod", "--fast"], "deploy cloud")
-    assert stripped.len() == 2
-    assert stripped[0] == "--prod"
-    assert stripped[1] == "--fast"
-
-    provide {
-        std.sys.MemFs(),
-        std.sys.Env.Empty,
-        std.sys.Clock.Fixed,
-        std.sys.Stdio.Capture,
-        std.sys.Process.Test,
-        std.sys.Net.Live,
-        std.sys.Random.Live,
-        ns.core.progress.ProgressSink.Null,
-        ns.infra.process.ProcessRunnerFake(fake),
-        ns.infra.settings.SettingsStoreLive(.Some("/profile-sec")),
-        ns.infra.config_loader.ConfigLoaderLive,
-        ns.infra.package_manager.PackageManagerLive,
-        ns.infra.hooks.HookRunnerLive(false),
-        ns.infra.extensions.ExtensionHostLive,
-        ns.infra.scanner.ProjectScannerLive,
-        ns.platforms.bundler.Bundler.Live,
-        ns.platforms.driver.PlatformDriver.Live,
-        ns.platforms.driver.PlatformDriver.WithHooks,
-        ns.platforms.devices.DeviceBridge.Live,
-        ns.platforms.doctor.DoctorService.Live,
-        ns.platforms.scaffold.ScaffoldService.Live,
-        ns.platforms.appstore.AppStoreService.Live,
-        ns.core.ports.LiveSyncEngine.Stub,
-        ns.cli.dispatch.CommandExecutor.Live,
-    } {
-        seed_sample_project("/work/sec-demo")?
-        let g = ns.core.model.GlobalOptions {
-            project_path: .Some("/work/sec-demo"),
-            profile_dir: .Some("/profile-sec"),
-            output_mode: .Json,
-        }
-
-        // 4. Proxy set/get redacts plaintext password from JSON stdout
-        let pset = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "proxy|set",
-            args: ["http://proxy.corp:8080", "alice", "SUPER_SECRET_PW"],
-            global: g.clone(),
-        })?
-        assert pset.exit_code == 0
-        let pset_json = pset.data_json ?? ""
-        assert !pset_json.contains("SUPER_SECRET_PW")
-        assert pset_json.contains("\"password_set\":true")
-
-        let pget = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "proxy|*get",
-            global: g.clone(),
-        })?
-        let pget_json = pget.data_json ?? ""
-        assert !pget_json.contains("SUPER_SECRET_PW")
-        assert pget_json.contains("\"password_set\":true")
-
-        // 5. `ns create` does NOT double-nest /ws/myapp/myapp
-        std.sys.Fs.make_dir_all("/ws")?
-        let create_g = ns.core.model.GlobalOptions {
-            project_path: .Some("/ws"),
-            profile_dir: .Some("/profile-sec"),
-        }
-        let created_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "create",
-            args: ["myapp", "--ignore-scripts", "--no-git"],
-            global: create_g.clone(),
-        })?
-        assert created_out.exit_code == 0
-        assert std.sys.Fs.exists("/ws/myapp/package.json")?
-        assert !std.sys.Fs.exists("/ws/myapp/myapp")?
-
-        // 6. `ns plugin create` does NOT double-nest /ws/myplug/myplug
-        let plug_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "plugin|create",
-            args: ["myplug"],
-            global: create_g,
-        })?
-        assert plug_out.exit_code == 0
-        assert std.sys.Fs.exists("/ws/myplug/package.json")?
-        assert !std.sys.Fs.exists("/ws/myplug/myplug")?
-
-        // 7. `hooks|verify` failure includes failing file paths in BOTH summary and data_json
-        let _ = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "hooks|lock",
-            global: g.clone(),
-        })?
-        std.sys.write_text("/work/sec-demo/hooks/before-prepare/10-check.js", "module.exports = function() { /* tampered */ };\n")?
-        let hver = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "hooks|verify",
-            global: g.clone(),
-        })?
-        assert hver.exit_code == 1u8
-        assert hver.summary.contains("10-check.js")
-        let hver_json = hver.data_json ?? ""
-        assert hver_json.contains("10-check.js")
-        assert hver_json.contains("\"mismatched\"")
-
-        // 8. `update --dry-run` says "Would update" (never "Updated")
-        let upd = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "update",
-            args: ["--dry-run"],
-            global: g.clone(),
-        })?
-        assert upd.summary.contains("Would update")
-
-        // 9. Bounds check rejects invalid --debug-port
-        let bad_port = try ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "debug|android",
-            args: ["--debug-port", "99999"],
-            global: g,
-        })
-        assert bad_port.is_err()
-    }
-}
-
 test "cli_noir_color_detection_and_no_color_flag" {
     // Color detection matrix: Human + TTY/FORCE_COLOR, gated by NO_COLOR / --no-color / --json
     assert ns.cli.output.should_use_color(ns.cli.output.ColorProbe { output_mode: .Human, stdout_is_tty: true })
@@ -624,6 +412,7 @@ test "cli_noir_progress_and_error_formatting_plain_vs_colored" {
 
     // 3. Unknown command error formatting (plain & colored)
     let unk = ns.core.error.unknown_command("bld", .Some("build android"))
+    assert unk.suggestion == .Some("ns build android")
     let err_plain = ns.cli.output.format_error_human(unk, false)
     assert err_plain.len() == 2
     assert err_plain[0] == "✕ error[NS_UNKNOWN_COMMAND] Unknown command: bld"
@@ -684,7 +473,7 @@ test "cli_noir_curated_help_all_help_info_and_doctor_plain_vs_colored" {
         ns.platforms.doctor.DoctorService.Live,
         ns.platforms.scaffold.ScaffoldService.Live,
         ns.platforms.appstore.AppStoreService.Live,
-        ns.core.ports.LiveSyncEngine.Stub,
+        ns.core.test_stubs.LiveSyncEngine.Stub,
         ns.cli.dispatch.CommandExecutor.Styled(false),
     } {
         seed_sample_project("/work/noir")?
@@ -768,7 +557,7 @@ test "cli_noir_curated_help_all_help_info_and_doctor_plain_vs_colored" {
         ns.platforms.doctor.DoctorService.Live,
         ns.platforms.scaffold.ScaffoldService.Live,
         ns.platforms.appstore.AppStoreService.Live,
-        ns.core.ports.LiveSyncEngine.Stub,
+        ns.core.test_stubs.LiveSyncEngine.Stub,
         ns.cli.dispatch.CommandExecutor.Styled(true),
     } {
         seed_sample_project("/work/noir-c")?
@@ -827,103 +616,9 @@ test "cli_noir_curated_help_all_help_info_and_doctor_plain_vs_colored" {
     }
 }
 
-priv struct RecordingFlowState {
-    pub events: Vec<str> = []
-}
-
-priv layer FakeBundlerOk: ns.core.ports.Bundler {
-    fn detect_bundler(_project_dir: str, _cfg: ns.core.config.NativeScriptConfig) -> ns.core.model.BundlerKind fails { ns.core.error.CliError } {
-        .Webpack
-    }
-
-    fn compile(_req: ns.core.ports.BundleRequest) -> ns.core.ports.BundleResult fails { ns.core.error.CliError } {
-        ns.core.ports.BundleResult { bundler: .Webpack, output_dir: "/work/flow/platforms/out" }
-    }
-
-    fn start_watch_session(req: ns.core.ports.WatchSessionRequest) -> ns.core.ports.WatchSessionReport fails { ns.core.error.CliError } {
-        ns.core.ports.WatchSessionReport {
-            cycles: req.max_cycles ?? 1u64,
-            syncs: 1u64,
-            files_synced: 2u64,
-            hmr_origin: if req.hmr { .Some("http://10.0.2.2:5173") } else { .None },
-        }
-    }
-}
-
-priv layer RecordingPlatformDriver(
-    state: std.sync.Shared<std.sync.Mutex<RecordingFlowState>>,
-): ns.core.ports.PlatformDriver {
-    fn list_platforms(_project_dir: str) -> Vec<ns.core.ports.InstalledPlatformSummary> fails { ns.core.error.CliError } { [] }
-    fn add_platform(_project_dir: str, _platform: ns.core.model.PlatformKind, _version: Option<str>, _framework_path: Option<str>) fails { ns.core.error.CliError } {}
-    fn remove_platform(_project_dir: str, _platform: ns.core.model.PlatformKind) fails { ns.core.error.CliError } {}
-    fn update_platform(_project_dir: str, _platform: ns.core.model.PlatformKind, _version: Option<str>, _framework_path: Option<str>) fails { ns.core.error.CliError } {}
-    fn clean_platform(_project_dir: str, _platform: ns.core.model.PlatformKind, _framework_path: Option<str>) fails { ns.core.error.CliError } {}
-
-    fn prepare(req: ns.core.ports.PrepareRequest) -> str fails { ns.core.error.CliError } {
-        state.with_mutex { mut s => s.events.push("prepare:${req.platform.canonical_name()}") }
-        "/work/flow/platforms/${req.platform.canonical_name()}"
-    }
-
-    fn build(req: ns.core.ports.BuildRequest) -> ns.core.ports.BuildResult fails { ns.core.error.CliError } {
-        state.with_mutex { mut s => s.events.push("build:${req.platform.canonical_name()}:${req.release}") }
-        ns.core.ports.BuildResult {
-            platform: req.platform.clone(),
-            artifact_path: "/work/flow/platforms/${req.platform.canonical_name()}/artifact",
-            build_mode: if req.release { .Release } else { .Debug },
-        }
-    }
-
-    fn open_ide(_project_dir: str, _platform: ns.core.model.PlatformKind) fails { ns.core.error.CliError } {}
-    fn build_plugin_aar(_plugin_dir: str, _gradle_path: Option<str>, _gradle_args: Option<str>) -> str fails { ns.core.error.CliError } { "" }
-    fn generate_typings(_project_dir: str, _platform: ns.core.model.PlatformKind, _format: ns.core.ports.TypingsFormat, _jars: Vec<str>, _aars: Vec<str>, _copy_to: Option<str>, _filter: Option<str>) -> str fails { ns.core.error.CliError } { "" }
-    fn embed(_project_dir: str, _platform: ns.core.model.PlatformKind, _host_path: str, _host_module: str) fails { ns.core.error.CliError } {}
-}
-
-priv layer RecordingDeviceBridge(
-    state: std.sync.Shared<std.sync.Mutex<RecordingFlowState>>,
-): ns.core.ports.DeviceBridge {
-    fn list_devices(platform_filter: Option<ns.core.model.PlatformKind>, _include_available_emulators: bool) -> Vec<ns.core.ports.DeviceInfo> fails { ns.core.error.CliError } {
-        let p: ns.core.model.PlatformKind = match platform_filter {
-            .Some(pf) => pf.clone()
-            .None => .Android
-        }
-        [ns.core.ports.DeviceInfo {
-            id: "dev-1",
-            name: "Test Device",
-            platform: p,
-            os_version: "14",
-            is_emulator: true,
-            state: .EmulatorRunning,
-        }]
-    }
-
-    fn install_app(device_id: str, platform: ns.core.model.PlatformKind, _artifact_path: str) fails { ns.core.error.CliError } {
-        state.with_mutex { mut s => s.events.push("install:$device_id:${platform.canonical_name()}") }
-    }
-
-    fn run_app(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, just_launch: bool) fails { ns.core.error.CliError } {
-        state.with_mutex { mut s => s.events.push("run:$device_id:${platform.canonical_name()}:$app_id:$just_launch") }
-    }
-
-    fn stop_app(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str) fails { ns.core.error.CliError } {}
-    fn uninstall_app(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str) fails { ns.core.error.CliError } {}
-    fn list_applications(_device_id: str, _platform: ns.core.model.PlatformKind) -> Vec<str> fails { ns.core.error.CliError } { [] }
-    fn list_files(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str, _remote_path: str) -> Vec<str> fails { ns.core.error.CliError } { [] }
-    fn get_file(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str, _remote_path: str, _local_dest: str) fails { ns.core.error.CliError } {}
-    fn put_file(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str, _local_src: str, _remote_path: str) fails { ns.core.error.CliError } {}
-    fn stream_logs(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: Option<str>) fails { ns.core.error.CliError } {}
-
-    fn start_debug(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, port: u16, brk: bool, _inspector: bool) -> str fails { ns.core.error.CliError } {
-        state.with_mutex { mut s => s.events.push("start_debug:$device_id:${platform.canonical_name()}:$app_id:$port:$brk") }
-        "ws://localhost:$port"
-    }
-}
-
-test "cli_debug_android_launches_app_unless_start_and_dispatches_custom_build_and_run" {
+test "cli_regressions_bom_json_and_non_platform_dirs" {
     let fake = std.sync.Shared.new(std.sync.Mutex.new(make_test_fake()))
     defer release_fake(move fake)
-    let flow = std.sync.Shared.new(std.sync.Mutex.new(RecordingFlowState {}))
-    defer std.sync.Shared.release_mutex(move flow)
 
     provide {
         std.sys.MemFs(),
@@ -935,325 +630,61 @@ test "cli_debug_android_launches_app_unless_start_and_dispatches_custom_build_an
         std.sys.Random.Live,
         ns.core.progress.ProgressSink.Null,
         ns.infra.process.ProcessRunnerFake(fake),
-        ns.infra.settings.SettingsStoreLive(.Some("/profile-flow")),
+        ns.infra.settings.SettingsStoreLive(.Some("/profile")),
         ns.infra.config_loader.ConfigLoaderLive,
         ns.infra.package_manager.PackageManagerLive,
         ns.infra.hooks.HookRunnerLive(false),
         ns.infra.extensions.ExtensionHostLive,
         ns.infra.scanner.ProjectScannerLive,
-        FakeBundlerOk,
-        RecordingPlatformDriver(flow),
-        RecordingDeviceBridge(flow),
+        ns.platforms.bundler.Bundler.Live,
+        ns.platforms.driver.PlatformDriver.Live,
+        ns.platforms.driver.PlatformDriver.WithHooks,
+        ns.platforms.devices.DeviceBridge.Live,
         ns.platforms.doctor.DoctorService.Live,
         ns.platforms.scaffold.ScaffoldService.Live,
         ns.platforms.appstore.AppStoreService.Live,
-        ns.core.ports.LiveSyncEngine.Stub,
+        ns.core.test_stubs.LiveSyncEngine.Stub,
         ns.cli.dispatch.CommandExecutor.Live,
     } {
-        seed_sample_project("/work/flow")?
-        let g = ns.core.model.GlobalOptions {
-            project_path: .Some("/work/flow"),
-            profile_dir: .Some("/profile-flow"),
-        }
-        let reg = ns.core.command.default_registry()
-        let ctx = ns.core.command.RouteContext { is_tty: false, no_tui: false }
+        seed_sample_project("/work/bom-demo")?
+        // Overwrite package.json with UTF-8 BOM (EF BB BF) as PowerShell 5.1 does
+        let bom_bytes = std.bytes.Bytes.new()
+        bom_bytes.push_byte(239u8)
+        bom_bytes.push_byte(187u8)
+        bom_bytes.push_byte(191u8)
+        bom_bytes.push_str("{\"name\":\"bom-app\",\"version\":\"1.0.0\",\"dependencies\":{\"@nativescript/core\":\"^9.0.0\"}}")
+        std.sys.Fs.write("/work/bom-demo/package.json", std.bytes.Bytes.into_vec(move bom_bytes))?
 
-        // 1. Fresh `debug android` installs, starts debug, then launches app with just_launch=true.
-        let dbg_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "debug|android",
-            args: ["--debug-brk", "--debug-port", "40001"],
-            global: g.clone(),
-        })?
-        assert dbg_out.exit_code == 0
-
-        // 2. Attach-only `debug android --start` skips install and run_app.
-        let dbg_attach = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "debug|android",
-            args: ["--start", "--debug-port", "40002"],
-            global: g.clone(),
-        })?
-        assert dbg_attach.exit_code == 0
-
-        // 3. End-to-end `ns build windows --release` via router -> find_spec_by_id -> cmd_build_run.
-        match ns.core.command.route_args(reg, ["build", "windows", "--release"], ctx) {
-            .Matched { command_id, remaining_args } => {
-                let b_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-                    command_id,
-                    args: remaining_args,
-                    global: g.clone(),
-                })?
-                assert b_out.exit_code == 0
-                assert b_out.summary.contains("windows")
-            }
-            _ => assert false
-        }
-
-        // 4. End-to-end `ns run windows --device win-dev` via router -> find_spec_by_id -> cmd_build_run.
-        match ns.core.command.route_args(reg, ["run", "windows", "--device", "win-dev"], ctx) {
-            .Matched { command_id, remaining_args } => {
-                let r_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-                    command_id,
-                    args: remaining_args,
-                    global: g.clone(),
-                })?
-                assert r_out.exit_code == 0
-                assert r_out.summary.contains("win-dev")
-            }
-            _ => assert false
-        }
-
-        // 5. End-to-end custom platform `debug`, `open`, `doctor` via router -> find_spec_by_id -> dispatch.
-        match ns.core.command.route_args(reg, ["debug", "windows", "--start", "--debug-port", "40005"], ctx) {
-            .Matched { command_id, remaining_args } => {
-                assert command_id == "debug|custom"
-                let d_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-                    command_id,
-                    args: remaining_args,
-                    global: g.clone(),
-                })?
-                assert d_out.exit_code == 0
-                assert (d_out.data_json ?? "").contains("windows")
-            }
-            _ => assert false
-        }
-        match ns.core.command.route_args(reg, ["open", "windows"], ctx) {
-            .Matched { command_id, remaining_args } => {
-                assert command_id == "open|custom"
-                let o_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-                    command_id,
-                    args: remaining_args,
-                    global: g.clone(),
-                })?
-                assert o_out.exit_code == 0
-                assert o_out.summary.contains("windows")
-            }
-            _ => assert false
-        }
-        match ns.core.command.route_args(reg, ["doctor", "windows", "--json"], ctx) {
-            .Matched { command_id, remaining_args } => {
-                assert command_id == "doctor|custom"
-                let doc_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-                    command_id,
-                    args: remaining_args,
-                    global: g.clone(),
-                })?
-                assert doc_out.summary.contains("NativeScript Doctor")
-            }
-            _ => assert false
-        }
-
-        // 6. Missing platform positional on custom dispatch returns usage error.
-        let bad_custom = try ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "build|custom",
-            args: [],
-            global: g,
-        })
-        assert bad_custom.is_err()
-    }
-
-    let events = flow.with_mutex { mut s => s.events.clone() }
-    assert events.len() == 13
-    assert events[0] == "prepare:android"
-    assert events[1] == "build:android:false"
-    assert events[2] == "install:dev-1:android"
-    assert events[3] == "start_debug:dev-1:android:org.nativescript.demo:40001:true"
-    assert events[4] == "run:dev-1:android:org.nativescript.demo:true"
-    assert events[5] == "start_debug:dev-1:android:org.nativescript.demo:40002:false"
-    assert events[6] == "prepare:windows"
-    assert events[7] == "build:windows:true"
-    assert events[8] == "prepare:windows"
-    assert events[9] == "build:windows:false"
-    assert events[10] == "install:win-dev:windows"
-    assert events[11] == "run:win-dev:windows:org.nativescript.demo:false"
-    assert events[12] == "start_debug:dev-1:windows:org.nativescript.demo:40005:false"
-}
-
-test "cli_run_watch_hmr_and_debug_inspector_sourcemap" {
-    let fake = std.sync.Shared.new(std.sync.Mutex.new(make_test_fake()))
-    defer release_fake(move fake)
-    let flow = std.sync.Shared.new(std.sync.Mutex.new(RecordingFlowState {}))
-    defer std.sync.Shared.release_mutex(move flow)
-
-    provide {
-        std.sys.MemFs(),
-        std.sys.Env.Empty,
-        std.sys.Clock.Fixed,
-        std.sys.Stdio.Capture,
-        std.sys.Process.Test,
-        std.sys.Net.Live,
-        std.sys.Random.Live,
-        ns.core.progress.ProgressSink.Null,
-        ns.infra.process.ProcessRunnerFake(fake),
-        ns.infra.settings.SettingsStoreLive(.Some("/profile-w2")),
-        ns.infra.config_loader.ConfigLoaderLive,
-        ns.infra.package_manager.PackageManagerLive,
-        ns.infra.hooks.HookRunnerLive(false),
-        ns.infra.extensions.ExtensionHostLive,
-        ns.infra.scanner.ProjectScannerLive,
-        FakeBundlerOk,
-        RecordingPlatformDriver(flow),
-        RecordingDeviceBridge(flow),
-        ns.platforms.doctor.DoctorService.Live,
-        ns.platforms.scaffold.ScaffoldService.Live,
-        ns.platforms.appstore.AppStoreService.Live,
-        ns.core.ports.LiveSyncEngine.Stub,
-        ns.cli.dispatch.CommandExecutor.Live,
-    } {
-        seed_sample_project("/work/flow")?
-        std.sys.Fs.make_dir_all("/work/flow/platforms/out")?
-        std.sys.write_text(
-            "/work/flow/platforms/out/bundle.js.map",
-            "{\"version\":3,\"sources\":[\"app.ts\"],\"names\":[],\"mappings\":\"AAAA\"}",
-        )?
+        // Create staging subdirs under platforms/ that must NOT be reported as platforms
+        std.sys.Fs.make_dir_all("/work/bom-demo/platforms/tempPlugin")?
+        std.sys.Fs.make_dir_all("/work/bom-demo/platforms/compiled")?
+        // Remove .nshashes and leave legacy build.gradle to test prepared detection
+        std.sys.Fs.remove("/work/bom-demo/platforms/android/.nshashes")?
+        std.sys.write_text("/work/bom-demo/platforms/android/build.gradle", "// gradle\n")?
 
         let g = ns.core.model.GlobalOptions {
-            project_path: .Some("/work/flow"),
-            profile_dir: .Some("/profile-w2"),
-            output_mode: .Human,
+            project_path: .Some("/work/bom-demo"),
+            profile_dir: .Some("/profile"),
         }
 
-        // 1. `run android --watch --watch-cycles 2` activates LiveSync watch session.
-        let watch_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "run|android",
-            args: ["--watch", "--hmr", "--watch-cycles", "2"],
+        let info_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "info",
             global: g.clone(),
         })?
-        assert watch_out.exit_code == 0
-        assert watch_out.summary.contains("LiveSync")
-        assert (watch_out.data_json ?? "").contains("\"watch\":true")
-        assert (watch_out.data_json ?? "").contains("\"cycles\":2")
-        assert (watch_out.data_json ?? "").contains("http://10.0.2.2:5173")
+        assert info_out.exit_code == 0
+        assert info_out.summary.contains("bom-app")
+        assert !info_out.summary.contains("tempplugin")
+        assert !info_out.summary.contains("compiled")
 
-        // 2. `--no-watch` and `--justlaunch` stay one-shot.
-        let no_watch = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "run|android",
-            args: ["--watch", "--no-watch"],
+        let plat_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "platform|*list",
             global: g.clone(),
         })?
-        assert (no_watch.data_json ?? "").contains("\"watch\":false")
-
-        let jl_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "run|android",
-            args: ["--watch", "--justlaunch"],
-            global: g.clone(),
-        })?
-        assert (jl_out.data_json ?? "").contains("\"watch\":false")
-
-        // 3. `debug android --inspector` upgrades ws:// URL to devtools:// and loads sourcemap.
-        let dbg_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "debug|android",
-            args: ["--inspector", "--debug-port", "40009"],
-            global: g,
-        })?
-        assert dbg_out.exit_code == 0
-        assert dbg_out.summary.contains("devtools://devtools/bundled/inspector.html?ws=localhost:40009")
-        assert dbg_out.summary.contains("sourcemap ready")
-        assert (dbg_out.data_json ?? "").contains("\"inspector\":true")
-        assert (dbg_out.data_json ?? "").contains("\"sourcemapLoaded\":true")
-        assert (dbg_out.data_json ?? "").contains("\"proxyUrl\":")
+        assert plat_out.exit_code == 0
+        assert plat_out.summary.contains("android")
+        assert plat_out.summary.contains("prepared")
+        assert !plat_out.summary.contains("not prepared")
+        assert !plat_out.summary.contains("tempplugin")
+        assert !plat_out.summary.contains("compiled")
     }
-}
-
-priv layer RecordingLiveSyncEngine(
-    state: std.sync.Shared<std.sync.Mutex<RecordingFlowState>>,
-): ns.core.ports.LiveSyncEngine {
-    fn sync_once(req: ns.core.ports.LiveSyncRequest) -> ns.core.ports.LiveSyncSummary fails { ns.core.error.CliError } {
-        state.with_mutex { mut s => s.events.push("livesync_once:${req.platform.canonical_name()}:${req.app_id}") }
-        ns.core.ports.LiveSyncSummary { synced_files: 3u64, deleted_files: 1u64, restarts: 1u64 }
-    }
-
-    fn watch_and_sync(req: ns.core.ports.LiveSyncRequest, max_cycles: Option<u64>) -> ns.core.ports.LiveSyncSummary fails { ns.core.error.CliError } {
-        let cyc = max_cycles ?? 0u64
-        state.with_mutex { mut s => s.events.push("livesync_watch:${req.platform.canonical_name()}:${req.app_id}:$cyc") }
-        ns.core.ports.LiveSyncSummary { synced_files: 4u64, deleted_files: 0u64, restarts: 2u64 }
-    }
-
-    fn start_debug_proxy(_local_port: u16, target_port: u16, app_id: str) -> str fails { ns.core.error.CliError } {
-        state.with_mutex { mut s => s.events.push("debug_proxy:$target_port:$app_id") }
-        "devtools://devtools/bundled/inspector.html?ws=127.0.0.1:$target_port"
-    }
-}
-
-test "cli_wires_livesync_engine_watch_sync_once_and_debug_proxy" {
-    let fake = std.sync.Shared.new(std.sync.Mutex.new(make_test_fake()))
-    defer release_fake(move fake)
-    let flow = std.sync.Shared.new(std.sync.Mutex.new(RecordingFlowState {}))
-    defer std.sync.Shared.release_mutex(move flow)
-
-    provide {
-        std.sys.MemFs(),
-        std.sys.Env.Empty,
-        std.sys.Clock.Fixed,
-        std.sys.Stdio.Capture,
-        std.sys.Process.Test,
-        std.sys.Net.Live,
-        std.sys.Random.Live,
-        ns.core.progress.ProgressSink.Null,
-        ns.infra.process.ProcessRunnerFake(fake),
-        ns.infra.settings.SettingsStoreLive(.Some("/profile-ls")),
-        ns.infra.config_loader.ConfigLoaderLive,
-        ns.infra.package_manager.PackageManagerLive,
-        ns.infra.hooks.HookRunnerLive(false),
-        ns.infra.extensions.ExtensionHostLive,
-        ns.infra.scanner.ProjectScannerLive,
-        FakeBundlerOk,
-        RecordingPlatformDriver(flow),
-        RecordingDeviceBridge(flow),
-        ns.platforms.doctor.DoctorService.Live,
-        ns.platforms.scaffold.ScaffoldService.Live,
-        ns.platforms.appstore.AppStoreService.Live,
-        RecordingLiveSyncEngine(flow),
-        ns.cli.dispatch.CommandExecutor.Live,
-    } {
-        seed_sample_project("/work/ls-flow")?
-        let g = ns.core.model.GlobalOptions {
-            project_path: .Some("/work/ls-flow"),
-            profile_dir: .Some("/profile-ls"),
-            output_mode: .Human,
-        }
-
-        // 1. Plain `run android --watch --watch-cycles 3` invokes LiveSyncEngine.watch_and_sync
-        let w_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "run|android",
-            args: ["--watch", "--watch-cycles", "3"],
-            global: g.clone(),
-        })?
-        assert w_out.exit_code == 0
-        assert (w_out.data_json ?? "").contains("\"filesSynced\":4")
-        assert (w_out.data_json ?? "").contains("\"restarts\":2")
-
-        // 2. `run android --watch --no-watch` invokes LiveSyncEngine.sync_once
-        let s_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "run|android",
-            args: ["--watch", "--no-watch"],
-            global: g.clone(),
-        })?
-        assert s_out.exit_code == 0
-        assert (s_out.data_json ?? "").contains("\"watch\":false")
-        assert (s_out.data_json ?? "").contains("\"filesSynced\":3")
-        assert (s_out.data_json ?? "").contains("\"deletedFiles\":1")
-
-        // 3. `debug android --start --debug-port 41234` invokes LiveSyncEngine.start_debug_proxy
-        let d_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
-            command_id: "debug|android",
-            args: ["--start", "--debug-port", "41234"],
-            global: g,
-        })?
-        assert d_out.exit_code == 0
-        assert d_out.summary.contains("devtools://devtools/bundled/inspector.html?ws=127.0.0.1:41234")
-        assert (d_out.data_json ?? "").contains("\"proxyUrl\":\"devtools://devtools/bundled/inspector.html?ws=127.0.0.1:41234\"")
-    }
-
-    let events = flow.with_mutex { mut s => s.events.clone() }
-    let saw_watch = false
-    let saw_once = false
-    let saw_proxy = false
-    for ev in events {
-        if ev == "livesync_watch:android:org.nativescript.demo:3" { saw_watch = true }
-        if ev == "livesync_once:android:org.nativescript.demo" { saw_once = true }
-        if ev == "debug_proxy:41234:org.nativescript.demo" { saw_proxy = true }
-    }
-    assert saw_watch
-    assert saw_once
-    assert saw_proxy
 }
