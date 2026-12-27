@@ -361,3 +361,107 @@ test "apple_rename_template_configure_native_project_and_typings_args" {
     assert typings_args.contains("TNS_TYPESCRIPT_DECLARATIONS_PATH=/proj/typings/ios")
     assert typings_args.contains("build")
 }
+
+test "apple_xcode_pbxproj_spm_remote_local_embed_sources_entitlements_and_idempotency" {
+    let base_pbx = ns.core.pbxproj.rename_project(minimal_apple_pbxproj(), ns.core.pbxproj.RenameProjectSpec {
+        old_name: "__PROJECT_NAME__",
+        new_name: "DemoApp",
+        bundle_id: "org.acme.demo",
+    })
+
+    let spms: Vec<ns.core.config.SpmPackageSpec> = [
+        ns.core.config.SpmPackageSpec {
+            name: "Alamofire",
+            libs: ["Alamofire"],
+            embed: true,
+            repository_url: .Some("https://github.com/Alamofire/Alamofire.git"),
+            version: .Some("5.9.0"),
+        },
+        ns.core.config.SpmPackageSpec {
+            name: "LocalKit",
+            libs: ["LocalKit"],
+            embed: true,
+            path: .Some("../../packages/LocalKit"),
+        },
+    ]
+    let sources: Vec<str> = [
+        "App_Resources/iOS/src/Bridge.swift",
+        "App_Resources/iOS/src/NativeUtil.m",
+        "App_Resources/iOS/src/NativeUtil.h",
+    ]
+    let ent: Option<str> = .Some("DemoApp/DemoApp.entitlements")
+
+    let first = ns.platforms.apple_xcode.apply_pbxproj_updates(base_pbx, spms, sources, ent)
+    assert first.contains("XCRemoteSwiftPackageReference")
+    assert first.contains("https://github.com/Alamofire/Alamofire.git")
+    assert first.contains("XCLocalSwiftPackageReference")
+    assert first.contains("../../packages/LocalKit")
+    assert first.contains("XCSwiftPackageProductDependency")
+    assert first.contains("productName = Alamofire;")
+    assert first.contains("productName = LocalKit;")
+    assert first.contains("Embed Frameworks")
+    assert first.contains("CodeSignOnCopy")
+    assert first.contains("Bridge.swift")
+    assert first.contains("NativeUtil.m")
+    assert first.contains("NativeUtil.h")
+    assert first.contains("CODE_SIGN_ENTITLEMENTS = DemoApp/DemoApp.entitlements;")
+
+    // Deterministic 24-char uppercase hex ID check.
+    let id1 = ns.platforms.apple_xcode.deterministic_pbx_id("XCLocalSwiftPackageReference:LocalKit")
+    let id2 = ns.platforms.apple_xcode.deterministic_pbx_id("XCLocalSwiftPackageReference:LocalKit")
+    assert id1 == id2
+    assert id1.len() == 24
+
+    // Idempotency: running apply_pbxproj_updates a second time produces identical output!
+    let second = ns.platforms.apple_xcode.apply_pbxproj_updates(first, spms, sources, ent)
+    assert second == first
+}
+
+test "apple_xcode_merge_info_plist_preserves_app_keys_and_merge_xcconfig_preserves_lines" {
+    let app_base = std.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<plist version=\"1.0\"><dict>",
+        "  <key>CFBundleDisplayName</key><string>AppCustomTitle</string>",
+        "  <key>NSCameraUsageDescription</key><string>App camera prompt</string>",
+        "</dict></plist>",
+    ], "\n")
+    let plugin_overlay = std.text.join([
+        "<plist version=\"1.0\"><dict>",
+        "  <key>NSCameraUsageDescription</key><string>Plugin default prompt</string>",
+        "  <key>NSLocationWhenInUseUsageDescription</key><string>Plugin location prompt</string>",
+        "</dict></plist>",
+    ], "\n")
+
+    let merged1 = ns.platforms.apple_xcode.merge_info_plist_xml(app_base, plugin_overlay)
+    assert merged1.contains("<string>AppCustomTitle</string>")
+    assert merged1.contains("<string>App camera prompt</string>")
+    assert !merged1.contains("<string>Plugin default prompt</string>")
+    assert merged1.contains("<key>NSLocationWhenInUseUsageDescription</key>")
+    assert merged1.contains("<string>Plugin location prompt</string>")
+    let merged2 = ns.platforms.apple_xcode.merge_info_plist_xml(merged1, plugin_overlay)
+    assert merged2 == merged1
+
+    let existing_xc = std.text.join([
+        "// App build settings",
+        "#include \"Pods/Target Support Files/Pods-Demo/Pods-Demo.debug.xcconfig\"",
+        "IPHONEOS_DEPLOYMENT_TARGET = 16.0",
+        "SWIFT_VERSION = 5.9",
+        "",
+    ], "\n")
+    let plugin_xc = std.text.join([
+        "#include \"Pods/Target Support Files/Pods-Demo/Pods-Demo.debug.xcconfig\"",
+        "#include \"PluginExtra.xcconfig\"",
+        "IPHONEOS_DEPLOYMENT_TARGET = 14.0",
+        "OTHER_LDFLAGS = -ObjC",
+        "",
+    ], "\n")
+    let xc1 = ns.platforms.apple_xcode.merge_xcconfig(existing_xc, plugin_xc)
+    assert xc1.contains("// App build settings")
+    assert xc1.contains("IPHONEOS_DEPLOYMENT_TARGET = 16.0")
+    assert !xc1.contains("IPHONEOS_DEPLOYMENT_TARGET = 14.0")
+    assert xc1.contains("SWIFT_VERSION = 5.9")
+    assert xc1.contains("OTHER_LDFLAGS = -ObjC")
+    assert xc1.contains("#include \"PluginExtra.xcconfig\"")
+    let xc2 = ns.platforms.apple_xcode.merge_xcconfig(xc1, plugin_xc)
+    assert xc2 == xc1
+}

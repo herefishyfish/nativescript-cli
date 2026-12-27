@@ -208,7 +208,7 @@ pub fn configure_apple_native_project(
     let pbx_text = pbx_opt.clone() ?? ""
     let has_pbx = pbx_opt.is_some()
 
-    // 1. Merge Info.plist + inject debug URL scheme.
+    // 1. Merge Info.plist (app overrides win over template; plugin keys merge without clobbering app keys) + inject debug URL scheme.
     let plist_dst = ns.fs.join_path3(plat_dir, proj_name, "Info.plist")
     let plist_merged = ns.fs.read_text_opt(plist_dst) ?? ""
     let had_plist = !plist_merged.is_empty()
@@ -220,7 +220,7 @@ pub fn configure_apple_native_project(
     for p in plugins {
         let plug_plist_path = ns.fs.join_path3(p.package_dir, "platforms", "${spec.platform_dir_name}/Info.plist")
         if ns.fs.read_text_opt(plug_plist_path) is .Some(plug_plist) {
-            plist_merged = merge_plist_xml(plist_merged, plug_plist)
+            plist_merged = ns.platforms.apple_xcode.merge_info_plist_xml(plist_merged, plug_plist)
             had_plist = true
         }
     }
@@ -229,7 +229,7 @@ pub fn configure_apple_native_project(
         ns.fs.write_text_atomic(plist_dst, plist_merged)?
     }
 
-    // 2. Merge .entitlements and set CODE_SIGN_ENTITLEMENTS in project.pbxproj.
+    // 2. Merge .entitlements (preserving app-overridden keys) and track CODE_SIGN_ENTITLEMENTS path.
     let ent_parts: Vec<str> = []
     for txt in collect_entitlements_in_dir(res_src) {
         ent_parts.push(txt.clone())
@@ -240,21 +240,22 @@ pub fn configure_apple_native_project(
             ent_parts.push(txt.clone())
         }
     }
+    let ent_rel_opt: Option<str> = .None
     if !ent_parts.is_empty() {
         let ent_merged = ent_parts[0].clone()
         let i: u64 = 1
         while i < ent_parts.len() {
-            ent_merged = merge_plist_xml(ent_merged, ent_parts[i])
+            ent_merged = ns.platforms.apple_xcode.merge_info_plist_xml(ent_merged, ent_parts[i])
             i += 1
         }
         let ent_rel = "$proj_name/$proj_name.entitlements"
         ns.fs.write_text_atomic(ns.fs.join_path(plat_dir, ent_rel), ent_merged)?
-        if has_pbx {
-            pbx_text = ns.core.pbxproj.set_build_setting(pbx_text, "CODE_SIGN_ENTITLEMENTS", ent_rel)
-        }
+        ent_rel_opt = .Some(ent_rel)
     }
 
-    // 3. Merge build.xcconfig (app overrides win over plugin overlays).
+    // 3. Merge build.xcconfig (app overrides win over plugin overlays while preserving existing platform lines).
+    let plat_xcconfig_path = ns.fs.join_path(plat_dir, "build.xcconfig")
+    let existing_plat_xcconfig = ns.fs.read_text_opt(plat_xcconfig_path) ?? ""
     let app_xcconfig = ns.fs.read_text_opt(ns.fs.join_path(res_src, "build.xcconfig")) ?? ""
     let plug_xcconfigs: Vec<str> = []
     for p in plugins {
@@ -264,8 +265,14 @@ pub fn configure_apple_native_project(
         }
     }
     if !app_xcconfig.trim().is_empty() || !plug_xcconfigs.is_empty() {
-        let xc_merged = merge_xcconfig(app_xcconfig, plug_xcconfigs)
-        ns.fs.write_text_atomic(ns.fs.join_path(plat_dir, "build.xcconfig"), xc_merged)?
+        let xc_merged = app_xcconfig.clone()
+        for p_xc in plug_xcconfigs {
+            xc_merged = ns.platforms.apple_xcode.merge_xcconfig(xc_merged, p_xc)
+        }
+        if !existing_plat_xcconfig.trim().is_empty() {
+            xc_merged = ns.platforms.apple_xcode.merge_xcconfig(xc_merged, existing_plat_xcconfig)
+        }
+        ns.fs.write_text_atomic(plat_xcconfig_path, xc_merged)?
     }
 
     if !has_pbx {
@@ -303,27 +310,20 @@ pub fn configure_apple_native_project(
         }
     }
 
-    // 5. Register NativeSource files and SwiftPM packages in project.pbxproj.
+    // 5. Idempotently wire SwiftPM packages (remote & local, embed), NativeSource files, and CODE_SIGN_ENTITLEMENTS.
     let acfg = cfg.apple_config(spec.platform)
+    let native_src_paths: Vec<str> = []
     for src in acfg.native_source {
-        let fname = ns.fs.file_basename(src.path)
-        if !fname.is_empty() {
-            pbx_text = ns.core.pbxproj.add_source_file_reference(pbx_text, fname, src.path)
+        if !src.path.trim().is_empty() {
+            native_src_paths.push(src.path.clone())
         }
     }
-    for spm in acfg.spm_packages {
-        if spm.repository_url is .Some(repo_url) && !repo_url.trim().is_empty() {
-            pbx_text = ns.core.pbxproj.add_spm_package(
-                pbx_text,
-                ns.core.pbxproj.SpmPackageInput {
-                    pkg_name: spm.name.clone(),
-                    repo_url: repo_url.trim(),
-                    version_rule: spm.version.clone() ?? "",
-                    product_names: spm.libs.clone(),
-                },
-            )
-        }
-    }
+    pbx_text = ns.platforms.apple_xcode.apply_pbxproj_updates(
+        pbx_text,
+        acfg.spm_packages,
+        native_src_paths,
+        ent_rel_opt,
+    )
 
     if pbx_opt is .Some(orig) && pbx_text != orig {
         ns.fs.write_text_atomic(pbx_path, pbx_text)?

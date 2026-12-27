@@ -11,10 +11,10 @@ pub fn resolve_template_package(raw: str) -> str {
         "blank" => "@nativescript/template-blank"
         "blank-ts" => "@nativescript/template-blank-ts"
         "blank-ng" => "@nativescript/template-blank-ng"
-        "blank-vue" | "vue" => "@nativescript/template-blank-vue"
-        "blank-react" | "react" => "@nativescript/template-blank-react"
-        "blank-svelte" | "svelte" => "@nativescript/template-blank-svelte"
-        "blank-solid" | "solid" => "@nativescript/template-blank-solid"
+        "blank-vue" | "vue" | "vue-ts" => "@nativescript/template-blank-vue"
+        "blank-react" | "react" | "react-ts" => "@nativescript/template-blank-react"
+        "blank-svelte" | "svelte" | "svelte-ts" => "@nativescript/template-blank-svelte"
+        "blank-solid" | "solid" | "solid-ts" => "@nativescript/template-blank-solid"
         "drawer-navigation" => "@nativescript/template-drawer-navigation"
         "drawer-navigation-ts" => "@nativescript/template-drawer-navigation-ts"
         "drawer-navigation-ng" => "@nativescript/template-drawer-navigation-ng"
@@ -204,6 +204,196 @@ priv fn substitute_project_identity(
     }
 }
 
+priv fn cleanup_extracted_files(paths: Vec<str>) needs { std.sys.Fs } {
+    for p in paths {
+        let _ = (try std.sys.Fs.remove(p)).ok()
+    }
+}
+
+priv fn strip_package_prefix_checked(raw: str) -> Result<Option<str>, ns.core.error.CliError> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err(ns.core.error.CliError.new(.Usage, "NS_PATH_ESCAPE", "Rejected empty tar entry path"))
+    }
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) < 32u8 {
+            return .Err(ns.core.error.CliError.new(.Usage, "NS_PATH_ESCAPE", "Rejected control character in tar path '$raw'"))
+        }
+    }
+    let first = trimmed.byte(0)
+    if first == '/' || first == '\\' {
+        return .Err(ns.core.error.CliError.new(.Usage, "NS_PATH_ESCAPE", "Rejected absolute tar entry path: '$raw'"))
+    }
+    if trimmed.len() >= 2 {
+        let is_alpha = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
+        if is_alpha && trimmed.byte(1) == ':' {
+            return .Err(ns.core.error.CliError.new(.Usage, "NS_PATH_ESCAPE", "Rejected drive-prefixed tar entry path: '$raw'"))
+        }
+    }
+    let norm = ns.fs.normalize_slashes(trimmed)
+    let raw_parts = norm.split("/")
+    let clean: Vec<str> = []
+    for seg in raw_parts {
+        if seg == ".." || seg.contains(":") {
+            return .Err(ns.core.error.CliError.new(.Usage, "NS_PATH_ESCAPE", "Rejected tar-slip traversal path: '$raw'"))
+        }
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        clean.push(seg.clone())
+    }
+    if clean.is_empty() {
+        return .Ok(.None)
+    }
+    let start_idx: u64 = if clean[0] == "package" { 1 } else { 0 }
+    if start_idx >= clean.len() {
+        return .Ok(.None)
+    }
+    let out_parts: Vec<str> = []
+    for i in start_idx..clean.len() {
+        out_parts.push(clean[i].clone())
+    }
+    .Ok(.Some(std.text.join(out_parts, "/")))
+}
+
+/// Safely extracts a `.tgz` archive into `dest_dir`:
+/// - Gzip-decompresses via `std.compress.gzip.decompress` with a bounded size cap.
+/// - Iterates `tar` entries via `tar.Reader.with_options(tar.Options.extract())`.
+/// - Strips a leading `package/` prefix from npm tarballs.
+/// - Enforces `ns.fs.resolve_contained_descendant(dest_dir, rel_path)` (blocking `../` and absolute paths).
+/// - Writes every regular file atomically and returns the list of written file paths.
+pub fn extract_tgz_safely(
+    tgz_bytes: [u8],
+    dest_dir: str,
+) -> Vec<str> needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let max_bytes = ns.platforms.archive.DEFAULT_MAX_TAR_BYTES
+    let tar_bytes = try {
+        std.compress.gzip.decompress(tgz_bytes, max_bytes)?
+    } catch {
+        e => fail ns.core.error.CliError.new(.Io, "NS_ARCHIVE_INVALID", "Invalid gzip archive: ${std.text.show(e)}")
+    }
+
+    ns.fs.ensure_dir(dest_dir)?
+
+    let reader = tar.Reader.with_options(tar.Options.extract())
+    reader.push(tar_bytes.view_of())
+    reader.finish()
+
+    let written_files: Vec<str> = []
+    let cur_target: Option<str> = .None
+    let cur_buf: Vec<u8> = []
+    let total_written: u64 = 0
+
+    loop {
+        let step = try {
+            reader.next()?
+        } catch {
+            tar.Error.PathRejected { at, .. } => {
+                cleanup_extracted_files(written_files)
+                fail ns.core.error.CliError.new(.Usage, "NS_PATH_ESCAPE", "Rejected unsafe tar entry path at byte offset $at")
+            }
+            tar.Error.LinkRejected { at, .. } => {
+                cleanup_extracted_files(written_files)
+                fail ns.core.error.CliError.new(.Usage, "NS_PATH_ESCAPE", "Rejected unsafe tar link target at byte offset $at")
+            }
+            other => {
+                cleanup_extracted_files(written_files)
+                fail ns.core.error.CliError.new(.Io, "NS_ARCHIVE_INVALID", "Invalid tar archive: ${std.text.show(other)}")
+            }
+        }
+        match step {
+            .Entry { header } => {
+                cur_target = .None
+                cur_buf = []
+                match header.kind {
+                    .Symlink | .Hardlink => {}
+                    .Directory => {
+                        match strip_package_prefix_checked(header.path) {
+                            .Err(err) => {
+                                cleanup_extracted_files(written_files)
+                                fail err
+                            }
+                            .Ok(.None) => {}
+                            .Ok(.Some(rel)) => {
+                                match try ns.fs.resolve_contained_descendant(dest_dir, rel) {
+                                    .Err(err) => {
+                                        cleanup_extracted_files(written_files)
+                                        fail err
+                                    }
+                                    .Ok(target) => {
+                                        ns.fs.ensure_dir(target)?
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Regular => {
+                        if header.size > max_bytes || total_written > max_bytes - header.size {
+                            cleanup_extracted_files(written_files)
+                            fail ns.core.error.CliError.new(.Io, "NS_ARCHIVE_INVALID", "Archive exceeds safety byte limit")
+                        }
+                        match strip_package_prefix_checked(header.path) {
+                            .Err(err) => {
+                                cleanup_extracted_files(written_files)
+                                fail err
+                            }
+                            .Ok(.None) => {}
+                            .Ok(.Some(rel)) => {
+                                match try ns.fs.resolve_contained_descendant(dest_dir, rel) {
+                                    .Err(err) => {
+                                        cleanup_extracted_files(written_files)
+                                        fail err
+                                    }
+                                    .Ok(target) => {
+                                        cur_target = .Some(target)
+                                        cur_buf = Vec.with_capacity_u8(header.size)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Data { at, len } => {
+                if cur_target is .Some(_) && len > 0 {
+                    let bv = reader.buffer()
+                    cur_buf.push_bytes(bv[at..(at + len)])
+                }
+            }
+            .EntryEnd => {
+                if cur_target is .Some(target) {
+                    let payload = move cur_buf
+                    total_written += payload.len()
+                    cur_buf = []
+                    match try ns.fs.write_bytes_atomic(target, payload) {
+                        .Ok(()) => {
+                            written_files.push(target.clone())
+                        }
+                        .Err(err) => {
+                            cleanup_extracted_files(written_files)
+                            fail err
+                        }
+                    }
+                    cur_target = .None
+                }
+            }
+            .End => {
+                if (try reader.expect_end()) is .Err(e) {
+                    cleanup_extracted_files(written_files)
+                    fail ns.core.error.CliError.new(.Io, "NS_ARCHIVE_INVALID", "Invalid tar trailer: ${std.text.show(e)}")
+                }
+                break
+            }
+            .NeedMore => {
+                cleanup_extracted_files(written_files)
+                fail ns.core.error.CliError.new(.Io, "NS_ARCHIVE_INVALID", "Unexpected end of tar archive")
+            }
+        }
+    }
+
+    written_files
+}
+
 priv struct TarballFetchSpec {
     pub pkg_spec: str
     pub dest_dir: str
@@ -226,14 +416,15 @@ priv fn try_fetch_and_extract_npm_tarball(
         program: npm_exe,
         args: ["pack", spec.pkg_spec.clone(), "--pack-destination", tmp_dir.clone()],
         cwd: .Some(tmp_dir.clone()),
+        timeout_ms: .Some(60_000u64),
     })
     let ok = false
     if packed_res is .Ok(out) && out.exit_code == 0 {
         if find_first_tgz(tmp_dir) is .Some(tgz_path) {
             if (try ns.fs.read_bytes_cli(tgz_path)) is .Ok(bytes) {
-                match try ns.platforms.archive.extract_tgz_strip_top(bytes.view_of(), spec.dest_dir) {
-                    .Ok(rep) => {
-                        ok = rep.files_written > 0
+                match try extract_tgz_safely(bytes.view_of(), spec.dest_dir) {
+                    .Ok(written) => {
+                        ok = !written.is_empty()
                     }
                     .Err(err) => {
                         ns.core.progress.ProgressSink.emit(.LogLine {
@@ -253,15 +444,15 @@ priv fn try_fetch_and_extract_npm_tarball(
 priv fn classify_template_flavor(template_pkg: str) -> (str, bool) {
     let low = std.text.ascii_lower_str(template_pkg)
     let is_vision = low.contains("vision")
-    let fw = if low.ends_with("-ng") || low.contains("-angular") {
+    let fw = if low.ends_with("-ng") || low.contains("-ng-") || low.contains("angular") {
         "ng"
-    } else if low.ends_with("-vue") {
+    } else if low.ends_with("-vue") || low.contains("-vue-") || low == "vue" {
         "vue"
-    } else if low.ends_with("-react") {
+    } else if low.ends_with("-react") || low.contains("-react-") || low == "react" {
         "react"
-    } else if low.ends_with("-svelte") {
+    } else if low.ends_with("-svelte") || low.contains("-svelte-") || low == "svelte" {
         "svelte"
-    } else if low.ends_with("-solid") {
+    } else if low.ends_with("-solid") || low.contains("-solid-") || low == "solid" {
         "solid"
     } else if low.ends_with("-ts") || low.contains("-typescript") {
         "ts"
@@ -457,12 +648,17 @@ priv fn json_f64_field(obj: std.json.Value, key: str, fallback: f64) -> f64 {
     }
 }
 
+priv enum DecodedResourceImage {
+    NativePng(ns.platforms.png.RgbaImage)
+    FallbackImage(image.Image)
+}
+
 priv fn process_image_def_array(
     defs_val: std.json.Value,
     platform_key: str,
     section_key: str,
     platform_res_dir: str,
-    source_img: view image.Image,
+    source_img: DecodedResourceImage,
     explicit_bg: Option<ns.platforms.images.Rgba>,
     mut ios_sets: Map<str, Vec<ns.platforms.images.IosAssetEntry>>,
     mut created: Vec<str>,
@@ -553,21 +749,47 @@ priv fn process_image_def_array(
                     } else {
                         default_bg
                     }
-                    let rendered = ns.platforms.images.render_resource_image(
-                        source_img,
-                        out_w,
-                        out_h,
-                        resize_op,
-                        scale_factor,
-                        bg_for_entry,
-                        opaque_rgb,
-                    )?
-                    let encoded = ns.platforms.images.encode_image_for_path(
-                        rendered,
-                        target_path,
-                        bg_for_entry,
-                        92u32,
-                    )?
+                    let low_target = std.text.ascii_lower_str(target_path)
+                    let encoded: Vec<u8> = match source_img {
+                        .NativePng(png_src) => {
+                            let rendered = ns.platforms.png.render_resource_rgba(
+                                png_src,
+                                out_w,
+                                out_h,
+                                resize_op,
+                                scale_factor,
+                                (bg_for_entry.r, bg_for_entry.g, bg_for_entry.b, bg_for_entry.a),
+                                opaque_rgb,
+                            )
+                            if low_target.ends_with(".jpg") || low_target.ends_with(".jpeg") {
+                                let img_view = image.Image {
+                                    w: rendered.width,
+                                    h: rendered.height,
+                                    pixels: rendered.pixels.clone(),
+                                }
+                                ns.platforms.images.encode_image_for_path(img_view, target_path, bg_for_entry, 92u32)?
+                            } else {
+                                ns.platforms.png.encode_png(rendered)?
+                            }
+                        }
+                        .FallbackImage(img_src) => {
+                            let rendered = ns.platforms.images.render_resource_image(
+                                img_src,
+                                out_w,
+                                out_h,
+                                resize_op,
+                                scale_factor,
+                                bg_for_entry,
+                                opaque_rgb,
+                            )?
+                            ns.platforms.images.encode_image_for_path(
+                                rendered,
+                                target_path,
+                                bg_for_entry,
+                                92u32,
+                            )?
+                        }
+                    }
                     ns.fs.write_bytes_atomic(target_path, encoded)?
                     created.push(target_path)
 
@@ -613,7 +835,7 @@ priv fn process_platform_image_defs(
     platform_key: str,
     platform_res_dir: str,
     kind: ns.core.ports.ResourceKind,
-    source_img: view image.Image,
+    source_img: DecodedResourceImage,
     explicit_bg: Option<ns.platforms.images.Rgba>,
     mut created: Vec<str>,
 ) needs { std.sys.Fs } fails { ns.core.error.CliError } {
@@ -775,7 +997,7 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
             let _ = ns.fs.copy_dir_recursive(req.template, project_dir)?
         } else if is_tarball_path(req.template) && ns.fs.is_file(req.template) {
             let raw_tgz = ns.fs.read_bytes_cli(req.template)?
-            let _ = ns.platforms.archive.extract_tgz_strip_top(raw_tgz.view_of(), project_dir)?
+            let _ = extract_tgz_safely(raw_tgz.view_of(), project_dir)?
             substitute_project_identity(project_dir, safe_name, escaped_app_id)?
         } else {
             let fetched = if !req.ignore_scripts {
@@ -842,7 +1064,7 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
             let _ = ns.fs.copy_dir_recursive(tpl_trimmed, plugin_dir)?
         } else if !tpl_trimmed.is_empty() && is_tarball_path(tpl_trimmed) && ns.fs.is_file(tpl_trimmed) {
             let raw_tgz = ns.fs.read_bytes_cli(tpl_trimmed)?
-            let _ = ns.platforms.archive.extract_tgz_strip_top(raw_tgz.view_of(), plugin_dir)?
+            let _ = extract_tgz_safely(raw_tgz.view_of(), plugin_dir)?
             substitute_project_identity(plugin_dir, safe_name, sanitize_app_id(safe_name, .None))?
         } else {
             let pkg_spec = if tpl_trimmed.is_empty() { "nativescript-plugin-seed" } else { tpl_trimmed }
@@ -1034,7 +1256,11 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
             )
         }
         let src_bytes = ns.fs.read_bytes_cli(source_image)?
-        let source_img = ns.platforms.images.decode_image_bytes(src_bytes.view_of())?
+        let source_img: DecodedResourceImage = if ns.platforms.png.is_png_bytes(src_bytes.view_of()) {
+            .NativePng(ns.platforms.png.decode_png(src_bytes.view_of())?)
+        } else {
+            .FallbackImage(ns.platforms.images.decode_image_bytes(src_bytes.view_of())?)
+        }
         let explicit_bg: Option<ns.platforms.images.Rgba> = match background {
             .Some(bg) if !bg.trim().is_empty() => .Some(ns.platforms.images.parse_css_color(bg.trim())?)
             _ => .None

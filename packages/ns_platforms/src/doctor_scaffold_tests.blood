@@ -329,21 +329,21 @@ test "scaffold_generate_resources_update_android_and_init_tests" {
             "[{\"name\":\"vitest\",\"framework\":\"vitest\",\"version\":\"~4.1.10\"},{\"name\":\"@valor/nativescript-websockets\",\"framework\":\"vitest\",\"version\":\"^2.0.3\",\"saveInDependencies\":true}]",
         )?
 
-        // 1. generate_resources with a real 64x64 PNG and exact pixel dimension checks + iOS Contents.json
+        // 1. generate_resources with a real 64x64 PNG via pure-Blood ns.platforms.png codec + iOS Contents.json
         std.sys.Fs.make_dir_all("/app")?
-        let logo_img = ns.platforms.images.solid_image(64u32, 64u32, ns.platforms.images.Rgba { r: 220, g: 50, b: 50, a: 255 })?
-        let logo_png = ns.platforms.images.encode_image_for_path(logo_img, "/app/logo.png", ns.platforms.images.Rgba { r: 255, g: 255, b: 255, a: 255 }, 92u32)?
+        let logo_rgba = ns.platforms.png.solid_rgba(64u32, 64u32, (220u8, 50u8, 50u8, 255u8))
+        let logo_png = ns.platforms.png.encode_png(logo_rgba)?
         std.sys.Fs.write("/app/logo.png", logo_png)?
         let generated = ns.core.ports.ScaffoldService.generate_resources("/app", .Icons, "/app/logo.png", .Some("#1E90FF"))?
         assert generated.len() == 4
         let color_xml = std.sys.Fs.read_text("/app/App_Resources/Android/src/main/res/values/ic_launcher_background.xml")?
         assert color_xml.contains("#1E90FF")
         let and_bytes = std.sys.Fs.read("/app/App_Resources/Android/src/main/res/mipmap-hdpi/ic_launcher.png")?
-        let and_dec = ns.platforms.images.decode_image_bytes(and_bytes.view_of())?
-        assert and_dec.w == 72u32 && and_dec.h == 72u32
+        let and_dec = ns.platforms.png.decode_png(and_bytes.view_of())?
+        assert and_dec.width == 72u32 && and_dec.height == 72u32
         let ios_bytes = std.sys.Fs.read("/app/App_Resources/iOS/Assets.xcassets/AppIcon.appiconset/icon-60.png")?
-        let ios_dec = ns.platforms.images.decode_image_bytes(ios_bytes.view_of())?
-        assert ios_dec.w == 60u32 && ios_dec.h == 60u32
+        let ios_dec = ns.platforms.png.decode_png(ios_bytes.view_of())?
+        assert ios_dec.width == 60u32 && ios_dec.height == 60u32
         let contents_json = std.sys.Fs.read_text("/app/App_Resources/iOS/Assets.xcassets/AppIcon.appiconset/Contents.json")?
         assert contents_json.contains("icon-60.png")
 
@@ -410,5 +410,66 @@ test "scaffold_generate_resources_update_android_and_init_tests" {
         })?
         assert std.sys.Fs.exists("$js_dir/src/app.js")?
         assert !std.sys.Fs.exists("$js_dir/tsconfig.json")?
+
+        let vue_ts_dir = ns.core.ports.ScaffoldService.create_project(ns.core.ports.CreateProjectRequest {
+            name: "vuetsapp",
+            target_dir: "/tpls",
+            template: "@nativescript/template-vue-ts",
+            ignore_scripts: true,
+            init_git: false,
+        })?
+        assert std.sys.Fs.exists("$vue_ts_dir/src/components/Home.vue")?
+
+        let react_ts_dir = ns.core.ports.ScaffoldService.create_project(ns.core.ports.CreateProjectRequest {
+            name: "reacttsapp",
+            target_dir: "/tpls",
+            template: "@nativescript/template-react-ts",
+            ignore_scripts: true,
+            init_git: false,
+        })?
+        assert std.sys.Fs.exists("$react_ts_dir/src/components/MainStack.tsx")?
+    }
+}
+
+priv fn build_sample_template_tgz() -> Vec<u8> fails { tar.Error } {
+    let raw_tar: Vec<u8> = []
+    let w = tar.Writer.new()
+    let pkg = std.bytes.of_str("{\"name\":\"template-placeholder\",\"version\":\"1.0.0\"}")
+    let cfg = std.bytes.of_str("export default {\n  id: 'org.nativescript.placeholder',\n};\n")
+    w.write_entry(tar.Header.dir("package"), [], mut raw_tar)?
+    w.write_entry(tar.Header.file("package/package.json", pkg.len()), pkg.view_of(), mut raw_tar)?
+    w.write_entry(tar.Header.file("package/nativescript.config.ts", cfg.len()), cfg.view_of(), mut raw_tar)?
+    w.finish(mut raw_tar)?
+    std.compress.gzip.compress(raw_tar.view_of())
+}
+
+priv fn build_tarslip_tgz() -> Vec<u8> fails { tar.Error } {
+    let raw_tar: Vec<u8> = []
+    let w = tar.Writer.with_options(tar.Options.raw())
+    let good = std.bytes.of_str("ok")
+    let evil = std.bytes.of_str("pwned")
+    w.write_entry(tar.Header.file("package/safe.txt", good.len()), good.view_of(), mut raw_tar)?
+    w.write_entry(tar.Header.file("../evil.txt", evil.len()), evil.view_of(), mut raw_tar)?
+    w.finish(mut raw_tar)?
+    std.compress.gzip.compress(raw_tar.view_of())
+}
+
+test "scaffold_extract_tgz_safely_strips_package_prefix_and_blocks_tarslip" {
+    let good_tgz = build_sample_template_tgz()?
+    let evil_tgz = build_tarslip_tgz()?
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+    } {
+        let written = extract_tgz_safely(good_tgz.view_of(), "/out/my-app")?
+        assert written.len() == 2
+        assert std.sys.Fs.exists("/out/my-app/package.json")?
+        assert std.sys.Fs.exists("/out/my-app/nativescript.config.ts")?
+        assert !std.sys.Fs.exists("/out/my-app/package")?
+
+        let evil_res = try extract_tgz_safely(evil_tgz.view_of(), "/out/evil-app")
+        assert evil_res.is_err()
+        assert !std.sys.Fs.exists("/out/evil.txt")?
+        assert !std.sys.Fs.exists("/out/evil-app/safe.txt")?
     }
 }
