@@ -417,14 +417,31 @@ declare global {
 			packagePath: string;
 		}
 
+		interface IApplicationInstalledOptions extends Partial<IApplicationData> {
+			release?: boolean;
+			packaged?: boolean;
+		}
+
+		interface IValidBuildOutputHint {
+			packageNames: string[];
+			regexes?: RegExp[];
+		}
+
 		interface IDeviceApplicationManager extends NodeJS.EventEmitter {
 			getInstalledApplications(): Promise<string[]>;
-			isApplicationInstalled(appIdentifier: string): Promise<boolean>;
+			isApplicationInstalled(
+				appIdentifier: string,
+				options?: IApplicationInstalledOptions,
+			): Promise<boolean>;
 			/**
 			 * Whether the installed app runs from `directory` (Windows debug builds are registered in
 			 * place from their build output). Platforms that copy the app onto the device don't have it.
 			 */
-			isRegisteredFrom?(appIdentifier: string, directory: string): Promise<boolean>;
+			isRegisteredFrom?(
+				appIdentifier: string,
+				directory: string,
+				validBuildOutputData?: IValidBuildOutputHint,
+			): Promise<boolean>;
 			installApplication(
 				packageFilePath: string,
 				appIdentifier?: string,

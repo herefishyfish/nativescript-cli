@@ -1,19 +1,31 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { spawn } from "child_process";
+import { ChildProcess } from "child_process";
 import { ApplicationManagerBase } from "../application-manager-base";
-import {
-	IHooksService,
-	IChildProcess,
-	IDictionary,
-	ISpawnResult,
-} from "../../declarations";
+import { IHooksService, IChildProcess, IDictionary } from "../../declarations";
 import { IBuildData } from "../../../definitions/build";
 import { ICleanupService } from "../../../definitions/cleanup-service";
 import { IOptions } from "../../../declarations";
 import { ISpawnCommandInfo } from "../../../detached-processes/cleanup-process-definitions";
 import { getWindowsExecutableName } from "./windows-executable";
+import { WindowsLogRelay, attachPipedOutput } from "./windows-log-relay";
+import {
+	buildStopExeCleanupCommand,
+	exeLocalStateDir,
+	getCliStartTime,
+	hasUnpackagedBuildOutput,
+	installAppxPackage,
+	listInstalledAppxPackageNames,
+	packagedLocalStateDir,
+	queryAppxPackage,
+	registerLooseAppxLayout,
+	removeAppxPackage,
+	sameWindowsPath,
+	stopProcessesOfExe,
+	terminateChildProcess,
+	waitForFileUnlock,
+} from "./windows-process";
 
 // LocalState sentinel files shared with the app host (RuntimeHost.cs).
 export const WINDOWS_INSPECTOR_MARKER = "ns-inspector";
@@ -26,29 +38,36 @@ export const WINDOWS_LIVESYNC_MARKER = "ns-livesync";
 // (DevSessionWatchdog.cs), so a killed CLI doesn't leave the app running.
 export const WINDOWS_DEV_SESSION_MARKER = "ns-dev-session";
 
-// Start time (Unix ms) of this CLI process, as the app reads it from the process. Resolved once.
-let cliStartTime: Promise<number> | null = null;
+type RegisteredWindowsApp =
+	| { kind: "exe"; exePath: string; localStateDir: string | null }
+	| {
+			kind: "msix";
+			pfn: string;
+			installLocation: string;
+			localStateDir: string | null;
+	  };
 
-// Ends the processes started from $exe, and no others: an app with the same name started from
-// another folder (another checkout, another app) is left alone.
-const STOP_PROCESSES_OF_EXE =
-	"Get-Process -Name ([WildcardPattern]::Escape([IO.Path]::GetFileNameWithoutExtension($exe))) -ErrorAction SilentlyContinue | " +
-	"Where-Object { $_.Path -eq $exe } | " +
-	"ForEach-Object { $_.Kill(); [void]$_.WaitForExit(10000) }";
-
-const samePath = (a: string, b: string): boolean =>
-	path.resolve(a).replace(/[\\/]+$/, "").toLowerCase() ===
-	path.resolve(b).replace(/[\\/]+$/, "").toLowerCase();
+function isExeBuildOutput(
+	validBuildOutputData?: Mobile.IValidBuildOutputHint,
+): boolean {
+	return !!(
+		validBuildOutputData?.packageNames?.length &&
+		validBuildOutputData.packageNames.every((name) =>
+			name.toLowerCase().endsWith(".exe"),
+		)
+	);
+}
 
 export class WindowsApplicationManager extends ApplicationManagerBase {
-	private _runningPid: number | null = null;
-	// Keyed by appId so multiple UWP apps don't stomp each other's cached PFN.
-	private _packageFamilyNames: Map<string, string> = new Map();
-	// Folder each app's package is registered from (bin\ for a debug run), keyed like the PFNs.
-	private _installLocations: Map<string, string> = new Map();
-	// Populated by installApplication for .exe builds; keyed by both appIdentifier
-	// and exe-basename so the two lookup paths in startApplication both work.
-	private _installedExePaths: IDictionary<string> = {};
+	public readonly logRelay: WindowsLogRelay;
+
+	// Keyed strictly by appId so two apps with the same projectName never collide.
+	private _apps: Map<string, RegisteredWindowsApp> = new Map();
+	private _activeAppId: string | null = null;
+	private _runningProcess: ChildProcess | null = null;
+	private _runningProcessCleanupRegistered = false;
+	private _launchGeneration = 0;
+	private _detachPipedOutputs: (() => void)[] = [];
 	// The stop scheduled for when the CLI exits, per app.
 	private _stopOnExit: Map<string, ISpawnCommandInfo> = new Map();
 
@@ -62,45 +81,65 @@ export class WindowsApplicationManager extends ApplicationManagerBase {
 		private $options?: IOptions,
 	) {
 		super($logger, $hooksService, $deviceLogProvider);
+		this.logRelay = new WindowsLogRelay($deviceLogProvider);
 	}
 
 	public async getInstalledApplications(): Promise<string[]> {
-		try {
-			const result = await this.$childProcess.spawnFromEvent(
-				"powershell.exe",
-				[
-					"-NoProfile",
-					"-Command",
-					// Package Name is the app id (config `id` / `windows.id`).
-					"Get-AppxPackage | Select-Object -ExpandProperty Name",
-				],
-				"close",
-				{},
-				{ throwError: false },
-			);
-			return (result.stdout || "")
-				.split(/\r?\n/)
-				.map((s: string) => s.trim())
-				.filter(Boolean);
-		} catch {
-			return [];
-		}
+		return listInstalledAppxPackageNames(this.$childProcess);
 	}
 
-	// The base class checks getInstalledApplications(), which only knows about UWP
-	// packages. Override so that EXE-based apps registered via installApplication()
-	// are also considered "installed" without a PowerShell round-trip.
-	public async isApplicationInstalled(appIdentifier: string): Promise<boolean> {
-		if (
-			appIdentifier &&
-			Object.prototype.hasOwnProperty.call(
-				this._installedExePaths,
-				appIdentifier,
-			)
-		) {
-			return true;
+	// Unpackaged EXEs are not in the Appx database; check in-memory registrations and unpackaged
+	// project outputs (e.g. `ns debug windows --start` in a fresh CLI process) before falling back
+	// to Get-AppxPackage. Packaged/release checks never accept an in-memory EXE registration.
+	public async isApplicationInstalled(
+		appIdentifier: string,
+		options?: Mobile.IApplicationInstalledOptions,
+	): Promise<boolean> {
+		const wantsPackaged = !!(
+			options?.release ||
+			options?.packaged ||
+			this.$options?.release ||
+			this.$options?.packaged
+		);
+		if (!wantsPackaged && appIdentifier) {
+			const registered = this._apps.get(appIdentifier);
+			if (registered?.kind === "exe") {
+				return fs.existsSync(registered.exePath);
+			}
+			if (!registered && options?.projectName) {
+				const exeName = getWindowsExecutableName(options.projectName);
+				const stateDir = exeLocalStateDir(exeName);
+				const hasDebugMarker = !!(
+					stateDir &&
+					fs.existsSync(path.join(stateDir, WINDOWS_DEBUGGER_STARTED_MARKER))
+				);
+				if (
+					hasDebugMarker ||
+					hasUnpackagedBuildOutput(
+						options.projectDir,
+						options.projectName,
+						exeName,
+					)
+				) {
+					return true;
+				}
+			}
 		}
 		return super.isApplicationInstalled(appIdentifier);
+	}
+
+	// Unpackaged EXEs are not in the Appx database; skip the base class's
+	// isApplicationInstalled / uninstallApplication PowerShell round-trips.
+	public async reinstallApplication(
+		appIdentifier: string,
+		packageFilePath: string,
+		buildData?: IBuildData,
+	): Promise<void> {
+		if (packageFilePath?.toLowerCase().endsWith(".exe")) {
+			await this.installApplication(packageFilePath, appIdentifier, buildData);
+			return;
+		}
+		await super.reinstallApplication(appIdentifier, packageFilePath, buildData);
 	}
 
 	public async installApplication(
@@ -114,135 +153,57 @@ export class WindowsApplicationManager extends ApplicationManagerBase {
 				packageFilePath,
 				path.extname(packageFilePath),
 			);
-			if (appIdentifier) {
-				this._installedExePaths[appIdentifier] = packageFilePath;
-			}
-			// Secondary key so the projectName-based lookup in startApplication works
-			// even when appIdentifier differs from the exe filename.
-			this._installedExePaths[exeBase] = packageFilePath;
+			const key = appIdentifier || exeBase;
+			this._apps.set(key, {
+				kind: "exe",
+				exePath: packageFilePath,
+				localStateDir: exeLocalStateDir(exeBase),
+			});
+			this._activeAppId = key;
 			return;
 		}
 
-		this.$logger.info(`[Windows] Installing MSIX/APPX from: ${packageFilePath}`);
-		// Two distinct artifact shapes reach here (see WindowsProjectService's
-		// getValidBuildOutputData): a debug build resolves to the loose bin/ output's
-		// AppxManifest.xml, meant for `-Register` (in-place dev registration; no signature
-		// validation, matches "AppxManifest.xml triggers Add-AppxPackage -Register (dev flow)");
-		// a release build resolves to the packaged .msix/.msixupload under AppPackages/, which
-		// `-Register` rejects outright ("An invalid manifest file name was passed to this
-		// function") and which instead needs a plain package install via `-Path`. Exactly what
-		// the generated Install.ps1/Add-AppDevPackage.ps1 next to it do. A `-Path` install of an
-		// unsigned release package still fails signature validation (0x800B0100); that's expected
-		// pass `--certificate`/`--certificate-thumbprint` at build time for a sideloadable
-		// release package, this isn't something the install step can paper over.
-		const isLooseManifest = packageFilePath.toLowerCase().endsWith("appxmanifest.xml");
-		// Thread through any Dependencies\<arch>\*.msix (e.g. the Windows App SDK runtime
-		// framework package) the same way Add-AppDevPackage.ps1 does via `-DependencyPath`.
-		// Needed on a machine that doesn't already have that framework package installed.
-		const arch = process.arch === "arm64" ? "arm64" : "x64";
-		const dependencyDir = path.join(path.dirname(packageFilePath), "Dependencies", arch);
-		if (isLooseManifest) {
-			await this._registerLooseLayout(packageFilePath, appIdentifier);
-			return;
-		}
-		// A package install doesn't replace a development registration of the same version
-		// (0x80073CFB), so the existing package is removed first.
-		if (appIdentifier) {
-			try {
-				this.$logger.info(`[Windows] Attempting to remove existing package: ${appIdentifier}`);
-				await this.uninstallApplication(appIdentifier);
-			} catch (err) {
-				this.$logger.warn(`[Windows] Pre-install uninstall failed: ${err}`);
-			}
-		}
-		const addAppxCommand = fs.existsSync(dependencyDir)
-			? "$deps = Get-ChildItem -LiteralPath $env:NS_APPX_DEPS -Filter *.msix -ErrorAction SilentlyContinue; " +
-				"if ($deps) { Add-AppxPackage -Path $env:NS_APPX_PATH -DependencyPath $deps.FullName -ForceApplicationShutdown } " +
-				"else { Add-AppxPackage -Path $env:NS_APPX_PATH -ForceApplicationShutdown }"
-			: "Add-AppxPackage -Path $env:NS_APPX_PATH -ForceApplicationShutdown";
-		await this._powershell(
-			addAppxCommand,
-			{ NS_APPX_PATH: packageFilePath, NS_APPX_DEPS: dependencyDir },
-			true,
+		this.$logger.info(
+			`[Windows] Installing MSIX/APPX from: ${packageFilePath}`,
 		);
-		// Pre-warm the PFN cache so startApplication does not need to resolve it.
-		if (appIdentifier) {
-			this._packageFamilyNames.delete(appIdentifier);
-			this._installLocations.delete(appIdentifier);
-			await this._resolvePackageFamilyName(appIdentifier);
-		}
-	}
-
-	/**
-	 * Registers the loose debug layout (bin\AppxManifest.xml) in place, keeping the app's LocalState,
-	 * which Remove-AppxPackage deletes:
-	 * - Re-registering the folder the package already runs from updates it when only its files
-	 *   changed.
-	 * - A changed manifest can't be re-registered at the same version (0x80073CFB), so the
-	 *   development package is removed with -PreserveApplicationData and registered again.
-	 * - A package of the same name registered from elsewhere (another checkout, a release install)
-	 *   is removed first: -Register of a different folder keeps the old registration.
-	 * Anything else falls back to uninstalling and registering.
-	 */
-	private async _registerLooseLayout(
-		manifestPath: string,
-		appIdentifier?: string,
-	): Promise<void> {
-		const register =
-			"Add-AppxPackage -ForceApplicationShutdown -Register -Path $env:NS_APPX_PATH";
-		const values = { NS_APPX_PATH: manifestPath, NS_APP_ID: appIdentifier ?? "" };
-		if (!appIdentifier) {
-			await this._powershell(register, values, true);
-			return;
-		}
-		const script =
-			"$ErrorActionPreference = 'Stop'; " +
-			"$dir = [IO.Path]::GetFullPath((Split-Path -Parent $env:NS_APPX_PATH)).TrimEnd('\\'); " +
-			"$name = [WildcardPattern]::Escape($env:NS_APP_ID); " +
-			"Get-AppxPackage -Name $name | " +
-			"Where-Object { -not $_.IsDevelopmentMode -or [IO.Path]::GetFullPath($_.InstallLocation).TrimEnd('\\') -ne $dir } | " +
-			"ForEach-Object { 'Removing ' + $_.PackageFullName + ' registered from ' + $_.InstallLocation; Remove-AppxPackage -Package $_.PackageFullName }; " +
-			`try { ${register} } catch { ` +
-			"$own = @(Get-AppxPackage -Name $name); if ($own.Count -eq 0) { throw }; " +
-			"'The manifest changed: registering ' + $env:NS_APP_ID + ' again, keeping its data'; " +
-			"$own | ForEach-Object { Remove-AppxPackage -Package $_.PackageFullName -PreserveApplicationData }; " +
-			`${register} }`;
-		try {
-			const result = await this._powershell(script, values, true);
-			for (const line of (result.stdout || "").split(/\r?\n/)) {
-				if (line.trim()) {
-					this.$logger.info(`[Windows] ${line.trim()}`);
+		if (packageFilePath.toLowerCase().endsWith("appxmanifest.xml")) {
+			await registerLooseAppxLayout(
+				this.$childProcess,
+				packageFilePath,
+				appIdentifier,
+				this.$logger,
+			);
+		} else {
+			// A package install doesn't replace a development registration of the same version
+			// (0x80073CFB), so the existing package is removed first.
+			if (appIdentifier) {
+				try {
+					this.$logger.info(
+						`[Windows] Attempting to remove existing package: ${appIdentifier}`,
+					);
+					await this.uninstallApplication(appIdentifier);
+				} catch (err) {
+					this.$logger.warn(`[Windows] Pre-install uninstall failed: ${err}`);
 				}
 			}
-		} catch (err) {
-			this.$logger.warn(
-				`[Windows] Could not register ${appIdentifier} in place, reinstalling it: ${err}`,
-			);
-			await this.uninstallApplication(appIdentifier);
-			await this._powershell(register, values, true);
+			await installAppxPackage(this.$childProcess, packageFilePath);
 		}
-		this._packageFamilyNames.delete(appIdentifier);
-		this._installLocations.delete(appIdentifier);
-		await this._resolvePackageFamilyName(appIdentifier);
+		if (appIdentifier) {
+			this._apps.delete(appIdentifier);
+			await this._resolvePackageFamilyName(appIdentifier);
+			this._activeAppId = appIdentifier;
+		}
 	}
 
 	public async uninstallApplication(appIdentifier: string): Promise<void> {
-		// Clean up EXE registration so isApplicationInstalled returns false.
-		delete this._installedExePaths[appIdentifier];
-		this._packageFamilyNames.delete(appIdentifier);
-		this._installLocations.delete(appIdentifier);
-
-		// -Name takes wildcards: escape the id so only this package is removed.
-		await this._powershell(
-			"Get-AppxPackage -Name ([WildcardPattern]::Escape($env:NS_APP_ID)) | Remove-AppxPackage",
-			{ NS_APP_ID: appIdentifier },
-			false,
-		);
+		this._apps.delete(appIdentifier);
+		if (this._activeAppId === appIdentifier) {
+			this._activeAppId = null;
+		}
+		await removeAppxPackage(this.$childProcess, appIdentifier);
 	}
 
-	// Explicit override matching the interface contract (IStartApplicationData)
-	// rather than relying on the base-class forwarding appData typed as the
-	// narrower IApplicationData, which would silently drop waitForDebugger.
+	// Explicit override matching IStartApplicationData so waitForDebugger is preserved.
 	public async restartApplication(
 		appData: Mobile.IStartApplicationData,
 	): Promise<void> {
@@ -251,23 +212,14 @@ export class WindowsApplicationManager extends ApplicationManagerBase {
 	}
 
 	/**
-	 * Returns the path of the runtime's trace log for the most recently started app.
-	 * The runtime writes console.log to ApplicationData.LocalFolder (LocalState), alongside the
-	 * crash/panic/lastcalls logs. NOTE: earlier builds assumed a UWP app's GetTempPathW() virtualises
-	 * to AC\Temp, but the app is `runFullTrust` (not an app container), so GetTempPathW() resolves to
-	 * the *system* temp, which is neither AC\Temp nor a path the CLI could reliably find. The runtime
-	 * now targets LocalState explicitly (runtime_set_local_folder → set_log_dir), so pin that here.
-	 * Falls back to the system temp path when no PFN is known (unpackaged EXE).
+	 * Returns console.log in the active app's local-state dir (%LOCALAPPDATA%\<exeName> for
+	 * unpackaged EXEs or Packages\<PFN>\LocalState for MSIX), falling back to os.tmpdir().
 	 */
 	public getLogFilePath(): string {
-		if (this._packageFamilyNames.size > 0) {
-			const pfn = this._packageFamilyNames.values().next().value as string;
-			const localAppData = process.env.LOCALAPPDATA;
-			if (localAppData && pfn) {
-				return path.join(localAppData, "Packages", pfn, "LocalState", "console.log");
-			}
+		const localStateDir = this._getActiveLocalStateDir();
+		if (localStateDir) {
+			return path.join(localStateDir, "console.log");
 		}
-
 		const systemConsoleLog = path.join(os.tmpdir(), "console.log");
 		const systemLegacyLog = path.join(os.tmpdir(), "ns_trace.log");
 		if (fs.existsSync(systemConsoleLog)) return systemConsoleLog;
@@ -275,130 +227,211 @@ export class WindowsApplicationManager extends ApplicationManagerBase {
 		return systemConsoleLog;
 	}
 
-	/**
-	 * Returns the path of the C# crash/exception log written by CrashDiagnostics.
-	 * Lives in LocalState (persistent app data).
-	 * Returns null when no PFN is known (e.g. unpackaged EXE targets).
-	 */
+	/** Returns nativescript-crash.log in the active app's local-state dir, or null if unknown. */
 	public getCrashLogPath(): string | null {
-		if (this._packageFamilyNames.size > 0) {
-			const pfn = this._packageFamilyNames.values().next().value as string;
-			const localAppData = process.env.LOCALAPPDATA;
-			if (localAppData && pfn) {
-				return path.join(localAppData, "Packages", pfn, "LocalState", "nativescript-crash.log");
-			}
-		}
-		return null;
+		const localStateDir = this._getActiveLocalStateDir();
+		return localStateDir
+			? path.join(localStateDir, "nativescript-crash.log")
+			: null;
 	}
 
 	public async startApplication(
 		appData: Mobile.IStartApplicationData,
 	): Promise<void> {
-		const exeCandidate =
-			(appData.appId && this._installedExePaths[appData.appId]) ||
-			(appData.projectName && this._installedExePaths[appData.projectName]);
+		const appKey =
+			appData.appId ||
+			(appData.projectName
+				? getWindowsExecutableName(appData.projectName)
+				: "");
+		const registered = appKey ? this._apps.get(appKey) : undefined;
+		const exeCandidate = registered?.kind === "exe" ? registered.exePath : null;
 		const isExe = !!(exeCandidate && fs.existsSync(exeCandidate));
+		const ownsSession = this._ownsSession(appData);
 
-		// For UWP, pre-populate the PFN cache before calling getLogFilePath() so
-		// that the truncation and the subsequent log stream restart both target the
-		// correct container TempState path instead of the system temp fallback.
-		if (!isExe) {
-			await this._resolvePackageFamilyName(appData.appId);
-		}
-
-		// Truncate the trace log so the streamer starts from a clean state each run.
-		try {
-			fs.writeFileSync(this.getLogFilePath(), "", "utf8");
-		} catch { /* ignore: log dir may not exist yet */ }
-
+		let localStateDir: string | null = null;
+		let resolvedPfn: string | null = null;
 		if (isExe) {
-			if (appData.waitForDebugger) {
-				this.$logger.info(
-					`[Windows] --debug-brk is not supported for EXE targets.`,
-				);
+			const exeBase = path.basename(
+				exeCandidate as string,
+				path.extname(exeCandidate as string),
+			);
+			localStateDir = exeLocalStateDir(exeBase);
+			if (appKey) {
+				this._apps.set(appKey, {
+					kind: "exe",
+					exePath: exeCandidate as string,
+					localStateDir,
+				});
 			}
-			this.$logger.info(`[Windows] Launching EXE: ${exeCandidate}`);
-			const proc = spawn(exeCandidate as string, [], { detached: true, stdio: "ignore" });
-			proc.unref();
-			this._runningPid = proc.pid ?? null;
-			const pid = proc.pid ? String(proc.pid) : null;
-			if (pid && this._ownsSession(appData)) {
-				await this.$cleanupService?.addKillProcess(pid);
-			}
-			// Clear stale PID when the process exits so stopApplication falls back to
-			// the Stop-Process path on the next restart instead of killing a reused PID.
-			proc.on("exit", () => {
-				if (this._runningPid === proc.pid) {
-					this._runningPid = null;
-				}
-				if (pid) {
-					this.$cleanupService?.removeKillProcess(pid).catch((): void => undefined);
-				}
-			});
 		} else {
-			// PFN already cached from the pre-resolve above; no extra round-trip.
-			const pfn = this._packageFamilyNames.get(appData.appId) ?? appData.appId;
-			// Any debug session starts the inspector; --debug-brk additionally signals break-on-start.
-			// Clear the last session's port so the debug service waits.
-			if (appData.debugMode || appData.waitForDebugger) {
-				this._deleteMarker(pfn, WINDOWS_DEBUGGER_STARTED_MARKER);
+			resolvedPfn = await this._resolvePackageFamilyName(appData.appId);
+			localStateDir = packagedLocalStateDir(resolvedPfn);
+		}
+		this._activeAppId = appKey || null;
+		this.logRelay.reset();
+
+		// Truncate trace and crash logs once before restarting the tailers so startup logs
+		// are never raced or replayed from a previous session.
+		for (const filePath of [this.getLogFilePath(), this.getCrashLogPath()]) {
+			if (filePath) {
+				try {
+					fs.writeFileSync(filePath, "", "utf8");
+				} catch {
+					/* ignore: log dir may not exist yet */
+				}
 			}
-			if (appData.debugMode) {
-				this._writeMarker(pfn, WINDOWS_INSPECTOR_MARKER);
-			}
-			if (appData.waitForDebugger) {
-				this._writeMarker(pfn, WINDOWS_DEBUGBREAK_MARKER);
-			}
-			if (this._ownsSession(appData)) {
-				await this._startDevSession(appData, pfn);
-			} else {
-				this._deleteMarker(pfn, WINDOWS_DEV_SESSION_MARKER);
-			}
-			// UWP apps are launched via shell:AppsFolder\<PFN>!<ApplicationId>.
-			// The ApplicationId comes from the <Application Id="..."> attribute in the manifest.
-			const appId = "App";
-			this.$logger.info(`[Windows] Launching UWP: ${pfn}!${appId}`);
-			const proc = spawn("explorer.exe", [`shell:AppsFolder\\${pfn}!${appId}`], {
-				detached: true,
-				stdio: "ignore",
-			});
-			proc.unref();
 		}
 
-		// Restart the log stream so the tailer picks up the correct path (UWP
-		// container TempState vs. system temp) and resets its offset to 0. Without
-		// this the tailer keeps the stale offset from device-discovery time and
-		// skips every log line written after the file was truncated above.
+		// Write or clear inspector / break-on-start markers; clearing on normal runs prevents
+		// an unconsumed marker from a previous crash from pausing the next launch.
+		if (appData.debugMode || appData.waitForDebugger) {
+			this._deleteMarker(localStateDir, WINDOWS_DEBUGGER_STARTED_MARKER);
+			this._writeMarker(localStateDir, WINDOWS_INSPECTOR_MARKER);
+		} else {
+			this._deleteMarker(localStateDir, WINDOWS_INSPECTOR_MARKER);
+		}
+		if (appData.waitForDebugger) {
+			this._writeMarker(localStateDir, WINDOWS_DEBUGBREAK_MARKER);
+		} else {
+			this._deleteMarker(localStateDir, WINDOWS_DEBUGBREAK_MARKER);
+		}
+		if (ownsSession) {
+			await this._startDevSession(
+				appData,
+				localStateDir,
+				isExe ? (exeCandidate as string) : null,
+			);
+		} else {
+			this._deleteMarker(localStateDir, WINDOWS_DEV_SESSION_MARKER);
+		}
+
 		if (this._restartLogStream) {
 			await this._restartLogStream();
+		}
+
+		if (isExe) {
+			await this._launchExe(exeCandidate as string, ownsSession);
+		} else {
+			const pfn = resolvedPfn ?? appData.appId;
+			this.$logger.info(`[Windows] Launching UWP: ${pfn}!App`);
+			const proc = this.$childProcess.spawn(
+				"explorer.exe",
+				[`shell:AppsFolder\\${pfn}!App`],
+				{ detached: true, stdio: "ignore" },
+			);
+			proc.unref();
+		}
+	}
+
+	private async _launchExe(
+		exePath: string,
+		ownsSession: boolean,
+	): Promise<void> {
+		const gen = ++this._launchGeneration;
+		this._detachRunningPipes();
+
+		this.$logger.info(`[Windows] Launching EXE: ${exePath}`);
+		const proc = this.$childProcess.spawn(exePath, [], {
+			cwd: path.dirname(exePath),
+			detached: !ownsSession,
+			stdio: ownsSession ? ["ignore", "pipe", "pipe"] : "ignore",
+		});
+
+		let exited = false;
+		let killRegistered = false;
+		const pid = proc.pid ? String(proc.pid) : null;
+
+		const clearRunning = () => {
+			exited = true;
+			if (this._runningProcess === proc) {
+				this._runningProcess = null;
+				this._runningProcessCleanupRegistered = false;
+			}
+			if (this._launchGeneration === gen) {
+				this._detachRunningPipes();
+			}
+			if (killRegistered && pid) {
+				killRegistered = false;
+				this.$cleanupService
+					?.removeKillProcess(pid)
+					.catch((): void => undefined);
+			}
+		};
+
+		// Attach exit/error listeners synchronously BEFORE awaiting addKillProcess so a
+		// fast exit or async spawn error is never missed.
+		proc.once("exit", clearRunning);
+		proc.once("error", (err) => {
+			this.$logger.warn(`[Windows] Failed to run EXE ${exePath}: ${err}`);
+			clearRunning();
+		});
+
+		if (ownsSession) {
+			const isActive = () => this._launchGeneration === gen;
+			this._detachPipedOutputs = [
+				attachPipedOutput(
+					proc.stdout,
+					(line) => this.logRelay.emit("pipe", line),
+					isActive,
+				),
+				attachPipedOutput(
+					proc.stderr,
+					(line) => this.logRelay.emit("pipe", line),
+					isActive,
+				),
+			];
+		} else {
+			proc.unref();
+		}
+
+		this._runningProcess = proc;
+		this._runningProcessCleanupRegistered = false;
+
+		if (pid && ownsSession && this.$cleanupService && !exited) {
+			await this.$cleanupService.addKillProcess(pid);
+			if (exited) {
+				await this.$cleanupService
+					.removeKillProcess(pid)
+					.catch((): void => undefined);
+			} else {
+				killRegistered = true;
+				if (this._runningProcess === proc) {
+					this._runningProcessCleanupRegistered = true;
+				}
+			}
 		}
 	}
 
 	public async stopApplication(
 		appData: Mobile.IApplicationData,
 	): Promise<void> {
-		if (this._runningPid) {
-			const pid = this._runningPid;
-			try {
-				process.kill(pid);
-			} catch {
-				/* already gone */
+		const registered = appData?.appId
+			? this._apps.get(appData.appId)
+			: undefined;
+		if (registered?.localStateDir) {
+			this._deleteMarker(registered.localStateDir, WINDOWS_DEV_SESSION_MARKER);
+		}
+
+		const proc = this._runningProcess;
+		const pid = proc?.pid ? String(proc.pid) : null;
+		const hadCleanup = this._runningProcessCleanupRegistered;
+		this._runningProcess = null;
+		this._runningProcessCleanupRegistered = false;
+		this._detachRunningPipes();
+		if (proc) {
+			await terminateChildProcess(proc);
+			if (hadCleanup && pid) {
+				await this.$cleanupService?.removeKillProcess(pid);
 			}
-			this._runningPid = null;
-			await this.$cleanupService?.removeKillProcess(String(pid));
-		} else {
-			const pfn = this._packageFamilyNames.get(appData.appId);
-			if (pfn) {
-				this._deleteMarker(pfn, WINDOWS_DEV_SESSION_MARKER);
-			}
-			const exePath = await this._getPackagedExePath(appData);
-			if (exePath) {
-				await this._powershell(
-					`$exe = $env:NS_EXE_PATH; ${STOP_PROCESSES_OF_EXE}`,
-					{ NS_EXE_PATH: exePath },
-					false,
-				);
-			}
+		}
+
+		const targetExePath =
+			registered?.kind === "exe"
+				? path.resolve(registered.exePath)
+				: await this._getPackagedExePath(appData);
+		if (targetExePath) {
+			await stopProcessesOfExe(this.$childProcess, targetExePath);
+			await waitForFileUnlock(targetExePath);
 		}
 	}
 
@@ -424,170 +457,174 @@ export class WindowsApplicationManager extends ApplicationManagerBase {
 		return {} as IDictionary<Mobile.IDebugWebViewInfo[]>;
 	}
 
-	private async _resolvePackageFamilyName(appId: string): Promise<string> {
-		if (!this._packageFamilyNames.get(appId)) {
-			await this._queryPackage(appId);
-		}
-		return this._packageFamilyNames.get(appId) ?? appId;
-	}
-
-	// Looks up the app's package and caches its family name and install location.
-	private async _queryPackage(
-		appId: string,
-	): Promise<{ installLocation: string; isDevelopmentMode: boolean } | null> {
-		try {
-			const result = await this._powershell(
-				"$id = $env:NS_APP_ID; $like = '*' + [WildcardPattern]::Escape($id) + '*'; " +
-					"$p = Get-AppxPackage | Where-Object { $_.Name -eq $id -or $_.PackageFullName -like $like } | Select-Object -First 1; " +
-					"if ($p) { $p.PackageFamilyName; $p.InstallLocation; $p.IsDevelopmentMode }",
-				{ NS_APP_ID: appId },
-				false,
-			);
-			const [pfn, installLocation, isDevelopmentMode] = (result.stdout || "")
-				.split(/\r?\n/)
-				.map((line: string) => line.trim());
-			if (!pfn) {
-				return null;
-			}
-			this._packageFamilyNames.set(appId, pfn);
-			if (installLocation) {
-				this._installLocations.set(appId, installLocation);
-			}
-			return {
-				installLocation: installLocation || "",
-				isDevelopmentMode: /^true$/i.test(isDevelopmentMode || ""),
-			};
-		} catch {
-			/* fall back to appId as the protocol target */
-			return null;
-		}
-	}
-
 	/**
-	 * Whether the app is registered for development from `directory` (the loose debug layout in
-	 * bin\). False when it was installed from a package, e.g. by a release run, or registered from
-	 * another folder, so that a debug run registers its own build again.
+	 * Whether the app is registered from `directory` matching the requested build output
+	 * (unpackaged EXE in-memory registration vs loose MSIX development registration in bin\).
+	 * Never lets an in-memory EXE entry satisfy a packaged MSIX or release check.
 	 */
 	public async isRegisteredFrom(
 		appIdentifier: string,
 		directory: string,
+		validBuildOutputData?: Mobile.IValidBuildOutputHint,
 	): Promise<boolean> {
-		if (Object.prototype.hasOwnProperty.call(this._installedExePaths, appIdentifier)) {
-			return true;
+		const expectsExe = isExeBuildOutput(validBuildOutputData);
+		const expectsPackaged =
+			(!!validBuildOutputData?.packageNames?.length && !expectsExe) ||
+			!!this.$options?.packaged ||
+			!!this.$options?.release;
+		const registered = appIdentifier
+			? this._apps.get(appIdentifier)
+			: undefined;
+
+		if (expectsExe) {
+			return !!(
+				registered?.kind === "exe" &&
+				sameWindowsPath(path.dirname(registered.exePath), directory) &&
+				fs.existsSync(registered.exePath)
+			);
 		}
-		const registered = await this._queryPackage(appIdentifier);
+		if (!expectsPackaged && registered?.kind === "exe") {
+			return (
+				sameWindowsPath(path.dirname(registered.exePath), directory) &&
+				fs.existsSync(registered.exePath)
+			);
+		}
+
+		const pkg = await this._queryPackage(appIdentifier);
 		return (
-			!!registered?.installLocation &&
-			registered.isDevelopmentMode &&
-			samePath(registered.installLocation, directory)
+			!!pkg?.installLocation &&
+			pkg.isDevelopmentMode &&
+			sameWindowsPath(pkg.installLocation, directory)
 		);
 	}
 
-	// The registered app's exe: the manifest's executable is $targetnametoken$.exe, the assembly name.
+	/** Returns a path in the app's local-state dir, or null without %LOCALAPPDATA%. */
+	public async getLocalStateFilePath(
+		appId: string,
+		fileName: string,
+		appHint?: { projectDir?: string; projectName?: string },
+	): Promise<string | null> {
+		const localStateDir = await this._resolveLocalStateDir(
+			appId,
+			fileName,
+			appHint,
+		);
+		return localStateDir ? path.join(localStateDir, fileName) : null;
+	}
+
+	/** Signals the running app host to apply files synced into bin\app via Webpack HMR. */
+	public async signalLiveSync(appId: string): Promise<boolean> {
+		const localStateDir = await this._resolveLocalStateDir(appId);
+		if (!localStateDir) {
+			return false;
+		}
+		if (
+			!fs.existsSync(path.join(localStateDir, WINDOWS_LIVESYNC_READY_MARKER))
+		) {
+			return false;
+		}
+		try {
+			fs.writeFileSync(
+				path.join(localStateDir, WINDOWS_LIVESYNC_MARKER),
+				String(Date.now()),
+				"utf8",
+			);
+			return true;
+		} catch (e) {
+			this.$logger.trace(
+				`[Windows] Could not write ${WINDOWS_LIVESYNC_MARKER} marker: ${e}`,
+			);
+			return false;
+		}
+	}
+
+	private async _resolvePackageFamilyName(appId: string): Promise<string> {
+		const existing = this._apps.get(appId);
+		if (existing?.kind === "msix" && existing.pfn) {
+			return existing.pfn;
+		}
+		await this._queryPackage(appId);
+		const updated = this._apps.get(appId);
+		return updated?.kind === "msix" ? updated.pfn : appId;
+	}
+
+	private async _queryPackage(
+		appId: string,
+	): Promise<{ installLocation: string; isDevelopmentMode: boolean } | null> {
+		const pkg = await queryAppxPackage(this.$childProcess, appId);
+		if (!pkg) {
+			return null;
+		}
+		this._apps.set(appId, {
+			kind: "msix",
+			pfn: pkg.pfn,
+			installLocation: pkg.installLocation,
+			localStateDir: packagedLocalStateDir(pkg.pfn),
+		});
+		return {
+			installLocation: pkg.installLocation,
+			isDevelopmentMode: pkg.isDevelopmentMode,
+		};
+	}
+
 	private async _getPackagedExePath(
 		appData: Mobile.IApplicationData,
 	): Promise<string | null> {
-		if (!this._installLocations.get(appData.appId)) {
+		let entry = appData?.appId ? this._apps.get(appData.appId) : undefined;
+		if (entry?.kind !== "msix" || !entry.installLocation) {
 			await this._queryPackage(appData.appId);
+			entry = this._apps.get(appData.appId);
 		}
-		const installLocation = this._installLocations.get(appData.appId);
-		return installLocation
+		return entry?.kind === "msix" && entry.installLocation
 			? path.join(
-					installLocation,
+					entry.installLocation,
 					`${getWindowsExecutableName(appData.projectName)}.exe`,
 				)
 			: null;
 	}
 
-	/**
-	 * Returns a path in the app's LocalState folder, or null without %LOCALAPPDATA%.
-	 */
-	public async getLocalStateFilePath(
-		appId: string,
-		fileName: string,
-	): Promise<string | null> {
-		const pfn = await this._resolvePackageFamilyName(appId);
-		return this._localStatePath(pfn, fileName);
-	}
-
-	/**
-	 * Asks the running app to apply the files just synced into bin\app: the debug host watches
-	 * LocalState for the marker and calls global.__onLiveSync(), which runs webpack's hot update.
-	 * Returns false when the app's host does not watch for it (EXE targets, older runtimes).
-	 */
-	public async signalLiveSync(appId: string): Promise<boolean> {
-		const pfn = await this._resolvePackageFamilyName(appId);
-		const readyPath = this._localStatePath(pfn, WINDOWS_LIVESYNC_READY_MARKER);
-		const markerPath = this._localStatePath(pfn, WINDOWS_LIVESYNC_MARKER);
-		if (!readyPath || !markerPath || !fs.existsSync(readyPath)) {
-			return false;
-		}
-		try {
-			// New content on every sync, so a marker the host has not consumed yet still changes.
-			fs.writeFileSync(markerPath, String(Date.now()), "utf8");
-			return true;
-		} catch (e) {
-			this.$logger.trace(`[Windows] Could not write ${WINDOWS_LIVESYNC_MARKER} marker: ${e}`);
-			return false;
-		}
-	}
-
-	// `ns run`/`ns debug` keep running and own the app they launch; --justlaunch leaves it running.
 	private _ownsSession(appData: Mobile.IApplicationData): boolean {
 		return !this.$options?.justlaunch && !appData.justLaunch;
 	}
 
-	/**
-	 * Ties the app to this CLI process: the app is stopped when the CLI exits (Ctrl+C, SIGTERM,
-	 * SIGBREAK, a normal exit or an error) by the CLI's cleanup process, which notices the CLI's
-	 * exit on its own and runs its actions once, even when the CLI is killed. For a CLI killed
-	 * together with its cleanup process, a debug app also watches this process itself
-	 * (WINDOWS_DEV_SESSION_MARKER).
-	 */
 	private async _startDevSession(
 		appData: Mobile.IApplicationData,
-		pfn: string,
+		localStateDir: string | null,
+		exePathOverride?: string | null,
 	): Promise<void> {
-		const markerPath = this._localStatePath(pfn, WINDOWS_DEV_SESSION_MARKER);
+		const markerPath = localStateDir
+			? path.join(localStateDir, WINDOWS_DEV_SESSION_MARKER)
+			: null;
 		if (markerPath) {
 			try {
-				const session = { pid: process.pid, startTime: await this._getCliStartTime() };
+				const session = {
+					pid: process.pid,
+					startTime: await getCliStartTime(this.$childProcess),
+				};
 				fs.mkdirSync(path.dirname(markerPath), { recursive: true });
 				fs.writeFileSync(markerPath, JSON.stringify(session), "utf8");
-				this.$logger.trace(`[Windows] Wrote ${WINDOWS_DEV_SESSION_MARKER} marker: ${JSON.stringify(session)}`);
+				this.$logger.trace(
+					`[Windows] Wrote ${WINDOWS_DEV_SESSION_MARKER} marker: ${JSON.stringify(session)}`,
+				);
 			} catch (e) {
-				this.$logger.trace(`[Windows] Could not write ${WINDOWS_DEV_SESSION_MARKER} marker: ${e}`);
+				this.$logger.trace(
+					`[Windows] Could not write ${WINDOWS_DEV_SESSION_MARKER} marker: ${e}`,
+				);
 			}
 		}
 
-		const exePath = await this._getPackagedExePath(appData);
+		const exePath = exePathOverride
+			? path.resolve(exePathOverride)
+			: await this._getPackagedExePath(appData);
 		if (!this.$cleanupService || !exePath) {
 			return;
 		}
-		// Self-contained, since the cleanup process runs it after the CLI is gone. The path goes in
-		// as base64, which has no characters PowerShell or the command line would interpret.
-		const exeBase64 = Buffer.from(exePath, "utf8").toString("base64");
-		const script =
-			`$exe = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${exeBase64}')); ` +
-			STOP_PROCESSES_OF_EXE;
-		const stop: ISpawnCommandInfo = {
-			command: "powershell.exe",
-			args: [
-				"-NoProfile",
-				"-NonInteractive",
-				"-ExecutionPolicy",
-				"Bypass",
-				"-EncodedCommand",
-				Buffer.from(script, "utf16le").toString("base64"),
-			],
-			timeout: 20000,
-		};
+		const stop = buildStopExeCleanupCommand(exePath);
 		const scheduled = this._stopOnExit.get(appData.appId);
 		if (scheduled && scheduled.args.join(" ") === stop.args.join(" ")) {
 			return;
 		}
 		try {
-			// The app was registered from another folder since (e.g. release, then debug).
 			if (scheduled) {
 				await this.$cleanupService.removeCleanupCommand(scheduled);
 			}
@@ -597,54 +634,79 @@ export class WindowsApplicationManager extends ApplicationManagerBase {
 			}
 			this._stopOnExit.set(appData.appId, stop);
 		} catch (e) {
-			this.$logger.trace(`[Windows] Could not schedule stopping the app on exit: ${e}`);
+			this.$logger.trace(
+				`[Windows] Could not schedule stopping the app on exit: ${e}`,
+			);
 		}
 	}
 
-	// The exact start time the app compares against; estimated if PowerShell can't tell.
-	private _getCliStartTime(): Promise<number> {
-		if (!cliStartTime) {
-			cliStartTime = (async () => {
-				const estimate = Math.round(Date.now() - process.uptime() * 1000);
-				try {
-					const result = await this._powershell(
-						"[DateTimeOffset]::new((Get-Process -Id $env:NS_CLI_PID).StartTime).ToUnixTimeMilliseconds()",
-						{ NS_CLI_PID: String(process.pid) },
-						false,
-					);
-					const exact = parseInt((result.stdout || "").trim(), 10);
-					return Number.isFinite(exact) && exact > 0 ? exact : estimate;
-				} catch {
-					return estimate;
-				}
-			})();
+	private _detachRunningPipes(): void {
+		for (const detach of this._detachPipedOutputs) {
+			detach();
 		}
-		return cliStartTime;
+		this._detachPipedOutputs = [];
 	}
 
-	private _localStatePath(pfn: string, fileName: string): string | null {
-		const localAppData = process.env.LOCALAPPDATA;
-		// An unresolved PFN falls back to the config's app id; never let it leave Packages\.
-		if (!localAppData || !/^[\w.-]+$/.test(pfn) || pfn.includes("..")) return null;
-		return path.join(localAppData, "Packages", pfn, "LocalState", fileName);
+	private async _resolveLocalStateDir(
+		appId: string,
+		fileName?: string,
+		appHint?: { projectDir?: string; projectName?: string },
+	): Promise<string | null> {
+		const registered = appId ? this._apps.get(appId) : undefined;
+		if (registered) {
+			if (registered.kind === "exe" && !this.$options?.packaged) {
+				return registered.localStateDir;
+			}
+			if (registered.kind === "msix") {
+				return registered.localStateDir;
+			}
+		}
+		if (!this.$options?.packaged && appHint?.projectName) {
+			const exeName = getWindowsExecutableName(appHint.projectName);
+			const candidateDir = exeLocalStateDir(exeName);
+			if (
+				candidateDir &&
+				((fileName && fs.existsSync(path.join(candidateDir, fileName))) ||
+					hasUnpackagedBuildOutput(
+						appHint.projectDir,
+						appHint.projectName,
+						exeName,
+					))
+			) {
+				return candidateDir;
+			}
+		}
+		const pfn = await this._resolvePackageFamilyName(appId);
+		return packagedLocalStateDir(pfn);
 	}
 
-	private _deleteMarker(pfn: string, name: string): void {
-		const markerPath = this._localStatePath(pfn, name);
-		if (!markerPath) return;
+	private _getActiveLocalStateDir(): string | null {
+		if (this._activeAppId) {
+			const active = this._apps.get(this._activeAppId);
+			if (active) {
+				return active.localStateDir;
+			}
+		}
+		for (const app of this._apps.values()) {
+			if (app.localStateDir) {
+				return app.localStateDir;
+			}
+		}
+		return null;
+	}
+
+	private _deleteMarker(localStateDir: string | null, name: string): void {
+		if (!localStateDir) return;
 		try {
-			fs.rmSync(markerPath, { force: true });
+			fs.rmSync(path.join(localStateDir, name), { force: true });
 		} catch (e) {
 			this.$logger.trace(`[Windows] Could not delete ${name} marker: ${e}`);
 		}
 	}
 
-	// Writes a sentinel file into the packaged app's LocalState that the C# host consumes on launch
-	// (RuntimeHost.ConsumeMarker). Used to signal the inspector ("ns-inspector") and break-on-start
-	// ("ns-debugbreak") out-of-band, since a UWP app launched via shell:AppsFolder inherits no env.
-	private _writeMarker(pfn: string, name: string): void {
-		const markerPath = this._localStatePath(pfn, name);
-		if (!markerPath) return;
+	private _writeMarker(localStateDir: string | null, name: string): void {
+		if (!localStateDir) return;
+		const markerPath = path.join(localStateDir, name);
 		try {
 			fs.mkdirSync(path.dirname(markerPath), { recursive: true });
 			fs.writeFileSync(markerPath, "", "utf8");
@@ -652,20 +714,5 @@ export class WindowsApplicationManager extends ApplicationManagerBase {
 		} catch (e) {
 			this.$logger.warn(`[Windows] Could not write ${name} marker: ${e}`);
 		}
-	}
-
-	// Values go in as $env:NS_* variables, never script text, so they can't change the command.
-	private _powershell(
-		script: string,
-		values: Record<string, string>,
-		throwError: boolean,
-	): Promise<ISpawnResult> {
-		return this.$childProcess.spawnFromEvent(
-			"powershell.exe",
-			["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
-			"close",
-			{ env: { ...process.env, ...values } },
-			{ throwError },
-		);
 	}
 }

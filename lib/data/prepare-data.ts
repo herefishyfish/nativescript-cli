@@ -72,9 +72,11 @@ export class AndroidPrepareData extends PrepareData {}
 
 export class WindowsPrepareData extends PrepareData {
 	public packageFamilyName?: string;
+	public packaged?: boolean;
 
 	constructor(projectDir: string, platform: string, data: IOptions) {
 		super(projectDir, platform, data);
 		this.packageFamilyName = (data as any).packageFamilyName;
+		this.packaged = data.packaged;
 	}
 }

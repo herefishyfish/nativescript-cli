@@ -55,6 +55,7 @@ export class WindowsBuildData extends BuildData {
 	public msixBundle: boolean;
 	public msi: boolean;
 	public nsis: boolean;
+	public packaged?: boolean;
 	public architectures: string[];
 	public sourceProtect: boolean;
 	public sourceProtectKeyHex: string;
@@ -69,6 +70,7 @@ export class WindowsBuildData extends BuildData {
 		this.msixBundle = data.msixBundle || data.msixbundle;
 		this.msi = data.msi;
 		this.nsis = data.nsis;
+		this.packaged = data.packaged;
 		this.architectures = data.arch
 			? [data.arch]
 			: data.architectures ?? ["x64"];

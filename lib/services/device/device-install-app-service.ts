@@ -117,24 +117,35 @@ export class DeviceInstallAppService implements IDeviceInstallAppService {
 			projectData,
 		);
 		const platform = device.deviceInfo.platform;
-		const appIdentifier = projectData.projectIdentifiers[platform.toLowerCase()];
-		if (
-			!(await device.applicationManager.isApplicationInstalled(appIdentifier))
-		) {
-			return true;
-		}
-
-		// A debug build that is run from its output folder (Windows) must be the one registered: not
-		// a release package installed since, nor another checkout's folder.
+		const appIdentifier =
+			projectData.projectIdentifiers[platform.toLowerCase()];
 		const { applicationManager } = device;
+
+		// A debug build that is run from its output folder (Windows) must match the current
+		// target output (unpackaged EXE or loose MSIX layout in bin\). Checking this before
+		// isApplicationInstalled lets unpackaged EXE targets skip Get-AppxPackage completely
+		// while ensuring a mode switch (unpackaged <-> --packaged) triggers a reinstall.
 		if (!buildData.release && applicationManager.isRegisteredFrom) {
 			const outputPath =
 				buildData.outputPath || platformData.getBuildOutputPath(buildData);
+			const validBuildOutputData =
+				platformData.getValidBuildOutputData(buildData);
 			if (
-				!(await applicationManager.isRegisteredFrom(appIdentifier, outputPath))
+				!(await applicationManager.isRegisteredFrom(
+					appIdentifier,
+					outputPath,
+					validBuildOutputData,
+				))
 			) {
 				return true;
 			}
+		} else if (
+			!(await applicationManager.isApplicationInstalled(
+				appIdentifier,
+				buildData.release ? { release: true } : undefined,
+			))
+		) {
+			return true;
 		}
 
 		const deviceBuildInfo: IBuildInfo =

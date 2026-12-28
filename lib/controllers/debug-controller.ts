@@ -81,7 +81,12 @@ export class DebugController extends EventEmitter implements IDebugController {
 
 		if (
 			!(await device.applicationManager.isApplicationInstalled(
-				debugData.applicationIdentifier
+				debugData.applicationIdentifier,
+				{
+					appId: debugData.applicationIdentifier,
+					projectDir: debugData.projectDir,
+					projectName: debugData.projectName,
+				},
 			))
 		) {
 			this.$errors.fail(

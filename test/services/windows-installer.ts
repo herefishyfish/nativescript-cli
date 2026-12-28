@@ -161,6 +161,19 @@ describe("Windows installers", () => {
 		assert.equal(args[args.indexOf("--output") + 1], "C:\\out");
 	});
 
+	it("omits SelfContained when building unpackaged for dev", () => {
+		const args = unpackagedBuildArgs("C:\\out", "C:\\t.targets", {
+			selfContained: false,
+		});
+		assert.includeMembers(args, [
+			"-p:WindowsPackageType=None",
+			"-p:WindowsAppSDKSelfContained=true",
+			"-p:CustomAfterMicrosoftCommonTargets=C:\\t.targets",
+		]);
+		assert.notInclude(args, "-p:SelfContained=true");
+		assert.equal(args[args.indexOf("--output") + 1], "C:\\out");
+	});
+
 	describe("signEnv", () => {
 		it("passes the PFX password through the environment", () => {
 			const env = signEnv(

@@ -29,6 +29,10 @@ import { INotConfiguredEnvOptions } from "../common/definitions/commands";
 import { IProjectChangesInfo } from "../definitions/project-changes";
 import { getWindowsExecutableName } from "../common/mobile/windows/windows-executable";
 import {
+	stopProcessesOfExe,
+	waitForFileUnlock,
+} from "../common/mobile/windows/windows-process";
+import {
 	IInstalledFile,
 	ISigningOptions,
 	NSIS_SHA256,
@@ -157,6 +161,14 @@ export class WindowsProjectService
 
 	private _platformData: IPlatformData | null = null;
 
+	private isPackagedDev(options?: any, projectData?: IProjectData): boolean {
+		return !!(
+			options?.packaged ??
+			this.$options?.packaged ??
+			projectData?.nsConfig?.windows?.packaged
+		);
+	}
+
 	public getPlatformData(projectData: IProjectData): IPlatformData {
 		if (!projectData && !this._platformData) {
 			throw new Error(
@@ -235,9 +247,17 @@ export class WindowsProjectService
 							],
 						};
 					}
-					// AppxManifest.xml triggers Add-AppxPackage -Register (dev flow).
+					if (this.isPackagedDev(options, projectData)) {
+						// AppxManifest.xml triggers Add-AppxPackage -Register (packaged dev flow).
+						return {
+							packageNames: ["AppxManifest.xml"],
+						};
+					}
+					// Default debug builds run unpackaged directly from the built EXE.
 					return {
-						packageNames: ["AppxManifest.xml"],
+						packageNames: [
+							`${getWindowsExecutableName(projectData.projectName)}.exe`,
+						],
 					};
 				},
 				configurationFileName: "Package.appxmanifest",
@@ -429,6 +449,8 @@ export class WindowsProjectService
 		buildConfig: any,
 	): Promise<void> {
 		const isRelease = !!buildConfig?.release;
+		const isPackagedDev =
+			!isRelease && this.isPackagedDev(buildConfig, projectData);
 		const config = isRelease ? Configurations.Release : Configurations.Debug;
 		const arch = buildConfig?.architectures?.[0] ?? "x64";
 		const csproj = path.join(
@@ -445,7 +467,11 @@ export class WindowsProjectService
 
 		this.$logger.info(
 			`Building Windows project: ${csproj} [${config}|${arch}]${
-				isRelease ? " (release package)" : ""
+				isRelease
+					? " (release package)"
+					: isPackagedDev
+						? " (packaged)"
+						: " (unpackaged)"
 			}`,
 		);
 
@@ -580,8 +606,36 @@ export class WindowsProjectService
 				// No signing material provided. Emit an unsigned package.
 				dotnetArgs.push("-p:AppxPackageSigningEnabled=false");
 			}
-		} else {
+		} else if (isPackagedDev) {
 			dotnetArgs.push("--output", outputPath);
+		} else {
+			// Default dev mode: build unpackaged without requiring MSIX registration or
+			// Add-AppxPackage. WindowsAppSDKSelfContained avoids requiring the Windows App
+			// Runtime framework package on dev machines, while leaving .NET framework-dependent
+			// for faster dev builds. UNPACKAGED_TARGETS merges plugin WinRT SxS activations into
+			// the EXE manifest.
+			const targetsPath = path.join(
+				projectRoot,
+				projectData.projectName,
+				"obj",
+				"NativeScript.Unpackaged.targets",
+			);
+			let existingTargets: string | null = null;
+			if (this.$fs.exists(targetsPath)) {
+				try {
+					existingTargets = fs.readFileSync(targetsPath, "utf8");
+				} catch {
+					existingTargets = null;
+				}
+			}
+			if (existingTargets !== UNPACKAGED_TARGETS) {
+				this.$fs.writeFile(targetsPath, UNPACKAGED_TARGETS);
+			}
+			dotnetArgs.push(
+				...unpackagedBuildArgs(outputPath, targetsPath, {
+					selfContained: false,
+				}),
+			);
 		}
 
 		if (appResourcesManifestArg) {
@@ -616,19 +670,24 @@ export class WindowsProjectService
 
 		// Add-AppxPackage -Register requires the manifest to be named AppxManifest.xml
 		// with $targetnametoken$ expanded to the actual EXE name. This is only used by
-		// the dev (debug) register flow; release builds produce a packaged .msix.
+		// the packaged dev (--packaged) register flow; unpackaged dev runs the EXE directly
+		// and release builds produce a packaged .msix.
 		const manifestSrc = path.join(
 			projectRoot,
 			projectData.projectName,
 			"Package.appxmanifest",
 		);
 		const manifestDest = path.join(outputPath, "AppxManifest.xml");
-		if (!isRelease && this.$fs.exists(manifestSrc)) {
+		if (isPackagedDev && this.$fs.exists(manifestSrc)) {
 			const raw = fs.readFileSync(manifestSrc, "utf8");
 			const expanded = raw
 				.split("$targetnametoken$")
 				.join(getWindowsExecutableName(projectData.projectName));
 			fs.writeFileSync(manifestDest, expanded, "utf8");
+		} else if (!isRelease && !isPackagedDev && this.$fs.exists(manifestDest)) {
+			// Clear any loose AppxManifest.xml left over from an earlier --packaged build so
+			// mode-switch detection stays accurate.
+			fs.rmSync(manifestDest, { force: true });
 		}
 	}
 
@@ -875,38 +934,22 @@ export class WindowsProjectService
 		}
 	}
 
-	// A debug build writes into bin\, the folder the registered app runs from, and the running app
+	// A debug build writes into bin\, the folder the app runs from, and the running app
 	// locks its exe and DLLs there (MSB3027). Only processes started from that exe are stopped.
 	private async stopAppRunningFrom(exePath: string): Promise<void> {
 		if (process.platform !== "win32") {
 			return;
 		}
-		const result = await this.$childProcess.spawnFromEvent(
-			"powershell.exe",
-			[
-				"-NoProfile",
-				"-ExecutionPolicy",
-				"Bypass",
-				"-Command",
-				"Get-Process -Name ([WildcardPattern]::Escape($env:NS_PROCESS_NAME)) -ErrorAction SilentlyContinue | " +
-					"Where-Object { $_.Path -eq $env:NS_EXE_PATH } | " +
-					"ForEach-Object { $_.Kill(); [void]$_.WaitForExit(10000); $_.Id }",
-			],
-			"close",
-			{
-				env: {
-					...process.env,
-					NS_PROCESS_NAME: path.basename(exePath, ".exe"),
-					NS_EXE_PATH: exePath,
-				},
-			},
-			{ throwError: false },
+		const normalizedExePath = path.resolve(exePath);
+		const stoppedPids = await stopProcessesOfExe(
+			this.$childProcess,
+			normalizedExePath,
 		);
-		const stopped = (result.stdout || "").trim();
-		if (stopped) {
+		if (stoppedPids.length > 0) {
 			this.$logger.info(
-				`Stopped the running app (${stopped.split(/\s+/).join(", ")}) before building.`,
+				`Stopped the running app (${stoppedPids.join(", ")}) before building.`,
 			);
+			await waitForFileUnlock(normalizedExePath);
 		}
 	}
 
@@ -1188,13 +1231,24 @@ export class WindowsProjectService
 	}
 
 	public async checkForChanges(
-		_changesInfo: IProjectChangesInfo,
-		_prepareData: IPrepareData,
-		_projectData: IProjectData,
+		changesInfo: IProjectChangesInfo,
+		prepareData: IPrepareData,
+		projectData: IProjectData,
 	): Promise<void> {
-		// Windows currently has no extra checks. This method exists so the
-		// ProjectChangesService can call it uniformly for all platforms.
-		return;
+		if (prepareData?.release) {
+			return;
+		}
+		const platformData = this.getPlatformData(projectData);
+		const binDir = platformData.getBuildOutputPath(prepareData);
+		const looseManifest = path.join(binDir, "AppxManifest.xml");
+		// Switching from a --packaged dev build back to unpackaged leaves bin/AppxManifest.xml
+		// beside an MSIX-built EXE that lacks the SxS WinRT manifest; force a rebuild.
+		if (
+			!this.isPackagedDev(prepareData, projectData) &&
+			this.$fs.exists(looseManifest)
+		) {
+			changesInfo.nativeChanged = true;
+		}
 	}
 
 	public prepareAppResources(projectData: IProjectData): void {
