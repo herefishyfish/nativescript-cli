@@ -1,5 +1,15 @@
 import * as path from "path";
 import { v5 as uuidv5 } from "uuid";
+import { decodeXml } from "./windows/windows-manifest";
+export { syncManifestPublisher } from "./windows/windows-manifest";
+export type { ISigningOptions } from "./windows/windows-signing";
+export {
+	encodePowerShell,
+	normalizeThumbprint,
+	signCommandFile,
+	signEnv,
+	signScript,
+} from "./windows/windows-signing";
 
 // The last WiX release whose binaries are plain MS-RL; later binaries come under a
 // maintenance-fee agreement that the CLI should not accept on its users' behalf.
@@ -9,8 +19,6 @@ export const NSIS_VERSION = "3.13";
 export const NSIS_URL = `https://downloads.sourceforge.net/project/nsis/NSIS%203/${NSIS_VERSION}/nsis-${NSIS_VERSION}.zip`;
 export const NSIS_SHA256 =
 	"ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8";
-
-const TIMESTAMP_URL = "http://timestamp.digicert.com";
 
 /**
  * Imported after the app's csproj (CustomAfterMicrosoftCommonTargets) for an unpackaged build.
@@ -86,15 +94,6 @@ function elementText(
 			block[1],
 		);
 	return value ? decodeXml(value[1].trim()) : null;
-}
-
-function decodeXml(value: string): string {
-	return value
-		.replace(/&lt;/g, "<")
-		.replace(/&gt;/g, ">")
-		.replace(/&quot;/g, '"')
-		.replace(/&apos;/g, "'")
-		.replace(/&amp;/g, "&");
 }
 
 // Template placeholders and ms-resource: references mean the value isn't a usable literal.
@@ -373,68 +372,4 @@ export function renderNsis(
 		"SectionEnd",
 		"",
 	].join("\n");
-}
-
-export interface ISigningOptions {
-	certificate?: string;
-	certificatePassword?: string;
-	certificateThumbprint?: string;
-}
-
-/**
- * Authenticode-signs files through PowerShell, which takes the PFX password from the environment
- * rather than the command line. Works for .exe and .msi alike.
- */
-export function signScript(): string {
-	return [
-		"$ErrorActionPreference = 'Stop'",
-		"if ($env:NS_SIGN_THUMBPRINT) {",
-		"  $cert = @('Cert:\\CurrentUser\\My', 'Cert:\\LocalMachine\\My') | ForEach-Object { Get-Item (Join-Path $_ $env:NS_SIGN_THUMBPRINT) -ErrorAction SilentlyContinue } | Select-Object -First 1",
-		'  if (-not $cert) { throw "No certificate with thumbprint $env:NS_SIGN_THUMBPRINT in the CurrentUser or LocalMachine My store." }',
-		"} else {",
-		"  $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($env:NS_SIGN_PFX, $env:NS_SIGN_PASSWORD)",
-		"}",
-		"foreach ($file in $env:NS_SIGN_FILES.Split('|')) {",
-		`  $sig = Set-AuthenticodeSignature -FilePath $file -Certificate $cert -HashAlgorithm SHA256 -TimestampServer '${TIMESTAMP_URL}'`,
-		// An untrusted chain (a test certificate) reports UnknownError yet still signs.
-		'  if (-not $sig.SignerCertificate) { throw "Signing $file failed: $($sig.StatusMessage)" }',
-		"}",
-	].join("\n");
-}
-
-/**
- * A batch file that signs the file passed as its argument, for NSIS to run on the uninstaller as
- * it writes it. The encoded command is too long for an NSIS command string.
- */
-export function signCommandFile(): string {
-	return [
-		"@echo off",
-		'set "NS_SIGN_FILES=%~1"',
-		`powershell.exe -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ${encodePowerShell(signScript())}`,
-		"",
-	].join("\r\n");
-}
-
-export function encodePowerShell(script: string): string {
-	return Buffer.from(script, "utf16le").toString("base64");
-}
-
-export function signEnv(
-	files: string[],
-	signing: ISigningOptions,
-	projectDir: string,
-): NodeJS.ProcessEnv {
-	const env: NodeJS.ProcessEnv = {
-		...process.env,
-		NS_SIGN_FILES: files.join("|"),
-	};
-	if (signing.certificateThumbprint) {
-		env.NS_SIGN_THUMBPRINT = signing.certificateThumbprint;
-	} else {
-		env.NS_SIGN_PFX = path.isAbsolute(signing.certificate)
-			? signing.certificate
-			: path.join(projectDir, signing.certificate);
-		env.NS_SIGN_PASSWORD = signing.certificatePassword ?? "";
-	}
-	return env;
 }

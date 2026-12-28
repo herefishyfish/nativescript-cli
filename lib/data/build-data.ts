@@ -51,6 +51,7 @@ export class WindowsBuildData extends BuildData {
 	public certificate: string;
 	public certificatePassword: string;
 	public certificateThumbprint: string;
+	public certificateTimestampUrl: string;
 	public storeUpload: boolean;
 	public msixBundle: boolean;
 	public msi: boolean;
@@ -66,14 +67,22 @@ export class WindowsBuildData extends BuildData {
 		this.certificate = data.certificate;
 		this.certificatePassword = data.certificatePassword;
 		this.certificateThumbprint = data.certificateThumbprint;
+		this.certificateTimestampUrl = data.certificateTimestampUrl;
 		this.storeUpload = data.storeUpload;
 		this.msixBundle = data.msixBundle || data.msixbundle;
 		this.msi = data.msi;
 		this.nsis = data.nsis;
 		this.packaged = data.packaged;
-		this.architectures = data.arch
-			? [data.arch]
-			: data.architectures ?? ["x64"];
+		const rawArchs = data.arch ?? data.architectures;
+		const parsedArchs = Array.from(
+			new Set(
+				(Array.isArray(rawArchs) ? rawArchs : rawArchs ? [rawArchs] : [])
+					.flatMap((a: unknown) => String(a).split(/[,;|]+/))
+					.map((s: string) => s.trim())
+					.filter(Boolean),
+			),
+		);
+		this.architectures = parsedArchs.length ? parsedArchs : ["x64"];
 		this.sourceProtect = data.sourceProtect;
 		this.sourceProtectKeyHex = data.sourceProtectKeyHex;
 	}

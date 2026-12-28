@@ -2,9 +2,12 @@ import * as path from "path";
 import { assert } from "chai";
 import {
 	msiFileName,
+	normalizeThumbprint,
 	renderNsis,
 	setupFileName,
 	signCommandFile,
+	signScript,
+	syncManifestPublisher,
 	installerMetadata,
 	installerVersion,
 	renderWxs,
@@ -187,14 +190,102 @@ describe("Windows installers", () => {
 			assert.isUndefined(env.NS_SIGN_THUMBPRINT);
 		});
 
-		it("prefers a thumbprint from the certificate store", () => {
+		it("prefers a thumbprint from the certificate store and strips spaces", () => {
+			const tp = "0123456789abcdef0123456789abcdef01234567";
 			const env = signEnv(
 				["a.exe"],
-				{ certificate: "app.pfx", certificateThumbprint: "ABC123" },
+				{
+					certificate: "app.pfx",
+					certificateThumbprint:
+						"0123 4567 89ab cdef 0123 4567 89ab cdef 0123 4567",
+				},
 				"/proj",
 			);
-			assert.equal(env.NS_SIGN_THUMBPRINT, "ABC123");
+			assert.equal(env.NS_SIGN_THUMBPRINT, tp);
 			assert.isUndefined(env.NS_SIGN_PFX);
+		});
+
+		it("rejects invalid or wildcard certificate thumbprints", () => {
+			assert.throws(
+				() => normalizeThumbprint("*..\\evil"),
+				/Invalid certificate thumbprint/,
+			);
+			assert.throws(
+				() => normalizeThumbprint("ABC123"),
+				/Invalid certificate thumbprint/,
+			);
+		});
+
+		it("clears ambient NS_SIGN_* variables and forwards certificateTimestampUrl", () => {
+			const tp = "0123456789abcdef0123456789abcdef01234567";
+			const prevTs = process.env.NS_SIGN_TIMESTAMP_URL;
+			const prevTp = process.env.NS_SIGN_THUMBPRINT;
+			process.env.NS_SIGN_TIMESTAMP_URL = "http://ambient.invalid";
+			process.env.NS_SIGN_THUMBPRINT = tp;
+			try {
+				const pfxEnv = signEnv(
+					["a.exe"],
+					{ certificate: "certs/app.pfx", certificatePassword: "pw" },
+					"/proj",
+				);
+				assert.isUndefined(pfxEnv.NS_SIGN_THUMBPRINT);
+				assert.isUndefined(pfxEnv.NS_SIGN_TIMESTAMP_URL);
+
+				const tsEnv = signEnv(
+					["a.exe"],
+					{
+						certificateThumbprint: tp,
+						certificateTimestampUrl: "http://timestamp.sectigo.com",
+					},
+					"/proj",
+				);
+				assert.equal(
+					tsEnv.NS_SIGN_TIMESTAMP_URL,
+					"http://timestamp.sectigo.com",
+				);
+				const script = signScript();
+				assert.include(script, "$env:NS_SIGN_TIMESTAMP_URL");
+				assert.include(script, "[string]$env:NS_SIGN_PASSWORD");
+				assert.include(script, "$cert.Dispose()");
+			} finally {
+				if (prevTs === undefined) delete process.env.NS_SIGN_TIMESTAMP_URL;
+				else process.env.NS_SIGN_TIMESTAMP_URL = prevTs;
+				if (prevTp === undefined) delete process.env.NS_SIGN_THUMBPRINT;
+				else process.env.NS_SIGN_THUMBPRINT = prevTp;
+			}
+		});
+	});
+
+	describe("syncManifestPublisher", () => {
+		it("updates mismatched Identity Publisher and XML-escapes special characters including $1 and $&", () => {
+			const input = manifest('Version="1.0.0.0"', "", 'DisplayName="App"');
+			const result = syncManifestPublisher(input, "CN=Acme $1 $& Co, O=Acme");
+			assert.isTrue(result.changed);
+			assert.equal(result.previousPublisher, "CN=Example");
+			assert.include(result.xml, 'Publisher="CN=Acme $1 $&amp; Co, O=Acme"');
+		});
+
+		it("supports single-quoted Publisher and ignores Identity tags inside XML comments", () => {
+			const commented = `<?xml version="1.0"?>
+<Package>
+  <!-- <Identity Name="commented" Publisher="CN=Comment" /> -->
+  <Identity Name="org.example.app" Publisher='CN=Old' Version="1.0.0.0" />
+</Package>`;
+			const result = syncManifestPublisher(commented, "CN=Real Corp");
+			assert.isTrue(result.changed);
+			assert.equal(result.previousPublisher, "CN=Old");
+			assert.include(
+				result.xml,
+				'<!-- <Identity Name="commented" Publisher="CN=Comment" /> -->',
+			);
+			assert.include(result.xml, "Publisher='CN=Real Corp'");
+		});
+
+		it("is a no-op when Identity Publisher already matches", () => {
+			const input = manifest('Version="1.0.0.0"', "", 'DisplayName="App"');
+			const result = syncManifestPublisher(input, "CN=Example");
+			assert.isFalse(result.changed);
+			assert.equal(result.xml, input);
 		});
 	});
 

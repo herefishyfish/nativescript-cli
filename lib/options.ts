@@ -208,6 +208,10 @@ export class Options implements OptionValueReader {
 				type: OptionType.String,
 				hasSensitiveValue: true,
 			},
+			certificateTimestampUrl: {
+				type: OptionType.String,
+				hasSensitiveValue: false,
+			},
 			storeUpload: { type: OptionType.Boolean, hasSensitiveValue: false },
 			// `--msixbundle` (the file extension) is the spelling the docs used first.
 			msixBundle: {

@@ -4,6 +4,9 @@ import * as sinon from "sinon";
 import { Yok } from "../../../lib/common/yok";
 import { IInjector } from "../../../lib/common/definitions/yok";
 import { DevServerOriginService } from "../../../lib/contracts/internal/dev-server-origin-service";
+import { HmrConstants } from "../../../lib/common/constants";
+import { HmrStatusService } from "../../../lib/services/hmr-status-service";
+import { WindowsDeviceLiveSyncService } from "../../../lib/services/livesync/windows-device-livesync-service";
 import { WindowsLiveSyncService } from "../../../lib/services/livesync/windows-livesync-service";
 import { PlatformLiveSyncServiceBase } from "../../../lib/services/livesync/platform-livesync-service-base";
 import { LoggerStub } from "../../stubs";
@@ -151,5 +154,104 @@ describe("WindowsLiveSyncService dev-server.json delivery", () => {
 
 		assert.deepEqual(written, {});
 		assert.deepEqual(putFiles, []);
+	});
+});
+
+describe("WindowsDeviceLiveSyncService and HmrStatusService", () => {
+	it("checks running state scoped to the project's bin exe path before signaling LiveSync", async () => {
+		const checkedPaths: string[] = [];
+		let signaledAppId: string | null = null;
+		let running = false;
+		const binDir = path.join(
+			"C:",
+			"project",
+			"platforms",
+			"windows",
+			"MyApp",
+			"bin",
+		);
+		const device = <any>{
+			deviceInfo: { identifier: "win-local", platform: "Windows" },
+			applicationManager: {
+				isRunningFromExe: async (_appId: string, exePath: string) => {
+					checkedPaths.push(exePath);
+					return running;
+				},
+				signalLiveSync: async (appId: string) => {
+					signaledAppId = appId;
+					return true;
+				},
+			},
+		};
+		const liveSyncService = new WindowsDeviceLiveSyncService(
+			<any>{
+				getPlatformData: () => ({
+					getBuildOutputPath: () => binDir,
+				}),
+			},
+			device,
+			<any>new LoggerStub(),
+		);
+		const proj = <any>{
+			projectName: "MyApp",
+			projectIdentifiers: { windows: "org.test.myapp" },
+			bundler: "webpack",
+		};
+
+		// Not running at binDir\MyApp.exe -> returns false (must launch instead of HMR)
+		assert.isFalse(
+			await liveSyncService.tryRefreshApplication(proj, <any>{
+				useHotModuleReload: true,
+			}),
+		);
+		assert.deepEqual(checkedPaths, [path.join(binDir, "MyApp.exe")]);
+		assert.isNull(signaledAppId);
+
+		// Running at binDir\MyApp.exe -> signals LiveSync
+		running = true;
+		assert.isTrue(
+			await liveSyncService.tryRefreshApplication(proj, <any>{
+				useHotModuleReload: true,
+			}),
+		);
+		assert.equal(signaledAppId, "org.test.myapp");
+	});
+
+	it("marks pending Windows HMR update as failed on real crash lines and ignores benign logs", async () => {
+		const rules: any[] = [];
+		const hmrStatusService = new HmrStatusService(
+			<any>{
+				addParseRule: (rule: any) => rules.push(rule),
+			},
+			<any>{ iOS: "iOS", Android: "Android", Windows: "Windows" },
+			<any>new LoggerStub(),
+		);
+		hmrStatusService.attachToHmrStatusEvent();
+
+		const winRule = rules.find((r) => r.name === "windowsAppCrashHmr");
+		assert.isOk(winRule, "Windows crash rule should be registered");
+		assert.equal(winRule.platform, "windows");
+
+		// Benign log mentioning unhandled exception must NOT false-positive
+		assert.isNull(
+			"NativeScript: installed global handler for unhandled exception".match(
+				winRule.regex,
+			),
+		);
+		// Timestamp-prefixed [crash] and [NativeScript] PANIC MUST match
+		assert.isOk(
+			"[2026-12-28 15:00:00] [crash] Unhandled managed exception".match(
+				winRule.regex,
+			),
+		);
+		assert.isOk("[NativeScript] PANIC at runtime.rs:42".match(winRule.regex));
+
+		hmrStatusService.watchHmrStatus("win-local", "abc123");
+		const match = "[crash] Unhandled managed exception".match(winRule.regex);
+		assert.isOk(match);
+		winRule.handler(match, "win-local");
+
+		const status = await hmrStatusService.getHmrStatus("win-local", "abc123");
+		assert.equal(status, HmrConstants.HMR_ERROR_STATUS);
 	});
 });

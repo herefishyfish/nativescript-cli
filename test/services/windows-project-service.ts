@@ -1,7 +1,14 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { EventEmitter } from "events";
 import { assert } from "chai";
+import {
+	BUILD_OUTPUT_EVENT_NAME,
+	NativePlatformStatus,
+} from "../../lib/constants";
+import { WindowsBuildData } from "../../lib/data/build-data";
+import { PrepareNativePlatformService } from "../../lib/services/platform/prepare-native-platform-service";
 import {
 	WindowsProjectService,
 	ensurePhoneManifestNamespace,
@@ -385,7 +392,7 @@ describe("WindowsProjectService unpackaged dev and packaging modes", () => {
 				version: "0.1.0",
 			}),
 		};
-		const childProcess = <any>{
+		const childProcess = <any>Object.assign(new EventEmitter(), {
 			spawnFromEvent: async (
 				command: string,
 				args: string[],
@@ -395,7 +402,7 @@ describe("WindowsProjectService unpackaged dev and packaging modes", () => {
 				spawnCalls.push({ command, args, cwd: spawnOpts?.cwd });
 				return { stdout: "", stderr: "", exitCode: 0 };
 			},
-		};
+		});
 		return new WindowsProjectService(
 			realFs,
 			projectDataService,
@@ -602,5 +609,364 @@ describe("WindowsProjectService unpackaged dev and packaging modes", () => {
 			projectData,
 		);
 		assert.isFalse(packagedChanges.nativeChanged);
+	});
+
+	it("prepareAppResources preserves mtime of unchanged files and handles case-only renames", () => {
+		const service = createService();
+		const srcDir = path.join(projectDir, "App_Resources", "Windows");
+		write(path.join(srcDir, "src", "Native.cs"), "class Native {}");
+		write(path.join(srcDir, "Assets", "Logo.png"), "png-bytes");
+		write(
+			path.join(srcDir, "Package.appxmanifest"),
+			'<Package xmlns="x" xmlns:uap="u"><Identity Name="__APP_IDENTIFIER__" Publisher="CN=Test" Version="1.0.0.0" /><Properties><DisplayName>__PROJECT_NAME__</DisplayName><PublisherDisplayName>Test</PublisherDisplayName></Properties><Applications><Application Id="App" Executable="$targetnametoken$.exe" EntryPoint="__PROJECT_NAME__.App"><uap:VisualElements DisplayName="__PROJECT_NAME__" /></Application></Applications></Package>',
+		);
+
+		service.prepareAppResources(projectData);
+		const copiedCs = path.join(
+			appProjectDir,
+			"App_Resources",
+			"Windows",
+			"src",
+			"Native.cs",
+		);
+		const copiedAsset = path.join(appProjectDir, "Assets", "Logo.png");
+		const copiedManifest = path.join(appProjectDir, "Package.appxmanifest");
+
+		const past = new Date("2020-01-01T00:00:00Z");
+		fs.utimesSync(copiedCs, past, past);
+		fs.utimesSync(copiedAsset, past, past);
+		fs.utimesSync(copiedManifest, past, past);
+
+		// Second prepare + interpolate with identical inputs must not rewrite files or bump mtime
+		service.prepareAppResources(projectData);
+		service.interpolateConfigurationFile(projectData);
+
+		assert.equal(fs.statSync(copiedCs).mtimeMs, past.getTime());
+		assert.equal(fs.statSync(copiedAsset).mtimeMs, past.getTime());
+		assert.equal(fs.statSync(copiedManifest).mtimeMs, past.getTime());
+
+		// Case-only rename on NTFS updates destination casing cleanly
+		fs.renameSync(
+			path.join(srcDir, "src", "Native.cs"),
+			path.join(srcDir, "src", "native.cs"),
+		);
+		service.prepareAppResources(projectData);
+		const destNames = fs.readdirSync(
+			path.join(appProjectDir, "App_Resources", "Windows", "src"),
+		);
+		assert.include(destNames, "native.cs");
+	});
+
+	it("never passes the platform project's own Package.appxmanifest as AppResourcesManifestPath", async () => {
+		const service = createService();
+		await service.buildProject(
+			path.join(projectData.platformsDir, "windows"),
+			projectData,
+			{ release: false },
+		);
+
+		const dotnetCall = spawnCalls.find((c) => c.command === "dotnet");
+		assert.isOk(dotnetCall);
+		assert.isUndefined(
+			dotnetCall.args.find((a) => a.startsWith("-p:AppResourcesManifestPath=")),
+			"platform Package.appxmanifest must not self-merge",
+		);
+
+		// When App_Resources/Windows/Package.appxmanifest exists, it IS passed
+		const appResManifest = path.join(
+			projectDir,
+			"App_Resources",
+			"Windows",
+			"Package.appxmanifest",
+		);
+		write(appResManifest, "<Package />");
+		await service.buildProject(
+			path.join(projectData.platformsDir, "windows"),
+			projectData,
+			{ release: false },
+		);
+		const secondDotnetCall = spawnCalls
+			.filter((c) => c.command === "dotnet")
+			.pop();
+		assert.include(
+			secondDotnetCall.args,
+			`-p:AppResourcesManifestPath=${appResManifest}`,
+		);
+	});
+
+	it("invokes dotnet-tool with the app project directory as --app-root and without --force", async () => {
+		const service = createService();
+		const toolPath = path.join(
+			projectData.platformsDir,
+			"windows",
+			"tools",
+			"dotnet-tool.exe",
+		);
+		write(toolPath, "fake-tool");
+		const prevEnv = process.env.DOTNET_TOOL_PATH;
+		process.env.DOTNET_TOOL_PATH = toolPath;
+		injector.register("pluginsService", {
+			getAllProductionPlugins: (): any[] => [],
+		});
+		try {
+			await service.prepareProject(projectData, {});
+		} finally {
+			if (prevEnv === undefined) {
+				delete process.env.DOTNET_TOOL_PATH;
+			} else {
+				process.env.DOTNET_TOOL_PATH = prevEnv;
+			}
+		}
+
+		const toolCall = spawnCalls.find((c) => c.command === toolPath);
+		assert.isOk(toolCall, "dotnet-tool should be invoked");
+		assert.deepEqual(toolCall.args, [
+			"--app-root",
+			appProjectDir,
+			"--dir",
+			"app",
+		]);
+	});
+
+	it("streams dotnet build output live via BUILD_OUTPUT_EVENT_NAME and falls back to logger when unlistened", async () => {
+		const emitter = new EventEmitter();
+		const infoLogs: string[] = [];
+		const logger = new stubs.LoggerStub();
+		logger.info = (msg: string) => infoLogs.push(msg);
+
+		const childProcess = Object.assign(emitter, {
+			spawnFromEvent: async (
+				command: string,
+				_args: string[],
+				_event: string,
+				_opts: any,
+				spawnOpts?: any,
+			) => {
+				await Promise.resolve();
+				if (command === "dotnet" && spawnOpts?.emitOptions?.eventName) {
+					emitter.emit(spawnOpts.emitOptions.eventName, {
+						data: "Compiling C#...\n",
+						pipe: "stdout",
+					});
+				}
+				return { stdout: "Compiling C#...\n", stderr: "", exitCode: 0 };
+			},
+		});
+		const service = new WindowsProjectService(
+			realFs,
+			<any>{
+				getRuntimePackage: () => ({
+					name: "@nativescript/windows",
+					version: "0.1.0",
+				}),
+			},
+			<any>{},
+			logger,
+			<any>childProcess,
+			<any>{},
+		);
+
+		// With a listener attached: streamed live, NOT double-logged via logger.info
+		const streamed: string[] = [];
+		const listener = (evt: any) => streamed.push(String(evt.data));
+		service.on(BUILD_OUTPUT_EVENT_NAME, listener);
+		await service.buildProject(
+			path.join(projectData.platformsDir, "windows"),
+			projectData,
+			{ release: false },
+		);
+		assert.deepEqual(streamed, ["Compiling C#...\n"]);
+		assert.notInclude(infoLogs, "Compiling C#...\n");
+
+		// Without any listener attached: falls back to logging result.stdout
+		service.removeListener(BUILD_OUTPUT_EVENT_NAME, listener);
+		await service.buildProject(
+			path.join(projectData.platformsDir, "windows"),
+			projectData,
+			{ release: false },
+		);
+		assert.include(infoLogs, "Compiling C#...\n");
+	});
+
+	it("stops running EXE before release builds and inside cleanProject, honoring keepInstallers", async () => {
+		const service = createService();
+		write(path.join(appProjectDir, `${projectName}.csproj`), "<Project />");
+		write(path.join(appProjectDir, "Installers", "TestApp.msi"), "msi");
+
+		await service.buildProject(
+			path.join(projectData.platformsDir, "windows"),
+			projectData,
+			{ release: true },
+		);
+		if (process.platform === "win32") {
+			const stopCall = spawnCalls.find(
+				(c) =>
+					c.command === "powershell.exe" &&
+					c.args.some((a) => a.includes("Kill()")),
+			);
+			assert.isOk(stopCall, "release build should stop running dev EXE first");
+		}
+
+		// Flip-clean preserves Installers/ and stops running EXE before deleting bin/
+		spawnCalls.length = 0;
+		await service.cleanProject(path.join(projectData.platformsDir, "windows"), {
+			keepInstallers: true,
+		});
+		if (process.platform === "win32") {
+			assert.isOk(
+				spawnCalls.find(
+					(c) =>
+						c.command === "powershell.exe" &&
+						c.args.some((a) => a.includes("Kill()")),
+				),
+				"cleanProject should stop running dev EXE before deleting bin/",
+			);
+		}
+		assert.isFalse(fs.existsSync(path.join(appProjectDir, "bin")));
+		assert.isTrue(
+			fs.existsSync(path.join(appProjectDir, "Installers")),
+			"keepInstallers should preserve Installers/",
+		);
+
+		// Explicit cleanProject removes Installers/ too
+		await service.cleanProject(path.join(projectData.platformsDir, "windows"));
+		assert.isFalse(fs.existsSync(path.join(appProjectDir, "Installers")));
+	});
+
+	it("deduplicates multi-arch inputs, warns on non-bundle multi-arch, passes AppxPackageSigningTimestampServerUrl, and syncs Identity Publisher", async () => {
+		write(
+			path.join(appProjectDir, "Package.appxmanifest"),
+			'<Package><Identity Name="org.test.app" Publisher="CN=ui" Version="1.0.0.0" /></Package>',
+		);
+		const buildData = new WindowsBuildData(projectDir, "windows", {
+			release: true,
+			msixBundle: true,
+			arch: "x64,arm64,x64",
+			certificate: "certs/app.pfx",
+			certificatePassword: "pw",
+			certificateTimestampUrl: "http://timestamp.sectigo.com?a=1;b=2",
+		});
+		assert.deepEqual(buildData.architectures, ["x64", "arm64"]);
+		assert.deepEqual(
+			new WindowsBuildData(projectDir, "windows", {
+				architectures: ["x64,arm64", "arm64"],
+			}).architectures,
+			["x64", "arm64"],
+		);
+		assert.equal(
+			buildData.certificateTimestampUrl,
+			"http://timestamp.sectigo.com?a=1;b=2",
+		);
+
+		const recorded: { command: string; args: string[] }[] = [];
+		const warnings: string[] = [];
+		const logger = new stubs.LoggerStub();
+		logger.warn = (msg: string) => warnings.push(msg);
+
+		const service = new WindowsProjectService(
+			realFs,
+			<any>{
+				getRuntimePackage: () => ({
+					name: "@nativescript/windows",
+					version: "0.1.0",
+				}),
+			},
+			<any>{},
+			logger,
+			<any>Object.assign(new EventEmitter(), {
+				spawnFromEvent: async (command: string, args: string[]) => {
+					recorded.push({ command, args });
+					if (
+						command === "powershell.exe" &&
+						args.includes("-EncodedCommand")
+					) {
+						return { stdout: "CN=Acme Corp\r\n", stderr: "", exitCode: 0 };
+					}
+					return { stdout: "", stderr: "", exitCode: 0 };
+				},
+			}),
+			<any>{},
+		);
+
+		await service.buildProject(
+			path.join(projectData.platformsDir, "windows"),
+			projectData,
+			buildData,
+		);
+
+		const dotnetCall = recorded.find((c) => c.command === "dotnet");
+		assert.isOk(dotnetCall);
+		assert.includeMembers(dotnetCall.args, [
+			"-p:AppxBundle=Always",
+			"-p:AppxBundlePlatforms=x64|arm64",
+			"-p:AppxPackageSigningTimestampServerUrl=http://timestamp.sectigo.com?a=1%3Bb=2",
+			"-p:AppxPackageSigningTimestampDigestAlgorithm=SHA256",
+		]);
+		const updatedManifest = fs.readFileSync(
+			path.join(appProjectDir, "Package.appxmanifest"),
+			"utf8",
+		);
+		assert.include(updatedManifest, 'Publisher="CN=Acme Corp"');
+		assert.isEmpty(warnings);
+
+		// Non-bundle build with multiple architectures logs a clear warning
+		await service.buildProject(
+			path.join(projectData.platformsDir, "windows"),
+			projectData,
+			{ release: false, architectures: ["x64", "arm64"] },
+		);
+		assert.isNotEmpty(warnings);
+		assert.include(warnings[0], "Multiple architectures");
+	});
+
+	it("cleans Windows build artifacts on debug/release flip (preserving Installers) and skips undefined===false no-op", async () => {
+		const cleanCalls: { rootDir: string; opts: any }[] = [];
+		let prevRelease: boolean | undefined = undefined;
+		const prepareService = new PrepareNativePlatformService(
+			<any>new stubs.HooksServiceStub(),
+			<any>{ prepareNodeModules: async (): Promise<void> => undefined },
+			<any>{
+				checkForChanges: async () => ({
+					hasChanges: true,
+					nativeChanged: false,
+					configChanged: false,
+					changesRequirePrepare: false,
+				}),
+				getPrepareInfo: () => ({
+					nativePlatformStatus: NativePlatformStatus.alreadyPrepared,
+					release: prevRelease,
+				}),
+				setNativePlatformStatus: async (): Promise<void> => undefined,
+			},
+			<any>{ generateMetadataFilters: (): void => undefined },
+			<any>{},
+		);
+
+		const platformData: any = {
+			platformNameLowerCase: "windows",
+			projectRoot: path.join(projectData.platformsDir, "windows"),
+			platformProjectService: {
+				cleanProject: async (rootDir: string, opts?: any) => {
+					cleanCalls.push({ rootDir, opts });
+				},
+				prepareAppResources: (): void => undefined,
+				interpolateConfigurationFile: (): void => undefined,
+			},
+		};
+
+		// undefined vs false must NOT trigger a clean on normal debug runs
+		await prepareService.prepareNativePlatform(platformData, projectData, <any>{
+			release: false,
+		});
+		assert.isEmpty(cleanCalls);
+
+		// false -> true flip cleans with keepInstallers: true
+		prevRelease = false;
+		await prepareService.prepareNativePlatform(platformData, projectData, <any>{
+			release: true,
+		});
+		assert.deepEqual(cleanCalls, [
+			{ rootDir: platformData.projectRoot, opts: { keepInstallers: true } },
+		]);
 	});
 });

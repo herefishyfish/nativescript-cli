@@ -2,6 +2,7 @@ import { cache } from "../common/decorators";
 import {
 	HmrConstants,
 	IOS_APP_CRASH_LOG_REG_EXP,
+	WINDOWS_APP_CRASH_LOG_REG_EXP,
 	FAIL_LIVESYNC_LOG_REGEX,
 } from "../common/constants";
 import { IDictionary } from "../common/declarations";
@@ -65,6 +66,14 @@ export class HmrStatusService implements IHmrStatusService {
 			name: "failedLiveSync",
 			platform: this.$devicePlatformsConstants.iOS.toLowerCase(),
 		});
+		if (this.$devicePlatformsConstants.Windows) {
+			this.$logParserService.addParseRule({
+				regex: WINDOWS_APP_CRASH_LOG_REG_EXP,
+				handler: this.handleAppCrash.bind(this),
+				name: "windowsAppCrashHmr",
+				platform: this.$devicePlatformsConstants.Windows.toLowerCase(),
+			});
+		}
 
 		// webpack5
 		const statusStringMap: any = {

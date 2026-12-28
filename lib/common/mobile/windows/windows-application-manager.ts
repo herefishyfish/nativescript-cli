@@ -16,6 +16,7 @@ import {
 	getCliStartTime,
 	hasUnpackagedBuildOutput,
 	installAppxPackage,
+	isProcessRunningFromExe,
 	listInstalledAppxPackageNames,
 	packagedLocalStateDir,
 	queryAppxPackage,
@@ -66,6 +67,8 @@ export class WindowsApplicationManager extends ApplicationManagerBase {
 	private _apps: Map<string, RegisteredWindowsApp> = new Map();
 	private _activeAppId: string | null = null;
 	private _runningProcess: ChildProcess | null = null;
+	private _runningAppId: string | null = null;
+	private _runningExePath: string | null = null;
 	private _runningProcessCleanupRegistered = false;
 	private _launchGeneration = 0;
 	private _detachPipedOutputs: (() => void)[] = [];
@@ -311,7 +314,7 @@ export class WindowsApplicationManager extends ApplicationManagerBase {
 		}
 
 		if (isExe) {
-			await this._launchExe(exeCandidate as string, ownsSession);
+			await this._launchExe(appKey, exeCandidate as string, ownsSession);
 		} else {
 			const pfn = resolvedPfn ?? appData.appId;
 			this.$logger.info(`[Windows] Launching UWP: ${pfn}!App`);
@@ -325,6 +328,7 @@ export class WindowsApplicationManager extends ApplicationManagerBase {
 	}
 
 	private async _launchExe(
+		appKey: string,
 		exePath: string,
 		ownsSession: boolean,
 	): Promise<void> {
@@ -346,6 +350,8 @@ export class WindowsApplicationManager extends ApplicationManagerBase {
 			exited = true;
 			if (this._runningProcess === proc) {
 				this._runningProcess = null;
+				this._runningAppId = null;
+				this._runningExePath = null;
 				this._runningProcessCleanupRegistered = false;
 			}
 			if (this._launchGeneration === gen) {
@@ -386,6 +392,8 @@ export class WindowsApplicationManager extends ApplicationManagerBase {
 		}
 
 		this._runningProcess = proc;
+		this._runningAppId = appKey || null;
+		this._runningExePath = exePath;
 		this._runningProcessCleanupRegistered = false;
 
 		if (pid && ownsSession && this.$cleanupService && !exited) {
@@ -403,6 +411,28 @@ export class WindowsApplicationManager extends ApplicationManagerBase {
 		}
 	}
 
+	/**
+	 * Whether the app is currently running from `exePath`. Uses the tracked child process in
+	 * memory when it belongs to `appId` and `exePath` (0ms, no PowerShell) and falls back to
+	 * an async path-scoped OS check.
+	 */
+	public async isRunningFromExe(
+		appId: string,
+		exePath: string,
+	): Promise<boolean> {
+		if (
+			this._runningProcess &&
+			this._runningProcess.exitCode === null &&
+			this._runningProcess.signalCode === null &&
+			this._runningAppId === appId &&
+			this._runningExePath &&
+			sameWindowsPath(this._runningExePath, exePath)
+		) {
+			return true;
+		}
+		return isProcessRunningFromExe(this.$childProcess, exePath);
+	}
+
 	public async stopApplication(
 		appData: Mobile.IApplicationData,
 	): Promise<void> {
@@ -417,6 +447,8 @@ export class WindowsApplicationManager extends ApplicationManagerBase {
 		const pid = proc?.pid ? String(proc.pid) : null;
 		const hadCleanup = this._runningProcessCleanupRegistered;
 		this._runningProcess = null;
+		this._runningAppId = null;
+		this._runningExePath = null;
 		this._runningProcessCleanupRegistered = false;
 		this._detachRunningPipes();
 		if (proc) {

@@ -669,6 +669,7 @@ interface IOptions
 	certificate: string;
 	certificatePassword: string;
 	certificateThumbprint: string;
+	certificateTimestampUrl: string;
 	storeUpload: boolean;
 	msixBundle: boolean;
 	msi: boolean;
