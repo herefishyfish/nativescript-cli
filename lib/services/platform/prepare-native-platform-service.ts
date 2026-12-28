@@ -101,9 +101,10 @@ export class PrepareNativePlatformService
 		platformData: IPlatformData,
 		options: { release: boolean }
 	): Promise<void> {
-		// android build artifacts need to be cleaned up
-		// when switching between debug, release and webpack builds
-		if (platformData.platformNameLowerCase !== "android") {
+		// Android and Windows build artifacts need to be cleaned up
+		// when switching between debug and release builds
+		const platform = platformData.platformNameLowerCase;
+		if (platform !== "android" && platform !== "windows") {
 			return;
 		}
 
@@ -119,10 +120,18 @@ export class PrepareNativePlatformService
 
 		const { release: previousWasRelease } = previousPrepareInfo;
 		const { release: currentIsRelease } = options;
-		if (previousWasRelease !== currentIsRelease) {
-			await platformData.platformProjectService.cleanProject(
-				platformData.projectRoot
-			);
+		if (!!previousWasRelease !== !!currentIsRelease) {
+			if (platform === "windows") {
+				// Preserve previously built Installers/ when flipping debug <-> release.
+				await (platformData.platformProjectService as any).cleanProject(
+					platformData.projectRoot,
+					{ keepInstallers: true },
+				);
+			} else {
+				await platformData.platformProjectService.cleanProject(
+					platformData.projectRoot
+				);
+			}
 		}
 	}
 }

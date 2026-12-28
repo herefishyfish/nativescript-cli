@@ -27,6 +27,7 @@ import {
 import { injector } from "../common/yok";
 import { INotConfiguredEnvOptions } from "../common/definitions/commands";
 import { IProjectChangesInfo } from "../definitions/project-changes";
+import { attachAwaitDetach } from "../common/helpers";
 import { getWindowsExecutableName } from "../common/mobile/windows/windows-executable";
 import {
 	resolveWindowsPath,
@@ -34,14 +35,35 @@ import {
 	waitForFileUnlock,
 } from "../common/mobile/windows/windows-process";
 import {
-	IInstalledFile,
+	syncDirectoryIncremental,
+	writeFileIfChanged,
+} from "./windows/windows-fs-sync";
+import {
+	interpolateManifestText,
+	isGuid,
+	prepareAppResourcesManifestContent,
+	syncManifestPublisher,
+} from "./windows/windows-manifest";
+export {
+	ensurePhoneManifestNamespace,
+	phoneIdentityGuid,
+} from "./windows/windows-manifest";
+import {
 	ISigningOptions,
+	encodePowerShell,
+	readCertificateSubject,
+	resolveCertificatePath,
+	signCommandFile,
+	signEnv,
+	signScript,
+} from "./windows/windows-signing";
+import {
+	IInstalledFile,
 	NSIS_SHA256,
 	NSIS_URL,
 	NSIS_VERSION,
 	UNPACKAGED_TARGETS,
 	WIX_VERSION,
-	encodePowerShell,
 	installerMetadata,
 	makensisPath,
 	msiFileName,
@@ -50,99 +72,9 @@ import {
 	renderNsis,
 	renderWxs,
 	setupFileName,
-	signCommandFile,
-	signEnv,
-	signScript,
 	unpackagedBuildArgs,
 	wixToolDir,
 } from "./windows-installer";
-
-function isGuid(s: string): boolean {
-	return /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(
-		s,
-	);
-}
-
-const PHONE_MANIFEST_NAMESPACE =
-	"http://schemas.microsoft.com/appx/2014/phone/manifest";
-
-/** Declares the `mp` prefix on `<Package>` (and marks it ignorable) unless the manifest already does. */
-export function ensurePhoneManifestNamespace(manifest: string): string {
-	return manifest.replace(/<Package\b([^>]*)>/i, (tag, attrs: string) => {
-		if (!/\sxmlns:mp\s*=/i.test(attrs)) {
-			attrs += ` xmlns:mp="${PHONE_MANIFEST_NAMESPACE}"`;
-		}
-		attrs = attrs.replace(
-			/(\sIgnorableNamespaces\s*=\s*")([^"]*)(")/i,
-			(attr, open: string, value: string, close: string) =>
-				value.split(/\s+/).includes("mp")
-					? attr
-					: `${open}${value ? `${value} mp` : "mp"}${close}`,
-		);
-		return `<Package${attrs}>`;
-	});
-}
-
-/** A supplied phone identity value, which is written into manifest attributes, so it must be a GUID. */
-export function phoneIdentityGuid(
-	value: unknown,
-	flag: string,
-	configKey: string,
-): string | null {
-	if (value === null || value === undefined || value === "") {
-		return null;
-	}
-	const guid = String(value);
-	if (!isGuid(guid)) {
-		throw new Error(
-			`${flag} (windows.${configKey} in nativescript.config) must be a GUID such as 00000000-0000-0000-0000-000000000000, but was "${guid}".`,
-		);
-	}
-	return guid;
-}
-
-function generateGuid(): string {
-	try {
-		// prefer crypto.randomUUID when available
-		// eslint-disable-next-line @typescript-eslint/no-var-requires
-		const crypto = require("crypto");
-		if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
-		const b: Buffer = crypto.randomBytes(16);
-		b[6] = (b[6] & 0x0f) | 0x40;
-		b[8] = (b[8] & 0x3f) | 0x80;
-		const hex = Array.from(b)
-			.map((n) => n.toString(16).padStart(2, "0"))
-			.join("");
-		return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-	} catch (e) {
-		const s4 = () =>
-			Math.floor((1 + Math.random()) * 0x10000)
-				.toString(16)
-				.substring(1);
-		return `${s4() + s4()}-${s4()}-${s4()}-${s4()}-${s4() + s4() + s4()}`;
-	}
-}
-
-function generateDeterministicGuidFromString(s: string): string {
-	try {
-		// Use SHA-1 digest of the string to produce a deterministic 16-byte value
-		// and format it as a RFC4122 v5-style UUID (version 5, variant RFC4122).
-		// eslint-disable-next-line @typescript-eslint/no-var-requires
-		const crypto = require("crypto");
-		const hash = crypto.createHash("sha1").update(s).digest();
-		const b = Buffer.from(hash.slice(0, 16));
-		// set version to 5
-		b[6] = (b[6] & 0x0f) | 0x50;
-		// set variant to RFC4122
-		b[8] = (b[8] & 0x3f) | 0x80;
-		const hex = Array.from(b)
-			.map((n) => n.toString(16).padStart(2, "0"))
-			.join("");
-		return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-	} catch (e) {
-		return generateGuid();
-	}
-}
 
 export class WindowsProjectService
 	extends projectServiceBaseLib.PlatformProjectServiceBase
@@ -416,6 +348,15 @@ export class WindowsProjectService
 		}
 	}
 
+	private interpolateManifest(
+		content: string,
+		projectData: IProjectData,
+	): string {
+		const appId =
+			projectData.projectIdentifiers?.["windows"] ?? projectData.projectId;
+		return interpolateManifestText(content, projectData.projectName, appId);
+	}
+
 	public interpolateConfigurationFile(projectData: IProjectData): void {
 		const platformData = this.getPlatformData(projectData);
 		const manifestPath = path.join(
@@ -426,15 +367,12 @@ export class WindowsProjectService
 		if (!this.$fs.exists(manifestPath)) {
 			return;
 		}
-
-		let content = fs.readFileSync(manifestPath, "utf8");
-		const appId =
-			projectData.projectIdentifiers?.["windows"] ?? projectData.projectId;
-		if (appId) {
-			content = content.split("__APP_IDENTIFIER__").join(appId);
-		}
-		content = content.split("__PROJECT_NAME__").join(projectData.projectName);
-		this.$fs.writeFile(manifestPath, content);
+		const raw = fs.readFileSync(manifestPath, "utf8");
+		writeFileIfChanged(
+			manifestPath,
+			this.interpolateManifest(raw, projectData),
+			this.$fs,
+		);
 	}
 
 	public afterCreateProject(
@@ -453,18 +391,17 @@ export class WindowsProjectService
 		const isPackagedDev =
 			!isRelease && this.isPackagedDev(buildConfig, projectData);
 		const config = isRelease ? Configurations.Release : Configurations.Debug;
-		const arch = buildConfig?.architectures?.[0] ?? "x64";
+		const architectures: string[] = buildConfig?.architectures?.length
+			? buildConfig.architectures
+			: ["x64"];
+		const arch = architectures[0];
+		const appProjectDir = path.join(projectRoot, projectData.projectName);
 		const csproj = path.join(
-			projectRoot,
-			projectData.projectName,
+			appProjectDir,
 			`${projectData.projectName}.csproj`,
 		);
-		const outputPath = path.join(projectRoot, projectData.projectName, "bin");
-		const appPackagesDir = path.join(
-			projectRoot,
-			projectData.projectName,
-			"AppPackages",
-		);
+		const outputPath = path.join(appProjectDir, "bin");
+		const appPackagesDir = path.join(appProjectDir, "AppPackages");
 
 		this.$logger.info(
 			`Building Windows project: ${csproj} [${config}|${arch}]${
@@ -476,17 +413,20 @@ export class WindowsProjectService
 			}`,
 		);
 
+		// Always stop any running dev EXE before building (including --release and installers)
+		// so locked files never fail the build.
+		await this.stopAppRunningFrom(
+			path.join(
+				outputPath,
+				`${getWindowsExecutableName(projectData.projectName)}.exe`,
+			),
+		);
+
 		// If the app project provides an App_Resources/Windows/Package.appxmanifest,
 		// pass its path to MSBuild so Directory.Build.targets in the template can
-		// merge app-level manifest fragments at build time. We prefer the first
-		// candidate that exists in the app project layout. Also honor
-		// `nsConfig.appResourcesPath` and the manifest prepared into the
-		// platform project by `prepareAppResources` so custom paths are respected.
+		// merge app-level manifest fragments at build time. Never pass the platform
+		// project's own Package.appxmanifest here (that would self-merge on every build).
 		const appManifestCandidates: string[] = [];
-		// Prefer the manifest that was staged into the platform project (prepare step)
-		appManifestCandidates.push(
-			path.join(projectRoot, projectData.projectName, "Package.appxmanifest"),
-		);
 		const cfgAppResources = projectData?.nsConfig?.appResourcesPath ?? null;
 		if (cfgAppResources) {
 			const resolved = path.isAbsolute(cfgAppResources)
@@ -545,6 +485,14 @@ export class WindowsProjectService
 			}
 		}
 
+		const isBundleRelease =
+			isRelease && (!!buildConfig?.msixBundle || !!buildConfig?.storeUpload);
+		if (architectures.length > 1 && !isBundleRelease) {
+			this.$logger.warn(
+				`Multiple architectures (${architectures.join(", ")}) were specified, but only MSIX bundle builds (--release --msix-bundle or --store-upload) package multiple architectures. Building for ${arch}.`,
+			);
+		}
+
 		if (isRelease && (buildConfig?.msi || buildConfig?.nsis)) {
 			await this.buildInstallers(
 				csproj,
@@ -570,6 +518,8 @@ export class WindowsProjectService
 			const certificate: string = buildConfig?.certificate;
 			const certificatePassword: string = buildConfig?.certificatePassword;
 			const certificateThumbprint: string = buildConfig?.certificateThumbprint;
+			const certificateTimestampUrl: string =
+				buildConfig?.certificateTimestampUrl;
 
 			dotnetArgs.push(
 				"-p:GenerateAppxPackageOnBuild=true",
@@ -581,7 +531,7 @@ export class WindowsProjectService
 			);
 
 			if (bundle) {
-				dotnetArgs.push(`-p:AppxBundlePlatforms=${arch}`);
+				dotnetArgs.push(`-p:AppxBundlePlatforms=${architectures.join("|")}`);
 			}
 
 			if (storeUpload) {
@@ -593,9 +543,10 @@ export class WindowsProjectService
 					`-p:PackageCertificateThumbprint=${certificateThumbprint}`,
 				);
 			} else if (certificate) {
-				const certPath = path.isAbsolute(certificate)
-					? certificate
-					: path.join(projectData.projectDir, certificate);
+				const certPath = resolveCertificatePath(
+					certificate,
+					projectData.projectDir,
+				);
 				dotnetArgs.push(
 					"-p:AppxPackageSigningEnabled=true",
 					`-p:PackageCertificateKeyFile=${certPath}`,
@@ -607,6 +558,25 @@ export class WindowsProjectService
 				// No signing material provided. Emit an unsigned package.
 				dotnetArgs.push("-p:AppxPackageSigningEnabled=false");
 			}
+
+			if (!storeUpload && (certificateThumbprint || certificate)) {
+				if (certificateTimestampUrl) {
+					const escapedUrl = certificateTimestampUrl.replace(/;/g, "%3B");
+					dotnetArgs.push(
+						`-p:AppxPackageSigningTimestampServerUrl=${escapedUrl}`,
+						"-p:AppxPackageSigningTimestampDigestAlgorithm=SHA256",
+					);
+				}
+				await this.syncPublisherFromCertificate(
+					appProjectDir,
+					{
+						certificate,
+						certificatePassword,
+						certificateThumbprint,
+					},
+					projectData.projectDir,
+				);
+			}
 		} else if (isPackagedDev) {
 			dotnetArgs.push("--output", outputPath);
 		} else {
@@ -616,22 +586,11 @@ export class WindowsProjectService
 			// for faster dev builds. UNPACKAGED_TARGETS merges plugin WinRT SxS activations into
 			// the EXE manifest.
 			const targetsPath = path.join(
-				projectRoot,
-				projectData.projectName,
+				appProjectDir,
 				"obj",
 				"NativeScript.Unpackaged.targets",
 			);
-			let existingTargets: string | null = null;
-			if (this.$fs.exists(targetsPath)) {
-				try {
-					existingTargets = fs.readFileSync(targetsPath, "utf8");
-				} catch {
-					existingTargets = null;
-				}
-			}
-			if (existingTargets !== UNPACKAGED_TARGETS) {
-				this.$fs.writeFile(targetsPath, UNPACKAGED_TARGETS);
-			}
+			writeFileIfChanged(targetsPath, UNPACKAGED_TARGETS, this.$fs);
 			dotnetArgs.push(
 				...unpackagedBuildArgs(outputPath, targetsPath, {
 					selfContained: false,
@@ -643,48 +602,27 @@ export class WindowsProjectService
 			dotnetArgs.push(appResourcesManifestArg);
 		}
 
-		if (!isRelease) {
-			await this.stopAppRunningFrom(
-				path.join(
-					outputPath,
-					`${getWindowsExecutableName(projectData.projectName)}.exe`,
-				),
-			);
-		}
-
-		const result = await this.$childProcess.spawnFromEvent(
+		await this.runTool(
+			"dotnet build",
 			"dotnet",
 			dotnetArgs,
-			"close",
-			{ cwd: path.join(projectRoot, projectData.projectName), env: dotnetEnv },
-			{ throwError: false },
+			appProjectDir,
+			dotnetEnv,
+			true,
 		);
-
-		if (result.stdout) {
-			this.$logger.info(result.stdout);
-		}
-		if (result.exitCode !== 0) {
-			throw new Error(
-				`dotnet build failed (exit ${result.exitCode}):\n${result.stdout || result.stderr}`,
-			);
-		}
 
 		// Add-AppxPackage -Register requires the manifest to be named AppxManifest.xml
 		// with $targetnametoken$ expanded to the actual EXE name. This is only used by
 		// the packaged dev (--packaged) register flow; unpackaged dev runs the EXE directly
 		// and release builds produce a packaged .msix.
-		const manifestSrc = path.join(
-			projectRoot,
-			projectData.projectName,
-			"Package.appxmanifest",
-		);
+		const manifestSrc = path.join(appProjectDir, "Package.appxmanifest");
 		const manifestDest = path.join(outputPath, "AppxManifest.xml");
 		if (isPackagedDev && this.$fs.exists(manifestSrc)) {
 			const raw = fs.readFileSync(manifestSrc, "utf8");
 			const expanded = raw
 				.split("$targetnametoken$")
 				.join(getWindowsExecutableName(projectData.projectName));
-			fs.writeFileSync(manifestDest, expanded, "utf8");
+			writeFileIfChanged(manifestDest, expanded, this.$fs);
 		} else if (!isRelease && !isPackagedDev && this.$fs.exists(manifestDest)) {
 			// Clear any loose AppxManifest.xml left over from an earlier --packaged build so
 			// mode-switch detection stays accurate.
@@ -713,7 +651,7 @@ export class WindowsProjectService
 		// Anything left from an earlier build would be installed too.
 		await this.stopAppRunningFrom(path.join(stagingDir, `${exeName}.exe`));
 		this.$fs.deleteDirectory(stagingDir);
-		this.$fs.writeFile(targetsPath, UNPACKAGED_TARGETS);
+		writeFileIfChanged(targetsPath, UNPACKAGED_TARGETS, this.$fs);
 
 		const dotnetArgs = [
 			"build",
@@ -726,7 +664,14 @@ export class WindowsProjectService
 		if (appResourcesManifestArg) {
 			dotnetArgs.push(appResourcesManifestArg);
 		}
-		await this.runTool("dotnet build", "dotnet", dotnetArgs, appProjectDir);
+		await this.runTool(
+			"dotnet build",
+			"dotnet",
+			dotnetArgs,
+			appProjectDir,
+			process.env,
+			true,
+		);
 
 		const windowsCfg: any = projectData?.nsConfig?.windows ?? {};
 		const configuredUpgradeCode = windowsCfg.upgradeCode
@@ -752,6 +697,7 @@ export class WindowsProjectService
 			certificate: buildConfig?.certificate,
 			certificatePassword: buildConfig?.certificatePassword,
 			certificateThumbprint: buildConfig?.certificateThumbprint,
+			certificateTimestampUrl: buildConfig?.certificateTimestampUrl,
 		};
 		const sign = !!(signing.certificate || signing.certificateThumbprint);
 		if (sign) {
@@ -911,21 +857,68 @@ export class WindowsProjectService
 		);
 	}
 
+	private async syncPublisherFromCertificate(
+		appProjectDir: string,
+		signing: ISigningOptions,
+		projectDir: string,
+	): Promise<void> {
+		const manifestPath = path.join(appProjectDir, "Package.appxmanifest");
+		if (!this.$fs.exists(manifestPath)) {
+			return;
+		}
+		const subject = await readCertificateSubject(
+			this.$childProcess,
+			signing,
+			projectDir,
+		);
+		if (!subject) {
+			return;
+		}
+		const raw = fs.readFileSync(manifestPath, "utf8");
+		const synced = syncManifestPublisher(raw, subject);
+		if (synced.changed) {
+			this.$fs.writeFile(manifestPath, synced.xml);
+			this.$logger.info(
+				`Updated Package.appxmanifest Identity Publisher from "${synced.previousPublisher ?? ""}" to "${subject}" to match signing certificate.`,
+			);
+		}
+	}
+
 	private async runTool(
 		what: string,
 		command: string,
 		args: string[],
 		cwd: string,
 		env: NodeJS.ProcessEnv = process.env,
+		streamBuildOutput = false,
 	): Promise<void> {
-		const result = await this.$childProcess.spawnFromEvent(
+		let streamed = false;
+		const spawnPromise = this.$childProcess.spawnFromEvent(
 			command,
 			args,
 			"close",
 			{ cwd, env },
-			{ throwError: false },
+			{
+				throwError: false,
+				...(streamBuildOutput
+					? { emitOptions: { eventName: constants.BUILD_OUTPUT_EVENT_NAME } }
+					: {}),
+			},
 		);
-		if (result.stdout) {
+		if (streamBuildOutput) {
+			await attachAwaitDetach(
+				constants.BUILD_OUTPUT_EVENT_NAME,
+				this.$childProcess,
+				(data: any) => {
+					if (this.emit(constants.BUILD_OUTPUT_EVENT_NAME, data)) {
+						streamed = true;
+					}
+				},
+				spawnPromise,
+			);
+		}
+		const result = await spawnPromise;
+		if (!streamed && result.stdout) {
 			this.$logger.info(result.stdout);
 		}
 		if (result.exitCode !== 0) {
@@ -988,7 +981,7 @@ export class WindowsProjectService
 				this.$logger.info(`Running dotnet-tool: ${exePath}`);
 				const result = await this.$childProcess.spawnFromEvent(
 					exePath,
-					["--app-root", platformData.projectRoot, "--dir", "app", "--force"],
+					["--app-root", appProjectDir, "--dir", "app"],
 					"close",
 					{ cwd: platformData.projectRoot },
 					{ throwError: false },
@@ -1300,356 +1293,42 @@ export class WindowsProjectService
 			return;
 		}
 
-		// Copy App_Resources/Windows -> platforms/windows/<Project>/App_Resources/Windows. The copy is
-		// an exact mirror: C# sources under it are compiled into the app, so a file deleted from
-		// App_Resources must not linger here.
+		// Incrementally mirror App_Resources/Windows -> platforms/windows/<Project>/App_Resources/Windows.
+		// Preserves mtime of unchanged files for MSBuild incremental builds while pruning files
+		// deleted from App_Resources so removed C# sources do not linger.
 		const destAppResourcesWindows = path.join(
 			platformAppDir,
 			"App_Resources",
 			"Windows",
 		);
-		if (this.$fs.exists(destAppResourcesWindows)) {
-			this.$fs.deleteDirectory(destAppResourcesWindows);
-		}
-		this.$fs.ensureDirectoryExists(destAppResourcesWindows);
+		syncDirectoryIncremental(srcRoot, destAppResourcesWindows, {
+			prune: true,
+			fsService: this.$fs,
+		});
 
-		const copyRecursive = (srcDir: string, destDir: string) => {
-			const entries = fs.readdirSync(srcDir, { withFileTypes: true });
-			for (const e of entries) {
-				const srcPath = path.join(srcDir, e.name);
-				const destPath = path.join(destDir, e.name);
-				if (e.isDirectory()) {
-					this.$fs.ensureDirectoryExists(destPath);
-					copyRecursive(srcPath, destPath);
-				} else if (e.isFile()) {
-					this.$fs.copyFile(srcPath, destPath);
-				}
-			}
-		};
-
-		copyRecursive(srcRoot, destAppResourcesWindows);
-
-		// If the app resources include an Assets folder, stage its contents into the project Assets folder
+		// If the app resources include an Assets folder, stage changed files into the project Assets folder
 		const srcAssets = path.join(srcRoot, "Assets");
 		if (this.$fs.exists(srcAssets)) {
 			const destAssets = path.join(platformAppDir, "Assets");
-			this.$fs.ensureDirectoryExists(destAssets);
-			copyRecursive(srcAssets, destAssets);
+			syncDirectoryIncremental(srcAssets, destAssets, {
+				prune: false,
+				fsService: this.$fs,
+			});
 		}
 
-		// If there's a Package.appxmanifest in App_Resources/Windows, copy and interpolate it into the project root
+		// If there's a Package.appxmanifest in App_Resources/Windows, patch and interpolate it into the project root
 		const manifestInSrc = path.join(srcRoot, "Package.appxmanifest");
 		if (this.$fs.exists(manifestInSrc)) {
 			const destManifest = path.join(platformAppDir, "Package.appxmanifest");
-			// Read and potentially patch the manifest using windows config from nativescript config or CLI flags
-			let manifestContent = fs.readFileSync(manifestInSrc, "utf8");
-			const windowsCfg: any = projectData?.nsConfig?.windows ?? null;
-			const phoneProductIdArg = phoneIdentityGuid(
-				(this.$options && (this.$options as any).phoneProductId) ||
-					(windowsCfg &&
-						(windowsCfg.PhoneProductId || windowsCfg.phoneProductId)),
-				"--phone-product-id",
-				"PhoneProductId",
+			const manifestContent = fs.readFileSync(manifestInSrc, "utf8");
+			const finalManifest = prepareAppResourcesManifestContent(
+				manifestContent,
+				projectData,
+				this.$options,
+				this.$fs,
+				this.$logger,
 			);
-			const phonePublisherIdArg = phoneIdentityGuid(
-				(this.$options && (this.$options as any).phonePublisherId) ||
-					(windowsCfg &&
-						(windowsCfg.PhonePublisherId || windowsCfg.phonePublisherId)),
-				"--phone-publisher-id",
-				"PhonePublisherId",
-			);
-			const regenGuid = !!(this.$options && (this.$options as any).regenGuid);
-			const noAutoGuid =
-				!!this.$options && (this.$options as any).autoGuid === false;
-			const allowZeroGuid = !!(
-				this.$options && (this.$options as any).allowZeroGuid
-			);
-			const zeroGuid = "00000000-0000-0000-0000-000000000000";
-
-			let modified = manifestContent;
-			const phoneIdentityRegex = /<mp:PhoneIdentity\b([^>]*)\/>/i;
-			if (phoneIdentityRegex.test(modified)) {
-				if (phoneProductIdArg) {
-					if (/(PhoneProductId\s*=\s*")[^"]*(")/i.test(modified)) {
-						modified = modified.replace(
-							/(PhoneProductId\s*=\s*")([^\"]*)(\")/i,
-							`$1${phoneProductIdArg}$3`,
-						);
-					} else {
-						modified = modified.replace(
-							phoneIdentityRegex,
-							`<mp:PhoneIdentity$1 PhoneProductId="${phoneProductIdArg}" />`,
-						);
-					}
-				} else {
-					const prodMatch = modified.match(/PhoneProductId\s*=\s*"([^\"]*)"/i);
-					const prodValue = prodMatch ? prodMatch[1] : null;
-					const prodIsZero = prodValue === zeroGuid;
-					// Derive an app-specific identifier if available
-					let appIdentifier =
-						projectData &&
-						projectData.projectIdentifiers &&
-						projectData.projectIdentifiers["windows"]
-							? projectData.projectIdentifiers["windows"]
-							: projectData.projectId;
-					// try to discover id from nativescript.config/package.json if not present on projectData
-					if (!appIdentifier) {
-						try {
-							const cfgCandidates = [
-								path.join(projectData.projectDir, "nativescript.config.ts"),
-								path.join(projectData.projectDir, "nativescript.config.js"),
-								path.join(
-									projectData.projectDir,
-									"app",
-									"nativescript.config.ts",
-								),
-								path.join(
-									projectData.projectDir,
-									"app",
-									"nativescript.config.js",
-								),
-							];
-							for (const c of cfgCandidates) {
-								if (this.$fs.exists(c)) {
-									try {
-										const raw = fs.readFileSync(c, "utf8");
-										const m = raw.match(/id\s*:\s*['\"]([^'\"]+)['\"]/i);
-										if (m && m[1]) {
-											appIdentifier = m[1];
-											break;
-										}
-									} catch (e) {}
-								}
-							}
-						} catch (e) {}
-					}
-					if (allowZeroGuid) {
-						if (prodMatch) {
-							modified = modified.replace(
-								/(PhoneProductId\s*=\s*")([^\"]*)(\")/i,
-								`$1${zeroGuid}$3`,
-							);
-						} else {
-							modified = modified.replace(
-								phoneIdentityRegex,
-								`<mp:PhoneIdentity$1 PhoneProductId="${zeroGuid}" />`,
-							);
-						}
-						if (this.$logger && typeof this.$logger.warn === "function") {
-							this.$logger.warn(
-								"Using zero PhoneProductId because --allow-zero-guid was provided.",
-							);
-						}
-					} else if (regenGuid) {
-						const newGuid = generateGuid();
-						if (prodMatch) {
-							modified = modified.replace(
-								/(PhoneProductId\s*=\s*")([^\"]*)(\")/i,
-								`$1${newGuid}$3`,
-							);
-						} else {
-							modified = modified.replace(
-								phoneIdentityRegex,
-								`<mp:PhoneIdentity$1 PhoneProductId="${newGuid}" />`,
-							);
-						}
-					} else if (!prodValue || !isGuid(prodValue) || prodIsZero) {
-						// treat missing, non-GUID, or all-zero GUID as placeholders
-						if (!noAutoGuid) {
-							let newGuid: string;
-							if (appIdentifier) {
-								newGuid = generateDeterministicGuidFromString(appIdentifier);
-							} else {
-								newGuid = generateGuid();
-							}
-							if (prodMatch) {
-								modified = modified.replace(
-									/(PhoneProductId\s*=\s*")([^\"]*)(\")/i,
-									`$1${newGuid}$3`,
-								);
-							} else {
-								modified = modified.replace(
-									phoneIdentityRegex,
-									`<mp:PhoneIdentity$1 PhoneProductId="${newGuid}" />`,
-								);
-							}
-						}
-					}
-				}
-
-				if (phonePublisherIdArg) {
-					if (/(PhonePublisherId\s*=\s*")[^"]*(")/i.test(modified)) {
-						modified = modified.replace(
-							/(PhonePublisherId\s*=\s*")([^\"]*)(\")/i,
-							`$1${phonePublisherIdArg}$3`,
-						);
-					} else {
-						modified = modified.replace(
-							phoneIdentityRegex,
-							`<mp:PhoneIdentity$1 PhonePublisherId="${phonePublisherIdArg}" />`,
-						);
-					}
-				}
-			} else {
-				// No PhoneIdentity tag - insert one only if we have values or auto-generation allowed
-				if (
-					noAutoGuid &&
-					!phoneProductIdArg &&
-					!phonePublisherIdArg &&
-					!allowZeroGuid
-				) {
-					// write original manifest unchanged
-					fs.writeFileSync(destManifest, manifestContent, "utf8");
-					this.interpolateConfigurationFile(projectData);
-					return;
-				}
-				const appIdentifier =
-					projectData &&
-					projectData.projectIdentifiers &&
-					projectData.projectIdentifiers["windows"]
-						? projectData.projectIdentifiers["windows"]
-						: projectData.projectId;
-				const chosenProd =
-					phoneProductIdArg ||
-					(allowZeroGuid
-						? zeroGuid
-						: noAutoGuid
-							? null
-							: appIdentifier
-								? generateDeterministicGuidFromString(appIdentifier)
-								: generateGuid());
-				const chosenPub =
-					phonePublisherIdArg || "00000000-0000-0000-0000-000000000000";
-				if (chosenProd) {
-					if (
-						allowZeroGuid &&
-						!phoneProductIdArg &&
-						this.$logger &&
-						typeof this.$logger.warn === "function"
-					) {
-						this.$logger.warn(
-							"Using zero PhoneProductId because --allow-zero-guid was provided.",
-						);
-					}
-					const identityTag = `  <mp:PhoneIdentity PhoneProductId="${chosenProd}" PhonePublisherId="${chosenPub}" />\n\n`;
-					modified = ensurePhoneManifestNamespace(
-						manifestContent.replace(/<\/Package>/i, `${identityTag}</Package>`),
-					);
-				} else if (phonePublisherIdArg) {
-					const identityTag = `  <mp:PhoneIdentity PhonePublisherId="${phonePublisherIdArg}" />\n\n`;
-					modified = ensurePhoneManifestNamespace(
-						manifestContent.replace(/<\/Package>/i, `${identityTag}</Package>`),
-					);
-				} else {
-					fs.writeFileSync(destManifest, manifestContent, "utf8");
-					this.interpolateConfigurationFile(projectData);
-					return;
-				}
-			}
-
-			// Ensure the manifest Identity element has required attributes
-			try {
-				const identityRegex = /<Identity\b([^>]*)\/>/i;
-				const idMatch = modified.match(identityRegex);
-				if (idMatch) {
-					const attrs = idMatch[1] || "";
-					let newAttrs = attrs;
-					if (!/Name\s*=\s*\"/i.test(attrs)) {
-						newAttrs = ` Name="${projectData.projectId}"` + newAttrs;
-					}
-					if (!/Publisher\s*=\s*\"/i.test(attrs)) {
-						// The package publisher must match the signing certificate's subject;
-						// PhonePublisherId is a legacy phone GUID and never belongs here.
-						newAttrs = newAttrs + ` Publisher="CN=ui"`;
-					}
-					modified = modified.replace(identityRegex, `<Identity${newAttrs} />`);
-				}
-			} catch (e) {
-				// ignore and continue
-			}
-
-			// Ensure the Properties element contains DisplayName and PublisherDisplayName
-			try {
-				const propsRegex = /<Properties\b[^>]*>([\s\S]*?)<\/Properties>/i;
-				const propsMatch = modified.match(propsRegex);
-				if (propsMatch) {
-					let inner = propsMatch[1];
-					if (!/\<DisplayName\b/i.test(inner)) {
-						inner =
-							`\n    <DisplayName>${projectData.projectName}<\/DisplayName>` +
-							inner;
-					}
-					if (!/\<PublisherDisplayName\b/i.test(inner)) {
-						inner =
-							`\n    <PublisherDisplayName>${projectData.projectName}<\/PublisherDisplayName>` +
-							inner;
-					}
-					modified = modified.replace(
-						propsRegex,
-						`<Properties>${inner}\n  <\/Properties>`,
-					);
-				} else {
-					const propsTag = `  <Properties>\n    <DisplayName>${projectData.projectName}<\/DisplayName>\n    <PublisherDisplayName>${projectData.projectName}<\/PublisherDisplayName>\n    <Logo>Assets\\StoreLogo.png<\/Logo>\n  <\/Properties>\n\n`;
-					if (/\<Dependencies\s*\>/i.test(modified)) {
-						modified = modified.replace(
-							/\<Dependencies\s*\>/i,
-							`${propsTag}<Dependencies>`,
-						);
-					} else {
-						modified = modified.replace(
-							/<\/Identity>/i,
-							`</Identity>\n\n${propsTag}`,
-						);
-					}
-				}
-			} catch (e) {
-				// ignore
-			}
-
-			// Ensure the Application element has required Id, Executable and EntryPoint
-			try {
-				const appRegex = /<Application\b([^>]*)>/i;
-				const appMatch = modified.match(appRegex);
-				if (appMatch) {
-					const attrs = appMatch[1] || "";
-					let newAttrs = attrs;
-					if (!/\bId\s*=\s*\"/i.test(attrs)) {
-						newAttrs = ` Id=\"App\"` + newAttrs;
-					}
-					if (!/\bExecutable\s*=\s*\"/i.test(attrs)) {
-						newAttrs = newAttrs + ` Executable=\"$targetnametoken$.exe\"`;
-					}
-					if (!/\bEntryPoint\s*=\s*\"/i.test(attrs)) {
-						newAttrs =
-							newAttrs + ` EntryPoint=\"${projectData.projectName}.App\"`;
-					}
-					modified = modified.replace(appRegex, `<Application${newAttrs}>`);
-				}
-			} catch (e) {
-				// ignore
-			}
-
-			// Ensure the uap:VisualElements element has a DisplayName attribute
-			try {
-				const visRegex = /<uap:VisualElements\b([^>]*)>/i;
-				const visMatch = modified.match(visRegex);
-				if (visMatch) {
-					const visAttrs = visMatch[1] || "";
-					if (!/\bDisplayName\s*=\s*\"/i.test(visAttrs)) {
-						const newVisAttrs =
-							` DisplayName=\"${projectData.projectName}\"` + visAttrs;
-						modified = modified.replace(
-							visRegex,
-							`<uap:VisualElements${newVisAttrs}>`,
-						);
-					}
-				}
-			} catch (e) {
-				// ignore
-			}
-
-			fs.writeFileSync(destManifest, modified, "utf8");
-			this.interpolateConfigurationFile(projectData);
+			writeFileIfChanged(destManifest, finalManifest, this.$fs);
 		}
 	}
 
@@ -1916,10 +1595,13 @@ export class WindowsProjectService
 		return { stderr: "", stdout: "", exitCode: 0 };
 	}
 
-	public async cleanProject(projectRoot: string): Promise<void> {
+	public async cleanProject(
+		projectRoot: string,
+		options?: { keepInstallers?: boolean },
+	): Promise<void> {
 		const outputDirs = [path.join(projectRoot, constants.BUILD_DIR)];
 		// The app project is <projectRoot>/<name>/<name>.csproj; its build output
-		// lands in bin/ (debug), AppPackages/ (release) and obj/ (intermediates).
+		// lands in bin/ (debug), AppPackages/ (release), Installers/ and obj/ (intermediates).
 		if (this.$fs.exists(projectRoot)) {
 			for (const entry of fs.readdirSync(projectRoot, {
 				withFileTypes: true,
@@ -1929,11 +1611,22 @@ export class WindowsProjectService
 					entry.isDirectory() &&
 					this.$fs.exists(path.join(appProjectDir, `${entry.name}.csproj`))
 				) {
+					// Stop any running dev EXE before deleting bin/ so Windows does not fail with EPERM.
+					await this.stopAppRunningFrom(
+						path.join(
+							appProjectDir,
+							"bin",
+							`${getWindowsExecutableName(entry.name)}.exe`,
+						),
+					);
 					outputDirs.push(
 						path.join(appProjectDir, "bin"),
 						path.join(appProjectDir, "obj"),
 						path.join(appProjectDir, "AppPackages"),
 					);
+					if (!options?.keepInstallers) {
+						outputDirs.push(path.join(appProjectDir, "Installers"));
+					}
 				}
 			}
 		}

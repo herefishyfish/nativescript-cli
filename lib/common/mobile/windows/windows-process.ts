@@ -4,12 +4,13 @@ import { ChildProcess } from "child_process";
 import { IChildProcess, ISpawnResult } from "../../declarations";
 import { ISpawnCommandInfo } from "../../../detached-processes/cleanup-process-definitions";
 
-// Ends the processes started from $exe, and no others: an app with the same name started from
+// Matches processes started from $exe and no others: an app with the same name started from
 // another folder (another checkout, another app) is left alone.
-export const STOP_PROCESSES_OF_EXE =
+export const PROCESSES_OF_EXE_QUERY =
 	"Get-Process -Name ([WildcardPattern]::Escape([IO.Path]::GetFileNameWithoutExtension($exe))) -ErrorAction SilentlyContinue | " +
-	"Where-Object { $_.Path -eq $exe } | " +
-	"ForEach-Object { try { $_.Kill(); [void]$_.WaitForExit(10000); $_.Id } catch {} }";
+	"Where-Object { $_.Path -eq $exe }";
+
+export const STOP_PROCESSES_OF_EXE = `${PROCESSES_OF_EXE_QUERY} | ForEach-Object { try { $_.Kill(); [void]$_.WaitForExit(10000); $_.Id } catch {} }`;
 
 // Start time (Unix ms) of this CLI process, as the app reads it from the process. Resolved once.
 let cliStartTime: Promise<number> | null = null;
@@ -259,6 +260,26 @@ export async function stopProcessesOfExe(
 		false,
 	);
 	return (result.stdout || "").trim().split(/\s+/).filter(Boolean);
+}
+
+/**
+ * Whether any live process is currently executing from `exePath` (matched by exact path so
+ * another checkout or installed build with the same executable name does not match).
+ */
+export async function isProcessRunningFromExe(
+	childProcess: IChildProcess,
+	exePath: string,
+): Promise<boolean> {
+	if (process.platform !== "win32") {
+		return false;
+	}
+	const result = await runWindowsPowerShell(
+		childProcess,
+		`$exe = $env:NS_EXE_PATH; $p = ${PROCESSES_OF_EXE_QUERY} | Select-Object -First 1; if ($p) { $p.Id }`,
+		{ NS_EXE_PATH: resolveWindowsPath(exePath) },
+		false,
+	);
+	return !!(result.stdout || "").trim();
 }
 
 /**

@@ -1,5 +1,5 @@
 import * as fs from "fs";
-import { spawnSync } from "child_process";
+import * as path from "path";
 import { DeviceLiveSyncServiceBase } from "./device-livesync-service-base";
 import { IPlatformsDataService } from "../../definitions/platform";
 import { IProjectData } from "../../definitions/project";
@@ -54,10 +54,12 @@ export class WindowsDeviceLiveSyncService
 		projectData: IProjectData,
 		liveSyncInfo: ILiveSyncResultInfo,
 	): Promise<boolean> {
+		const appId =
+			projectData.projectIdentifiers?.["windows"] ?? projectData.projectId;
 		// An app that isn't running yet (first sync after install) must still be launched.
 		if (
 			!liveSyncInfo.useHotModuleReload ||
-			!this.isAppRunning(getWindowsExecutableName(projectData.projectName))
+			!(await this.isAppRunning(projectData, appId))
 		) {
 			return false;
 		}
@@ -67,22 +69,26 @@ export class WindowsDeviceLiveSyncService
 			return true;
 		}
 		// Webpack HMR: the hot-update files are already in bin\app; tell the app to apply them.
-		const appId =
-			projectData.projectIdentifiers?.["windows"] ?? projectData.projectId;
 		return (
 			this.device.applicationManager as WindowsApplicationManager
 		).signalLiveSync(appId);
 	}
 
-	private isAppRunning(processName: string): boolean {
-		const result = spawnSync(
-			"tasklist",
-			["/FI", `IMAGENAME eq ${processName}.exe`, "/NH", "/FO", "CSV"],
-			{ encoding: "utf8", windowsHide: true },
+	private isAppRunning(
+		projectData: IProjectData,
+		appId: string,
+	): Promise<boolean> {
+		const platformData = this.platformsDataService.getPlatformData(
+			this.device.deviceInfo.platform,
+			projectData,
 		);
-		return (result.stdout || "")
-			.toLowerCase()
-			.includes(`"${processName.toLowerCase()}.exe"`);
+		const exePath = path.join(
+			platformData.getBuildOutputPath({ release: false }),
+			`${getWindowsExecutableName(projectData.projectName)}.exe`,
+		);
+		return (
+			this.device.applicationManager as WindowsApplicationManager
+		).isRunningFromExe(appId, exePath);
 	}
 
 	public async removeFiles(

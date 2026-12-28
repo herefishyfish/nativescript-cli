@@ -319,6 +319,10 @@ describe("WindowsApplicationManager", () => {
 					packageNames: ["MyApp.exe"],
 				}),
 			);
+			// appB is the live tracked process; querying appA must NOT match appB's running process
+			assert.isTrue(await manager.isRunningFromExe("org.test.appB", exePathB));
+			assert.isFalse(await manager.isRunningFromExe("org.test.appA", exePath));
+			assert.isFalse(await manager.isRunningFromExe("org.test.appA", exePathB));
 		});
 
 		it("resolves log, crash log, and local-state paths to %LOCALAPPDATA%\\<exeName>", async () => {
