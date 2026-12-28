@@ -369,3 +369,238 @@ describe("Windows phone identity", () => {
 		);
 	});
 });
+
+describe("WindowsProjectService unpackaged dev and packaging modes", () => {
+	let root: string;
+	let projectDir: string;
+	let projectData: any;
+	let appProjectDir: string;
+	let spawnCalls: { command: string; args: string[]; cwd?: string }[];
+
+	function createService(options: any = {}) {
+		spawnCalls = [];
+		const projectDataService = <any>{
+			getRuntimePackage: () => ({
+				name: "@nativescript/windows",
+				version: "0.1.0",
+			}),
+		};
+		const childProcess = <any>{
+			spawnFromEvent: async (
+				command: string,
+				args: string[],
+				_event: string,
+				spawnOpts?: any,
+			) => {
+				spawnCalls.push({ command, args, cwd: spawnOpts?.cwd });
+				return { stdout: "", stderr: "", exitCode: 0 };
+			},
+		};
+		return new WindowsProjectService(
+			realFs,
+			projectDataService,
+			options,
+			new stubs.LoggerStub(),
+			childProcess,
+			<any>{},
+		);
+	}
+
+	beforeEach(() => {
+		root = fs.mkdtempSync(path.join(os.tmpdir(), "ns-windows-build-"));
+		projectDir = path.join(root, "app");
+		fs.mkdirSync(projectDir);
+		projectData = {
+			projectDir,
+			projectName,
+			projectId: "org.nativescript.testapp",
+			projectIdentifiers: { windows: "org.nativescript.testapp" },
+			platformsDir: path.join(projectDir, "platforms"),
+			nsConfig: {},
+		};
+		appProjectDir = path.join(projectData.platformsDir, "windows", projectName);
+		write(
+			path.join(appProjectDir, "Package.appxmanifest"),
+			'<Package><Applications><Application Executable="$targetnametoken$.exe" /></Applications></Package>',
+		);
+		fs.mkdirSync(path.join(appProjectDir, "bin"), { recursive: true });
+	});
+
+	afterEach(() => {
+		fs.rmSync(root, { recursive: true, force: true });
+	});
+
+	it("defaults debug build output data to the unpackaged EXE", () => {
+		const service = createService();
+		const platformData = service.getPlatformData(projectData);
+		assert.deepEqual(platformData.getValidBuildOutputData({} as any), {
+			packageNames: ["TestApp.exe"],
+		});
+
+		const nsNamed = { ...projectData, projectName: "nativescript" };
+		assert.deepEqual(
+			service.getPlatformData(nsNamed).getValidBuildOutputData({} as any),
+			{ packageNames: ["nativescriptApp.exe"] },
+		);
+	});
+
+	it("returns AppxManifest.xml when --packaged or windows.packaged config is set, and allows --no-packaged override", () => {
+		const service = createService();
+		const platformData = service.getPlatformData(projectData);
+		assert.deepEqual(
+			platformData.getValidBuildOutputData({ packaged: true } as any),
+			{ packageNames: ["AppxManifest.xml"] },
+		);
+
+		const configuredData = {
+			...projectData,
+			nsConfig: { windows: { packaged: true } },
+		};
+		const configuredPlatformData = service.getPlatformData(configuredData);
+		assert.deepEqual(
+			configuredPlatformData.getValidBuildOutputData({} as any),
+			{ packageNames: ["AppxManifest.xml"] },
+		);
+		assert.deepEqual(
+			configuredPlatformData.getValidBuildOutputData({
+				packaged: false,
+			} as any),
+			{ packageNames: ["TestApp.exe"] },
+		);
+	});
+
+	it("keeps release MSIX and installer output paths and patterns intact", () => {
+		const service = createService();
+		const platformData = service.getPlatformData(projectData);
+		assert.equal(
+			platformData.getBuildOutputPath({ release: true } as any),
+			path.join(appProjectDir, "AppPackages"),
+		);
+		assert.include(
+			platformData.getValidBuildOutputData({ release: true } as any)
+				.packageNames,
+			"TestApp.msix",
+		);
+		assert.equal(
+			platformData.getBuildOutputPath({ release: true, msi: true } as any),
+			path.join(appProjectDir, "Installers"),
+		);
+		assert.deepEqual(
+			platformData.getValidBuildOutputData({ release: true, msi: true } as any)
+				.packageNames,
+			["TestApp.msi"],
+		);
+	});
+
+	it("builds debug unpackaged by default with WinRT targets and removes stale AppxManifest.xml", async () => {
+		const service = createService();
+		const staleManifest = path.join(appProjectDir, "bin", "AppxManifest.xml");
+		write(staleManifest, "<Package />");
+
+		await service.buildProject(
+			path.join(projectData.platformsDir, "windows"),
+			projectData,
+			{ release: false },
+		);
+
+		const dotnetCall = spawnCalls.find((c) => c.command === "dotnet");
+		assert.isOk(dotnetCall, "dotnet build was not invoked");
+		const expectedTargets = path.join(
+			appProjectDir,
+			"obj",
+			"NativeScript.Unpackaged.targets",
+		);
+		assert.includeMembers(dotnetCall.args, [
+			"build",
+			"-c",
+			"Debug",
+			"-p:Platform=x64",
+			"--output",
+			path.join(appProjectDir, "bin"),
+			"-p:WindowsPackageType=None",
+			"-p:WindowsAppSDKSelfContained=true",
+			`-p:CustomAfterMicrosoftCommonTargets=${expectedTargets}`,
+		]);
+		assert.notInclude(dotnetCall.args, "-p:SelfContained=true");
+		assert.isTrue(fs.existsSync(expectedTargets));
+		assert.include(
+			fs.readFileSync(expectedTargets, "utf8"),
+			"NSUnpackagedWinRTRegistration",
+		);
+		assert.isFalse(
+			fs.existsSync(staleManifest),
+			"stale AppxManifest.xml should be removed on unpackaged build",
+		);
+	});
+
+	it("builds loose MSIX dev layout when --packaged is enabled", async () => {
+		const service = createService();
+		await service.buildProject(
+			path.join(projectData.platformsDir, "windows"),
+			projectData,
+			{ release: false, packaged: true },
+		);
+
+		const dotnetCall = spawnCalls.find((c) => c.command === "dotnet");
+		assert.isOk(dotnetCall, "dotnet build was not invoked");
+		assert.notInclude(dotnetCall.args, "-p:WindowsPackageType=None");
+		assert.include(dotnetCall.args, "--output");
+
+		const manifestDest = path.join(appProjectDir, "bin", "AppxManifest.xml");
+		assert.isTrue(fs.existsSync(manifestDest));
+		assert.include(
+			fs.readFileSync(manifestDest, "utf8"),
+			'Executable="TestApp.exe"',
+		);
+	});
+
+	it("keeps release MSIX dotnet arguments unchanged", async () => {
+		const service = createService();
+		await service.buildProject(
+			path.join(projectData.platformsDir, "windows"),
+			projectData,
+			{ release: true },
+		);
+
+		const dotnetCall = spawnCalls.find((c) => c.command === "dotnet");
+		assert.isOk(dotnetCall);
+		assert.includeMembers(dotnetCall.args, [
+			"-c",
+			"Release",
+			"-p:GenerateAppxPackageOnBuild=true",
+			"-p:UapAppxPackageBuildMode=SideloadOnly",
+		]);
+		assert.notInclude(dotnetCall.args, "-p:WindowsPackageType=None");
+	});
+
+	it("marks nativeChanged in checkForChanges when switching from --packaged back to unpackaged", async () => {
+		const service = createService();
+		const changesInfo: any = { nativeChanged: false };
+
+		// Clean unpackaged state: no rebuild triggered
+		await service.checkForChanges(
+			changesInfo,
+			<any>{ release: false },
+			projectData,
+		);
+		assert.isFalse(changesInfo.nativeChanged);
+
+		// Stale AppxManifest.xml from an earlier --packaged build triggers rebuild for unpackaged
+		write(path.join(appProjectDir, "bin", "AppxManifest.xml"), "<Package />");
+		await service.checkForChanges(
+			changesInfo,
+			<any>{ release: false },
+			projectData,
+		);
+		assert.isTrue(changesInfo.nativeChanged);
+
+		// Staying in --packaged does not trigger a spurious rebuild
+		const packagedChanges: any = { nativeChanged: false };
+		await service.checkForChanges(
+			packagedChanges,
+			<any>{ release: false, packaged: true },
+			projectData,
+		);
+		assert.isFalse(packagedChanges.nativeChanged);
+	});
+});

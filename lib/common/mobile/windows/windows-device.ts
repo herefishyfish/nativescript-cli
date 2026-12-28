@@ -3,6 +3,7 @@ import * as fs from "fs";
 import { DeviceConnectionType } from "../../../constants";
 import { CONNECTED_STATUS, DeviceTypes } from "../../constants";
 import { WindowsApplicationManager } from "./windows-application-manager";
+import { createLineDecoder } from "./windows-log-relay";
 import { WindowsDeviceFileSystem } from "./windows-device-file-system";
 import { IHooksService, IChildProcess } from "../../declarations";
 import { IOptions } from "../../../declarations";
@@ -78,17 +79,9 @@ export class WindowsDevice implements Mobile.IDevice {
 
 		// Rotate the log if it exceeds 10 MB to prevent unbounded disk growth.
 		const MAX_LOG_BYTES = 10 * 1024 * 1024;
-
-		// Internal Rust runtime diagnostics written via debug_output(). Useful in
-		// VS Output / DebugView but noisy in the CLI. Suppress them; errors/exceptions
-		// are kept because their prefix contains "error", "exception", or "PANIC".
-		const INTERNAL_PREFIXES = [
-			"[NativeScript] init_console:",
-			"[NativeScript] log file:",
-			"[NativeScript] delegate ctor:",
-		];
-		const isInternalTrace = (line: string) =>
-			INTERNAL_PREFIXES.some((p) => line.startsWith(p));
+		const logDecoder = createLineDecoder((line) =>
+			manager.logRelay.emit("file", line),
+		);
 
 		this._logTailInterval = setInterval(() => {
 			try {
@@ -97,18 +90,13 @@ export class WindowsDevice implements Mobile.IDevice {
 
 				const buf = readFileRange(logPath, offset, stat.size - offset);
 				offset = stat.size;
-
-				const lines = buf.toString("utf8").split(/\r?\n/);
-				for (const line of lines) {
-					if (line.trim() && !isInternalTrace(line)) {
-						this.$deviceLogProvider.logData(line, "Windows", deviceId);
-					}
-				}
+				logDecoder.push(buf);
 
 				if (stat.size > MAX_LOG_BYTES) {
 					try {
 						fs.writeFileSync(logPath, "", "utf8");
 						offset = 0;
+						logDecoder.reset();
 					} catch {
 						/* ignore */
 					}
@@ -120,16 +108,14 @@ export class WindowsDevice implements Mobile.IDevice {
 		// Tailing must not keep the CLI alive: `ns run --justlaunch` exits once the app is started.
 		this._logTailInterval.unref();
 
-		// Also tail nativescript-crash.log from LocalState so C# exception reports
-		// and JS errors caught by the host surface in the CLI. Same as Android/iOS
-		// crash log streaming. Truncate on each run so only errors from this session appear.
+		// Also tail nativescript-crash.log from local-state so C# exception reports
+		// and JS errors caught by the host surface in the CLI. startApplication() truncates
+		// the crash log before calling this method.
 		if (crashLogPath) {
-			try {
-				fs.writeFileSync(crashLogPath, "", "utf8");
-			} catch {
-				/* may not exist yet */
-			}
 			let crashOffset = 0;
+			const crashDecoder = createLineDecoder((line) =>
+				this.$deviceLogProvider.logData(`[crash] ${line}`, "Windows", deviceId),
+			);
 
 			this._crashLogTailInterval = setInterval(() => {
 				try {
@@ -142,17 +128,7 @@ export class WindowsDevice implements Mobile.IDevice {
 						stat.size - crashOffset,
 					);
 					crashOffset = stat.size;
-
-					const lines = buf.toString("utf8").split(/\r?\n/);
-					for (const line of lines) {
-						if (line.trim()) {
-							this.$deviceLogProvider.logData(
-								`[crash] ${line}`,
-								"Windows",
-								deviceId,
-							);
-						}
-					}
+					crashDecoder.push(buf);
 				} catch {
 					/* ignore: file may not exist until first crash */
 				}

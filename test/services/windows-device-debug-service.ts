@@ -55,7 +55,11 @@ describe("windowsDeviceDebugService", () => {
 			fs.writeFileSync(markerPath, `${port}`);
 
 			const result = await createService(markerPath).debug(
-				{ applicationIdentifier: appId, projectDir: tempDir, deviceIdentifier: "host" },
+				{
+					applicationIdentifier: appId,
+					projectDir: tempDir,
+					deviceIdentifier: "host",
+				},
 				{ timeout: "2" },
 			);
 
@@ -77,7 +81,11 @@ describe("windowsDeviceDebugService", () => {
 		let error: Error;
 		try {
 			await createService(markerPath).debug(
-				{ applicationIdentifier: appId, projectDir: tempDir, deviceIdentifier: "host" },
+				{
+					applicationIdentifier: appId,
+					projectDir: tempDir,
+					deviceIdentifier: "host",
+				},
 				{ timeout: "1" },
 			);
 		} catch (err) {
@@ -89,10 +97,90 @@ describe("windowsDeviceDebugService", () => {
 
 	it("does not wait for the debugger when stopping", async () => {
 		const result = await createService(markerPath).debug(
-			{ applicationIdentifier: appId, projectDir: tempDir, deviceIdentifier: "host" },
+			{
+				applicationIdentifier: appId,
+				projectDir: tempDir,
+				deviceIdentifier: "host",
+			},
 			{ stop: true },
 		);
 
 		assert.isNull(result.debugUrl);
+	});
+
+	it("attaches to a running unpackaged app in a fresh CLI process with zero Get-AppxPackage calls", async () => {
+		const localAppDataDir = path.join(tempDir, "LocalAppData");
+		const exeStateDir = path.join(localAppDataDir, "MyApp");
+		const exeMarker = path.join(exeStateDir, WINDOWS_DEBUGGER_STARTED_MARKER);
+		fs.mkdirSync(exeStateDir, { recursive: true });
+		const prevLocalAppData = process.env.LOCALAPPDATA;
+		process.env.LOCALAPPDATA = localAppDataDir;
+
+		const server = await listen();
+		try {
+			const port = (<net.AddressInfo>server.address()).port;
+			fs.writeFileSync(exeMarker, `${port}`);
+
+			const psCalls: string[] = [];
+			const { WindowsApplicationManager } =
+				await import("../../lib/common/mobile/windows/windows-application-manager");
+			const manager = new WindowsApplicationManager(
+				<any>new stubs.LoggerStub(),
+				<any>new stubs.HooksServiceStub(),
+				<any>{
+					logData: (): void => undefined,
+					setApplicationPidForDevice: (): void => undefined,
+				},
+				<any>{
+					spawnFromEvent: async (_cmd: string, args: string[]) => {
+						psCalls.push(args.join(" "));
+						return { stdout: "", stderr: "", exitCode: 0 };
+					},
+				},
+			);
+
+			assert.isTrue(
+				await manager.isApplicationInstalled(appId, {
+					appId,
+					projectDir: tempDir,
+					projectName: "MyApp",
+				}),
+			);
+
+			const service = new WindowsDeviceDebugService(
+				<any>{
+					deviceInfo: { identifier: "host" },
+					applicationManager: manager,
+				},
+				<any>{},
+				new stubs.ErrorsStub(),
+				new stubs.LoggerStub(),
+			);
+			const result = await service.debug(
+				{
+					applicationIdentifier: appId,
+					projectDir: tempDir,
+					projectName: "MyApp",
+					deviceIdentifier: "host",
+				},
+				{ timeout: "2" },
+			);
+
+			assert.equal(
+				result.debugUrl,
+				`devtools://devtools/bundled/inspector.html?ws=127.0.0.1:${port}`,
+			);
+			assert.isEmpty(
+				psCalls,
+				"fresh-process unpackaged debug --start must not call Get-AppxPackage",
+			);
+		} finally {
+			server.close();
+			if (prevLocalAppData === undefined) {
+				delete process.env.LOCALAPPDATA;
+			} else {
+				process.env.LOCALAPPDATA = prevLocalAppData;
+			}
+		}
 	});
 });

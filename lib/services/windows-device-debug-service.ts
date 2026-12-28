@@ -44,10 +44,7 @@ export class WindowsDeviceDebugService
 			return result;
 		}
 
-		const port = await this.waitForDebugServer(
-			debugData.applicationIdentifier,
-			debugOptions,
-		);
+		const port = await this.waitForDebugServer(debugData, debugOptions);
 		if (!port) {
 			this.$errors.fail(
 				`The application ${debugData.applicationIdentifier} is not running with the debugger enabled. Start it with \`ns debug windows\`.`,
@@ -65,23 +62,32 @@ export class WindowsDeviceDebugService
 
 	// Probe the port so a stale marker isn't taken as live.
 	private async waitForDebugServer(
-		appId: string,
+		debugData: IDebugData,
 		debugOptions: IDebugOptions,
 	): Promise<number | null> {
-		const manager = this.device
-			.applicationManager as WindowsApplicationManager;
+		const manager = this.device.applicationManager as WindowsApplicationManager;
+		const appHint = debugData.projectName
+			? {
+					projectDir: debugData.projectDir,
+					projectName: debugData.projectName,
+				}
+			: undefined;
 		const markerPath = await manager.getLocalStateFilePath(
-			appId,
+			debugData.applicationIdentifier,
 			WINDOWS_DEBUGGER_STARTED_MARKER,
+			appHint,
 		);
 		if (!markerPath) {
 			return null;
 		}
 
 		const timeoutSeconds =
-			parseInt(debugOptions.timeout, 10) || APPLICATION_RESPONSE_TIMEOUT_SECONDS;
+			parseInt(debugOptions.timeout, 10) ||
+			APPLICATION_RESPONSE_TIMEOUT_SECONDS;
 		const deadline = Date.now() + timeoutSeconds * 1000;
-		this.$logger.trace(`Waiting for the Windows debugger marker: ${markerPath}`);
+		this.$logger.trace(
+			`Waiting for the Windows debugger marker: ${markerPath}`,
+		);
 
 		while (true) {
 			const port = this.readPort(markerPath);

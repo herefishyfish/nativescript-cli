@@ -43,13 +43,15 @@ export const UNPACKAGED_TARGETS = `<Project>
 export function unpackagedBuildArgs(
 	outputDir: string,
 	targetsPath: string,
+	options?: { selfContained?: boolean },
 ): string[] {
+	const selfContained = options?.selfContained ?? true;
 	return [
 		"--output",
 		outputDir,
 		"-p:WindowsPackageType=None",
 		"-p:WindowsAppSDKSelfContained=true",
-		"-p:SelfContained=true",
+		...(selfContained ? ["-p:SelfContained=true"] : []),
 		`-p:CustomAfterMicrosoftCommonTargets=${targetsPath}`,
 	];
 }

@@ -169,6 +169,11 @@ interface INsConfigWindows extends INsConfigPlaform {
 	 * keep upgrades working if the app id ever changes.
 	 */
 	upgradeCode?: string;
+	/**
+	 * Run debug builds as a loose MSIX package registered via Add-AppxPackage instead of an
+	 * unpackaged EXE. Overridable per-invocation with --packaged / --no-packaged.
+	 */
+	packaged?: boolean;
 }
 
 interface INsConfigAndroid extends INsConfigPlaform {

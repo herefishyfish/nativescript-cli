@@ -673,6 +673,7 @@ interface IOptions
 	msixBundle: boolean;
 	msi: boolean;
 	nsis: boolean;
+	packaged: boolean;
 	arch: string;
 	var: Object;
 	default: Boolean;
