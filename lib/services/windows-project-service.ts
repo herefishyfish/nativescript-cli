@@ -29,6 +29,7 @@ import { INotConfiguredEnvOptions } from "../common/definitions/commands";
 import { IProjectChangesInfo } from "../definitions/project-changes";
 import { getWindowsExecutableName } from "../common/mobile/windows/windows-executable";
 import {
+	resolveWindowsPath,
 	stopProcessesOfExe,
 	waitForFileUnlock,
 } from "../common/mobile/windows/windows-process";
@@ -940,7 +941,7 @@ export class WindowsProjectService
 		if (process.platform !== "win32") {
 			return;
 		}
-		const normalizedExePath = path.resolve(exePath);
+		const normalizedExePath = resolveWindowsPath(exePath);
 		const stoppedPids = await stopProcessesOfExe(
 			this.$childProcess,
 			normalizedExePath,

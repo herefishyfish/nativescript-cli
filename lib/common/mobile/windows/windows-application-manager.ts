@@ -21,6 +21,7 @@ import {
 	queryAppxPackage,
 	registerLooseAppxLayout,
 	removeAppxPackage,
+	resolveWindowsPath,
 	sameWindowsPath,
 	stopProcessesOfExe,
 	terminateChildProcess,
@@ -427,7 +428,7 @@ export class WindowsApplicationManager extends ApplicationManagerBase {
 
 		const targetExePath =
 			registered?.kind === "exe"
-				? path.resolve(registered.exePath)
+				? resolveWindowsPath(registered.exePath)
 				: await this._getPackagedExePath(appData);
 		if (targetExePath) {
 			await stopProcessesOfExe(this.$childProcess, targetExePath);
@@ -576,9 +577,11 @@ export class WindowsApplicationManager extends ApplicationManagerBase {
 			entry = this._apps.get(appData.appId);
 		}
 		return entry?.kind === "msix" && entry.installLocation
-			? path.join(
-					entry.installLocation,
-					`${getWindowsExecutableName(appData.projectName)}.exe`,
+			? resolveWindowsPath(
+					path.join(
+						entry.installLocation,
+						`${getWindowsExecutableName(appData.projectName)}.exe`,
+					),
 				)
 			: null;
 	}
@@ -614,7 +617,7 @@ export class WindowsApplicationManager extends ApplicationManagerBase {
 		}
 
 		const exePath = exePathOverride
-			? path.resolve(exePathOverride)
+			? resolveWindowsPath(exePathOverride)
 			: await this._getPackagedExePath(appData);
 		if (!this.$cleanupService || !exePath) {
 			return;

@@ -17,6 +17,8 @@ import { createLineDecoder } from "../../lib/common/mobile/windows/windows-log-r
 import { WindowsDevice } from "../../lib/common/mobile/windows/windows-device";
 import {
 	isPackagedWindowsAppsPath,
+	resolveWindowsPath,
+	sameWindowsPath,
 	waitForFileUnlock,
 } from "../../lib/common/mobile/windows/windows-process";
 import { DeviceInstallAppService } from "../../lib/services/device/device-install-app-service";
@@ -192,7 +194,27 @@ describe("WindowsApplicationManager", () => {
 			assert.isOk(stop, "no stop command was run");
 			assert.include(stop.script, "$_.Path -eq $exe");
 			assert.notInclude(stop.script, "Stop-Process");
-			assert.equal(stop.env.NS_EXE_PATH, path.join(installDir, "MyApp.exe"));
+			assert.equal(
+				stop.env.NS_EXE_PATH,
+				path.win32.join(installDir, "MyApp.exe"),
+			);
+		});
+
+		it("normalizes Windows drive-letter and UNC paths portably across platforms", () => {
+			assert.equal(
+				resolveWindowsPath("C:/projects/MyApp/platforms/windows/MyApp/bin/MyApp.exe"),
+				"C:\\projects\\MyApp\\platforms\\windows\\MyApp\\bin\\MyApp.exe",
+			);
+			assert.equal(
+				resolveWindowsPath("\\\\server\\share\\MyApp\\..\\MyApp\\MyApp.exe"),
+				"\\\\server\\share\\MyApp\\MyApp.exe",
+			);
+			assert.isTrue(
+				sameWindowsPath(
+					"C:/projects/MyApp/bin/",
+					"c:\\projects\\MyApp\\bin",
+				),
+			);
 		});
 
 		it("stops nothing when the app isn't installed", async () => {

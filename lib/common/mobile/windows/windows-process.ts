@@ -14,18 +14,28 @@ export const STOP_PROCESSES_OF_EXE =
 // Start time (Unix ms) of this CLI process, as the app reads it from the process. Resolved once.
 let cliStartTime: Promise<number> | null = null;
 
+const WINDOWS_ABSOLUTE_PATH = /^(?:[a-zA-Z]:[\\/]|\\\\)/;
+
+/**
+ * Resolves Windows drive-letter and UNC paths with win32 semantics even when invoked on POSIX
+ * hosts (e.g. cross-platform unit tests), while resolving host-native paths with `path.resolve`.
+ */
+export function resolveWindowsPath(filePath: string): string {
+	return WINDOWS_ABSOLUTE_PATH.test(filePath)
+		? path.win32.resolve(filePath)
+		: path.resolve(filePath);
+}
+
 export function isPackagedWindowsAppsPath(filePath: string): boolean {
-	return /[\\/]WindowsApps[\\/]/i.test(path.resolve(filePath));
+	return /[\\/]WindowsApps[\\/]/i.test(resolveWindowsPath(filePath));
 }
 
 export function sameWindowsPath(a: string, b: string): boolean {
 	return (
-		path
-			.resolve(a)
+		resolveWindowsPath(a)
 			.replace(/[\\/]+$/, "")
 			.toLowerCase() ===
-		path
-			.resolve(b)
+		resolveWindowsPath(b)
 			.replace(/[\\/]+$/, "")
 			.toLowerCase()
 	);
@@ -245,7 +255,7 @@ export async function stopProcessesOfExe(
 	const result = await runWindowsPowerShell(
 		childProcess,
 		`$exe = $env:NS_EXE_PATH; ${STOP_PROCESSES_OF_EXE}`,
-		{ NS_EXE_PATH: path.resolve(exePath) },
+		{ NS_EXE_PATH: resolveWindowsPath(exePath) },
 		false,
 	);
 	return (result.stdout || "").trim().split(/\s+/).filter(Boolean);
@@ -256,7 +266,7 @@ export async function stopProcessesOfExe(
  * The executable path is base64-encoded so special characters cannot alter PowerShell parsing.
  */
 export function buildStopExeCleanupCommand(exePath: string): ISpawnCommandInfo {
-	const exeBase64 = Buffer.from(path.resolve(exePath), "utf8").toString(
+	const exeBase64 = Buffer.from(resolveWindowsPath(exePath), "utf8").toString(
 		"base64",
 	);
 	const script =
