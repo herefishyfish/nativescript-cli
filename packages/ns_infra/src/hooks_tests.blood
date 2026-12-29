@@ -466,28 +466,85 @@ test "HookRunnerLive validates batch hook paths against cmd metacharacters and u
         ns.infra.config_loader.ConfigLoaderLive,
         ns.infra.hooks.HookRunnerLive(false),
     } {
-        // Safe .cmd hook -> runs with cmd /d /c
         std.sys.Fs.make_dir_all("/batok/hooks/before-prepare")?
         std.sys.write_text("/batok/hooks/before-prepare/run.cmd", "@echo ok\r\n")?
-        ns.core.ports.HookRunner.run_hook("/batok", "before-prepare", "{}")?
-
-        // Unsafe .bat hook containing cmd metacharacter `&` -> rejected before ProcessRunner is called
         std.sys.Fs.make_dir_all("/batbad/hooks/before-prepare")?
         std.sys.write_text("/batbad/hooks/before-prepare/a&calc.bat", "@echo nope\r\n")?
-        let bad_res = try ns.core.ports.HookRunner.run_hook("/batbad", "before-prepare", "{}")
-        assert bad_res.is_err()
-        if bad_res.err() is .Some(err) {
+
+        // Always test Windows batch spec rules regardless of host OS.
+        let ok_hook = ns.core.ports.DiscoveredHook {
+            hook_type: "before-prepare",
+            name: "run.cmd",
+            full_path: "/batok/hooks/before-prepare/run.cmd",
+            source: .ProjectDir,
+            sha256: "",
+        }
+        let win_spec = ns.infra.hooks.build_hook_spec_for_os(
+            "/batok",
+            ok_hook,
+            "{}",
+            1u64,
+            .None,
+            .None,
+            true,
+        )?
+        assert win_spec.program == "cmd"
+        assert win_spec.args.len() == 3
+        assert win_spec.args[0] == "/d"
+        assert win_spec.args[1] == "/c"
+
+        let bad_hook = ns.core.ports.DiscoveredHook {
+            hook_type: "before-prepare",
+            name: "a&calc.bat",
+            full_path: "/batbad/hooks/before-prepare/a&calc.bat",
+            source: .ProjectDir,
+            sha256: "",
+        }
+        let win_bad = try ns.infra.hooks.build_hook_spec_for_os(
+            "/batbad",
+            bad_hook,
+            "{}",
+            1u64,
+            .None,
+            .None,
+            true,
+        )
+        assert win_bad.is_err()
+        if win_bad.err() is .Some(err) {
             assert err.kind is .HookFailed
             assert err.code == "NS_HOOK_UNSAFE_PATH"
+        }
+
+        // Live HostOs behavior through HookRunnerLive.
+        if std.os.target() is .Windows {
+            ns.core.ports.HookRunner.run_hook("/batok", "before-prepare", "{}")?
+
+            let bad_res = try ns.core.ports.HookRunner.run_hook("/batbad", "before-prepare", "{}")
+            assert bad_res.is_err()
+            if bad_res.err() is .Some(err) {
+                assert err.kind is .HookFailed
+                assert err.code == "NS_HOOK_UNSAFE_PATH"
+            }
+        } else {
+            let unix_res = try ns.core.ports.HookRunner.run_hook("/batok", "before-prepare", "{}")
+            assert unix_res.is_err()
+            if unix_res.err() is .Some(err) {
+                assert err.kind is .HookFailed
+                assert err.code == "NS_HOOK_UNSUPPORTED_OS"
+            }
         }
     }
 
     let ok = std.sync.Shared.with_mutex(shared_proc, |mut st| {
-        st.calls.len() == 1
-            && st.calls[0].program == "cmd"
-            && st.calls[0].args.len() == 3
-            && st.calls[0].args[0] == "/d"
-            && st.calls[0].args[1] == "/c"
+        if std.os.target() is .Windows {
+            st.calls.len() == 1
+                && st.calls[0].program == "cmd"
+                && st.calls[0].args.len() == 3
+                && st.calls[0].args[0] == "/d"
+                && st.calls[0].args[1] == "/c"
+        } else {
+            st.calls.is_empty()
+        }
     })
     assert ok
 }
