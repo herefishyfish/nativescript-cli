@@ -151,24 +151,54 @@ priv fn validate_batch_hook_path(path: str) -> str fails { ns.core.error.CliErro
     trimmed
 }
 
-priv fn has_modern_config_file(
-    project_dir: str,
-    config_override: Option<str>,
-) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let explicit_opt: Option<str> = match config_override {
-        .Some(s) if !s.trim().is_empty() => .Some(s.trim())
-        _ => match ns.infra.env_var_any(["NATIVESCRIPT_CONFIG_NAME"]) {
-            .Some(s) if !s.trim().is_empty() => .Some(s.trim())
-            _ => .None
-        }
+/// Conservative pre-filter for inline hook discovery: returns `false` only when a modern
+/// config file is self-contained (imports only `nativescript` / `@nativescript/core` or
+/// `import type`) and cannot declare or dynamically assemble a `hooks` property.
+/// Prevents spawning Node.js during hook discovery on dynamic configs that have no hooks.
+priv fn is_core_config_import_line(trimmed: str) -> bool {
+    if trimmed.starts_with("import type ") {
+        return true
     }
-    if explicit_opt is .Some(raw) {
-        if std.text.ascii_lower_str(raw) != "false" {
+    trimmed.contains("'nativescript'")
+        || trimmed.contains("\"nativescript\"")
+        || trimmed.contains("'@nativescript/core'")
+        || trimmed.contains("\"@nativescript/core\"")
+        || trimmed.contains("'@nativescript/core/config'")
+        || trimmed.contains("\"@nativescript/core/config\"")
+}
+
+priv fn config_text_may_declare_hooks(text: str) -> bool {
+    if text.contains("hooks")
+        || text.contains("require")
+        || text.contains("...")
+        || text.contains("Object.assign")
+        || text.contains("eval(")
+        || text.contains("Function(")
+        || text.contains("import(")
+    {
+        return true
+    }
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("import ") && !is_core_config_import_line(t) {
             return true
         }
     }
-    ns.fs.is_file(ns.fs.join_path(project_dir, "nativescript.config.ts"))
-        || ns.fs.is_file(ns.fs.join_path(project_dir, "nativescript.config.js"))
+    false
+}
+
+priv fn should_load_config_for_hooks(
+    project_dir: str,
+    config_override: Option<str>,
+) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let cfg_path = match try ns.infra.config_loader.discover_modern_config_file(project_dir, config_override) {
+        .Ok(.Some(p)) => p
+        _ => return false
+    }
+    match ns.fs.read_text_opt(cfg_path) {
+        .Some(text) => config_text_may_declare_hooks(text)
+        .None => true
+    }
 }
 
 priv fn scan_hook_type_dir(
@@ -238,9 +268,9 @@ priv fn discover_hooks_scoped(
         }
     }
 
-    // 2. Include inline hooks from nativescript.config.* ONLY when a modern config file exists
+    // 2. Include inline hooks from nativescript.config.* ONLY when a modern config file may declare hooks
     let loaded_cfg: Option<ns.core.config.NativeScriptConfig> = .None
-    if has_modern_config_file(project_dir, config_override) {
+    if should_load_config_for_hooks(project_dir, config_override) {
         let env = ns.core.config.ConfigEnv { project_dir: project_dir.clone() }
         if (try ns.core.ports.ConfigLoader.load_project_config(project_dir, env, config_override)).ok() is .Some(cfg) {
             let host_os = ns.core.model.HostOs.current()
@@ -695,6 +725,17 @@ priv fn execute_hooks_with_result(
         return ns.core.ports.HookDirective {}
     }
 
+    // If hooks exist on disk (<project>/hooks/<hookType>/) and inline-hook discovery skipped
+    // loading nativescript.config.*, load it lazily now (cached via ConfigLoaderLive.Cached)
+    // so NS_APP_ID / NS_APP_PATH are always populated for hook scripts.
+    let resolved_cfg_opt: Option<ns.core.config.NativeScriptConfig> = match cfg_opt {
+        .Some(c) => .Some(c)
+        .None => {
+            let env = ns.core.config.ConfigEnv { project_dir: project_dir.clone() }
+            (try ns.core.ports.ConfigLoader.load_project_config(project_dir, env, config_override)).ok()
+        }
+    }
+
     // Verify ALL matching hooks against `.ns-hooks.lock.json` before executing ANY hook.
     let lock_path = ns.fs.join_path(project_dir, HOOKS_LOCK_FILE)
     if ns.fs.is_file(lock_path) {
@@ -724,7 +765,7 @@ priv fn execute_hooks_with_result(
     for hook in matching {
         ns.core.progress.ProgressSink.emit(.StageStart { stage: "hook:$hook_name", detail: hook.name.clone() })
         let result_file = create_hook_result_file()
-        let spec = match try build_hook_spec(project_dir, hook, hook_args_json, next_depth, result_file, cfg_opt) {
+        let spec = match try build_hook_spec(project_dir, hook, hook_args_json, next_depth, result_file, resolved_cfg_opt) {
             .Ok(s) => s
             .Err(err) => fail fail_hook_stage(hook_name, result_file, err)
         }

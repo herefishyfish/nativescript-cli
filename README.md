@@ -10,8 +10,8 @@ The legacy Node.js and TypeScript v9.2.2 CLI remains preserved on the `legacy-ts
 
 Comparing the release Blood binary (`target/ns.exe`) against the compiled `legacy-ts-v9.2.2` CLI on Windows x64 (Ryzen 7 7800X3D, Node.js `v26.15.1`) shows two concrete gains:
 
-- **Single native executable.** The benchmarked release binary at commit `68798fbcf` was `1` file (`3.29 MiB`, `3,454,976` bytes). The current full-featured release binary (`target/ns.exe`, including SIMD `image`, `tar`, `watch`, and `125` embedded runtime assets totaling `413,639` uncompressed bytes) is `1` file at `5.77 MiB` (`6,051,328` bytes). The production-pruned legacy CLI (`dist/` plus `node_modules/` after `npm prune --omit=dev`) occupies `144.53 MiB` across `11,551` files.
-- **Faster local commands.** Across apples-to-apples local workloads, the Blood binary runs `8.71x` to `27.38x` faster at p50. Static commands finish in `29` to `48 ms`, compared to `673` to `946 ms` in the legacy CLI.
+- **Single native executable.** The full-featured Blood `0.0.26` release binary (`target/ns.exe`, including the Noir TUI, SIMD `image`, `tar`, `watch`, 3-tier hooks, and `125` embedded runtime assets totaling `413,639` uncompressed bytes) is `1` file at `5.57 MiB` (`5,837,824` bytes). The production-pruned legacy CLI (`dist/` plus `node_modules/` after `npm prune --omit=dev`) occupies `144.53 MiB` across `11,551` files (`26.0x` larger).
+- **Faster local commands.** Across apples-to-apples local workloads, the Blood binary runs `19.05x` to `21.65x` faster at p50 on static commands and arrow-callback `defineConfig` (`36` to `42 ms` vs `688` to `868 ms`), and `7.97x` faster on arbitrary dynamic `defineConfig` blocks (`114 ms` vs `910 ms`).
 
 Long native builds still spend most of their time inside external tools. On a `15` to `45 s` Gradle or Webpack build, removing `0.7` to `0.8 s` of CLI startup cuts total build time by `2%` to `5%`. The largest time savings appear in short commands, config reads, plugin scans, editor integrations, and CI scripts. See [docs/benchmarks.md](docs/benchmarks.md) for the full dataset and methodology.
 
@@ -49,10 +49,10 @@ If you prefer installing through npm, `packaging/npm` provides `@nativescript/cl
 
 ## Quick start
 
-Use the PowerShell workspace scripts in `scripts/` to run checks, build `target/ns.exe`, and verify real NativeScript projects. The workspace includes `224` native Blood tests across `39` test modules (`56` pure VM tests in `ns_core`, `8` in `ns_fs`, `41` in `ns_infra`, `79` in `ns_platforms`, `23` in `ns_tui`, and `17` in `ns_cli`).
+Use the PowerShell workspace scripts in `scripts/` to run checks, build `target/ns.exe`, and verify real NativeScript projects. The workspace includes `226` native Blood tests across `39` test modules (`56` pure VM tests in `ns_core`, `8` in `ns_fs`, `43` in `ns_infra`, `79` in `ns_platforms`, `23` in `ns_tui`, and `17` in `ns_cli`).
 
 ```powershell
-# Run workspace check, lint (0 warnings), and all 224 native Blood tests
+# Run workspace check, lint (0 warnings), and all 226 native Blood tests
 .\scripts\test.ps1
 
 # Run all 56 pure VM tests in ns_core (zero host capabilities)
@@ -117,7 +117,7 @@ The Blood CLI keeps compatibility with existing NativeScript v9.2.2 projects whi
 
 Two GitHub Actions workflows pin third-party Actions by full commit SHA and verify Blood `0.0.26` compiler archives by SHA-256 over HTTPS TLS 1.2+:
 
-- [`.github/workflows/blood_ci.yml`](.github/workflows/blood_ci.yml) runs on `ubuntu-latest`, `macos-latest`, and `windows-latest` with Blood `0.0.26`. Each runner executes `blood check`, `blood lint`, `blood test --engine vm -k ns.core`, `blood test`, and `blood build ns.cli.main --release`.
+- [`.github/workflows/blood_ci.yml`](.github/workflows/blood_ci.yml) runs on `ubuntu-latest`, `macos-15`, and `windows-latest` with Blood `0.0.26`. Each runner executes `blood check`, `blood lint`, `blood test --engine vm -k ns.core`, `blood test`, and `blood build ns.cli.main --release`.
 - [`.github/workflows/blood_release.yml`](.github/workflows/blood_release.yml) runs on `v*` tags, builds release archives for `windows-x86_64`, `macos-arm64`, `linux-x86_64`, and `linux-arm64`, generates `SHA256SUMS.txt`, and publishes all assets to GitHub Releases.
 
 ## Security hardening

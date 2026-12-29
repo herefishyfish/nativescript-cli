@@ -186,7 +186,7 @@ priv fn discover_explicit_override(
     fail ns.core.error.config_invalid(direct, "specified configuration file does not exist")
 }
 
-priv fn discover_modern_config_file(
+pub fn discover_modern_config_file(
     project_dir: str,
     config_override: Option<str>,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { ns.core.error.CliError } {
@@ -205,8 +205,21 @@ priv fn discover_modern_config_file(
 }
 
 // =========================================================================
-// Live Layer: ConfigLoaderLive
+// Live Layer: ConfigLoaderLive & ConfigLoaderLive.Cached
 // =========================================================================
+
+pub struct CachedConfigEntry {
+    pub source_text: str
+    pub config: ns.core.config.NativeScriptConfig
+}
+
+pub struct ConfigLoaderCache {
+    pub entries: Map<str, CachedConfigEntry> = Map.new()
+}
+
+pub fn ConfigLoaderCache.new() -> ConfigLoaderCache {
+    ConfigLoaderCache {}
+}
 
 priv fn snapshot_process_env(text: str) -> Map<str, str> needs { std.sys.Env } {
     let out: Map<str, str> = Map.new()
@@ -217,6 +230,81 @@ priv fn snapshot_process_env(text: str) -> Map<str, str> needs { std.sys.Env } {
         out.insert(pair.0.clone(), pair.1.clone())
     }
     out
+}
+
+priv fn load_modern_config_text(
+    project_dir: str,
+    cfg_path: str,
+    text: str,
+    env: ns.core.config.ConfigEnv,
+) -> ns.core.config.NativeScriptConfig needs {
+    std.sys.Fs,
+    std.sys.Env,
+    ns.core.ports.ProcessRunner,
+} fails { ns.core.error.CliError } {
+    let proc_env = snapshot_process_env(text)
+    match ns.core.config.parse_static_config_with_env(text, cfg_path, env, proc_env)? {
+        .Resolved(cfg) => {
+            if cfg.project_name.is_empty() {
+                cfg.project_name = read_pkg_name(project_dir)
+            }
+            cfg
+        }
+        .NeedsDynamicEval(_reason) => {
+            eval_dynamic_with_node(project_dir, cfg_path, env)?
+        }
+    }
+}
+
+priv fn set_config_value_impl(
+    project_dir: str,
+    key: str,
+    value: str,
+    config_override: Option<str>,
+) needs {
+    std.sys.Fs,
+    std.sys.Env,
+} fails { ns.core.error.CliError } {
+    let trimmed_key = key.trim()
+    if trimmed_key.is_empty() {
+        fail ns.core.error.usage("config set requires a non-empty key")
+    }
+
+    let cfg_path = match discover_modern_config_file(project_dir, config_override)? {
+        .Some(p) => p
+        .None => {
+            let nsconfig = ns.fs.join_path(project_dir, "nsconfig.json")
+            if ns.fs.is_file(nsconfig) {
+                nsconfig
+            } else {
+                ns.fs.join_path(project_dir, "nativescript.config.ts")
+            }
+        }
+    }
+
+    let exists = ns.fs.is_file(cfg_path)
+    let is_json = std.text.ascii_lower_str(cfg_path).ends_with(".json")
+
+    let source = if exists {
+        ns.fs.read_text_cli(cfg_path)?
+    } else if is_json {
+        "{}"
+    } else {
+        "import { NativeScriptConfig } from '@nativescript/core';\n\nexport default {\n} as NativeScriptConfig;\n"
+    }
+
+    match ns.core.config.set_static_config_value(source, trimmed_key, value, is_json)? {
+        .NeedsDynamicEval(reason) => {
+            fail ns.core.error.CliError.new(
+                .ConfigDynamicRequired,
+                "NS_CONFIG_DYNAMIC",
+                "Cannot modify dynamic configuration in $cfg_path ($reason)",
+            ).with_hint("Edit $cfg_path manually.")
+        }
+        .Patched(updated) => {
+            ns.fs.write_text_atomic(cfg_path, updated)?
+        }
+    }
 }
 
 pub layer ConfigLoaderLive: ns.core.ports.ConfigLoader needs {
@@ -231,18 +319,7 @@ pub layer ConfigLoaderLive: ns.core.ports.ConfigLoader needs {
     ) -> ns.core.config.NativeScriptConfig fails { ns.core.error.CliError } {
         if discover_modern_config_file(project_dir, config_override)? is .Some(cfg_path) {
             let text = ns.fs.read_text_cli(cfg_path)?
-            let proc_env = snapshot_process_env(text)
-            match ns.core.config.parse_static_config_with_env(text, cfg_path, env, proc_env)? {
-                .Resolved(cfg) => {
-                    if cfg.project_name.is_empty() {
-                        cfg.project_name = read_pkg_name(project_dir)
-                    }
-                    return cfg
-                }
-                .NeedsDynamicEval(_reason) => {
-                    return eval_dynamic_with_node(project_dir, cfg_path, env)?
-                }
-            }
+            return load_modern_config_text(project_dir, cfg_path, text, env)?
         }
         load_legacy_config(project_dir)?
     }
@@ -253,45 +330,66 @@ pub layer ConfigLoaderLive: ns.core.ports.ConfigLoader needs {
         value: str,
         config_override: Option<str>,
     ) fails { ns.core.error.CliError } {
-        let trimmed_key = key.trim()
-        if trimmed_key.is_empty() {
-            fail ns.core.error.usage("config set requires a non-empty key")
-        }
+        set_config_value_impl(project_dir, key, value, config_override)?
+    }
+}
 
-        let cfg_path = match discover_modern_config_file(project_dir, config_override)? {
-            .Some(p) => p
-            .None => {
-                let nsconfig = ns.fs.join_path(project_dir, "nsconfig.json")
-                if ns.fs.is_file(nsconfig) {
-                    nsconfig
-                } else {
-                    ns.fs.join_path(project_dir, "nativescript.config.ts")
+/// Content-validated per-process caching layer for `ConfigLoader`.
+/// Avoids re-spawning Node.js for dynamic `nativescript.config.*` files across repeated
+/// hook stages and subsystem queries within a single CLI invocation, while automatically
+/// invalidating if the file content changes on disk or `set_config_value` runs.
+pub layer ConfigLoaderLive.Cached(
+    cache: view std.sync.Shared<std.sync.Mutex<ConfigLoaderCache>>,
+): ns.core.ports.ConfigLoader needs {
+    std.sys.Fs,
+    std.sys.Env,
+    ns.core.ports.ProcessRunner,
+} {
+    fn load_project_config(
+        project_dir: str,
+        env: ns.core.config.ConfigEnv,
+        config_override: Option<str>,
+    ) -> ns.core.config.NativeScriptConfig fails { ns.core.error.CliError } {
+        if discover_modern_config_file(project_dir, config_override)? is .Some(cfg_path) {
+            let text = ns.fs.read_text_cli(cfg_path)?
+            let cache_key = "${cfg_path}\n${std.json.encode(env)}"
+            let cached_opt: Option<ns.core.config.NativeScriptConfig> = std.sync.Shared.with_mutex(cache, |mut st| {
+                match st.entries.get_view(cache_key) {
+                    .Some(entry_v) => {
+                        let entry = entry_v.to_owned()
+                        if entry.source_text == text {
+                            Option.Some(entry.config)
+                        } else {
+                            Option.None
+                        }
+                    }
+                    .None => Option.None
                 }
+            })
+            if cached_opt is .Some(hit) {
+                return hit
             }
+            let cfg = load_modern_config_text(project_dir, cfg_path, text, env)?
+            std.sync.Shared.with_mutex(cache, |mut st| {
+                st.entries.insert(cache_key, CachedConfigEntry {
+                    source_text: text.clone(),
+                    config: cfg.clone(),
+                })
+            })
+            return cfg
         }
+        load_legacy_config(project_dir)?
+    }
 
-        let exists = ns.fs.is_file(cfg_path)
-        let is_json = std.text.ascii_lower_str(cfg_path).ends_with(".json")
-
-        let source = if exists {
-            ns.fs.read_text_cli(cfg_path)?
-        } else if is_json {
-            "{}"
-        } else {
-            "import { NativeScriptConfig } from '@nativescript/core';\n\nexport default {\n} as NativeScriptConfig;\n"
-        }
-
-        match ns.core.config.set_static_config_value(source, trimmed_key, value, is_json)? {
-            .NeedsDynamicEval(reason) => {
-                fail ns.core.error.CliError.new(
-                    .ConfigDynamicRequired,
-                    "NS_CONFIG_DYNAMIC",
-                    "Cannot modify dynamic configuration in $cfg_path ($reason)",
-                ).with_hint("Edit $cfg_path manually.")
-            }
-            .Patched(updated) => {
-                ns.fs.write_text_atomic(cfg_path, updated)?
-            }
-        }
+    fn set_config_value(
+        project_dir: str,
+        key: str,
+        value: str,
+        config_override: Option<str>,
+    ) fails { ns.core.error.CliError } {
+        set_config_value_impl(project_dir, key, value, config_override)?
+        std.sync.Shared.with_mutex(cache, |mut st| {
+            st.entries.clear()
+        })
     }
 }

@@ -411,11 +411,16 @@ priv fn run_with_live_layers(
     let verbose = pre.global.verbose
     let output_mode = pre.global.output_mode
 
+    let cfg_cache = std.sync.Shared.new_mutex<ns.infra.config_loader.ConfigLoaderCache>(
+        ns.infra.config_loader.ConfigLoaderCache.new(),
+    )
+    defer std.sync.Shared.release_mutex(move cfg_cache)
+
     provide {
         ns.cli.output.ProgressSink.Cli(output_mode, verbose, colors.stderr),
         ns.infra.process.ProcessRunnerLive,
         ns.infra.settings.SettingsStoreLive(profile_override),
-        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.config_loader.ConfigLoaderLive.Cached(cfg_cache),
         ns.infra.package_manager.PackageManagerLive,
         ns.infra.hooks.HookRunnerLive.WithConfig(no_hooks, config_override),
         ns.infra.extensions.ExtensionHostLive,

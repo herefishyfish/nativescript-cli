@@ -387,3 +387,113 @@ test "M8 ConfigLoaderLive matches the LAST line starting with __NS_CFG_JSON__:" 
         assert cfg.app_path == "real-src"
     }
 }
+
+test "ConfigLoaderLive.Cached reuses NodeDynamicEval result and invalidates on file change" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    fake_state.on_program(
+        "node",
+        ns.core.ports.ProcessOutput {
+            exit_code: 0,
+            stdout: "__NS_CFG_JSON__:{\"id\":\"org.cached.dyn\",\"appPath\":\"src\"}\n",
+            stderr: "",
+        },
+    )
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+    let cfg_cache = std.sync.Shared.new_mutex<ns.infra.config_loader.ConfigLoaderCache>(
+        ns.infra.config_loader.ConfigLoaderCache.new(),
+    )
+    defer std.sync.Shared.release_mutex(move cfg_cache)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive.Cached(cfg_cache),
+    } {
+        std.sys.Fs.make_dir_all("/cached")?
+        std.sys.write_text(
+            "/cached/nativescript.config.ts",
+            "import { defineConfig } from 'nativescript';\nexport default defineConfig(() => { const a = [1]; return { id: a.join('.') }; });\n",
+        )?
+        let env_none = ns.core.config.ConfigEnv { project_dir: "/cached" }
+        let env_ios = ns.core.config.ConfigEnv { platform: .Some("ios"), project_dir: "/cached" }
+
+        // First call spawns node; next two identical calls hit cache
+        let c1 = ns.core.ports.ConfigLoader.load_project_config("/cached", env_none, .None)?
+        let c2 = ns.core.ports.ConfigLoader.load_project_config("/cached", env_none, .None)?
+        let c3 = ns.core.ports.ConfigLoader.load_project_config("/cached", env_none, .None)?
+        assert c1.id == "org.cached.dyn"
+        assert c2.id == "org.cached.dyn"
+        assert c3.id == "org.cached.dyn"
+        let calls_after_hits = std.sync.Shared.with_mutex(shared_proc, |mut st| st.calls.len())
+        assert calls_after_hits == 1
+
+        // Distinct ConfigEnv misses cache once, then hits
+        let _ = ns.core.ports.ConfigLoader.load_project_config("/cached", env_ios, .None)?
+        let _ = ns.core.ports.ConfigLoader.load_project_config("/cached", env_ios, .None)?
+        let calls_after_ios = std.sync.Shared.with_mutex(shared_proc, |mut st| st.calls.len())
+        assert calls_after_ios == 2
+
+        // Modifying the config file on disk invalidates the cached entry automatically
+        std.sys.write_text(
+            "/cached/nativescript.config.ts",
+            "import { defineConfig } from 'nativescript';\nexport default defineConfig(() => { const b = [2]; return { id: b.join('.') }; });\n",
+        )?
+        let _ = ns.core.ports.ConfigLoader.load_project_config("/cached", env_none, .None)?
+        let calls_after_edit = std.sync.Shared.with_mutex(shared_proc, |mut st| st.calls.len())
+        assert calls_after_edit == 3
+    }
+}
+
+test "HookRunnerLive skips NodeDynamicEval on dynamic configs with no hooks and caches when hooks exist" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    fake_state.on_program(
+        "node",
+        ns.core.ports.ProcessOutput {
+            exit_code: 0,
+            stdout: "__NS_CFG_JSON__:{\"id\":\"org.dyn.hooked\",\"hooks\":[{\"type\":\"before-prepare\",\"script\":\"scripts/h.js\"}]}\n",
+            stderr: "",
+        },
+    )
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+    let cfg_cache = std.sync.Shared.new_mutex<ns.infra.config_loader.ConfigLoaderCache>(
+        ns.infra.config_loader.ConfigLoaderCache.new(),
+    )
+    defer std.sync.Shared.release_mutex(move cfg_cache)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive.Cached(cfg_cache),
+        ns.infra.hooks.HookRunnerLive(false),
+    } {
+        std.sys.Fs.make_dir_all("/nohooks")?
+        std.sys.write_text(
+            "/nohooks/nativescript.config.ts",
+            "import { defineConfig } from 'nativescript';\nexport default defineConfig((env) => { const parts = ['org', env.platform || 'android']; return { id: parts.join('.') }; });\n",
+        )?
+        let found_none = ns.core.ports.HookRunner.list_hooks("/nohooks")?
+        assert found_none.is_empty()
+        let calls_nohooks = std.sync.Shared.with_mutex(shared_proc, |mut st| st.calls.len())
+        assert calls_nohooks == 0
+
+        // Dynamic config that DOES declare inline hooks loads via Node once across multiple hook lookups
+        std.sys.Fs.make_dir_all("/withhooks/scripts")?
+        std.sys.write_text("/withhooks/scripts/h.js", "module.exports = () => {};")?
+        std.sys.write_text(
+            "/withhooks/nativescript.config.ts",
+            "import { defineConfig } from 'nativescript';\nexport default defineConfig(() => { const h = [{ type: ['before', 'prepare'].map(s => s).join('-'), script: 'scripts/h.js' }]; return { id: String(Date.now()), hooks: h }; });\n",
+        )?
+        let found1 = ns.core.ports.HookRunner.list_hooks("/withhooks")?
+        let found2 = ns.core.ports.HookRunner.list_hooks("/withhooks")?
+        assert found1.len() == 1
+        assert found2.len() == 1
+        let calls_withhooks = std.sync.Shared.with_mutex(shared_proc, |mut st| st.calls.len())
+        assert calls_withhooks == 1
+    }
+}
