@@ -130,11 +130,23 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $binDir
           & .\scripts\blood.ps1 --version
 
+      - name: Ensure Clang and LLD (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang lld
+          fi
+          clang --version | head -n 1
+
       - name: Check and test before release build (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
+          blood pkg fetch
           blood check
           blood test --engine vm -k ns.core
           blood test
@@ -144,6 +156,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          & .\scripts\blood.ps1 pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\scripts\blood.ps1 check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\scripts\blood.ps1 test --engine vm -k ns.core
