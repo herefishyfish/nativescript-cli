@@ -8,7 +8,7 @@ priv fn render_kv_row(
     key: str,
     val: str,
     key_width: u16,
-    val_fg: tui.Color,
+    val_fg: ui.tokens.PackedColor,
     bold_val: bool,
     pal: ns.tui.theme.NoirPalette,
     mut v: tui.View<ns.tui.state.TuiMsg>,
@@ -94,8 +94,8 @@ priv fn render_action_pill(
     key: str,
     label: str,
     move on_press: ns.tui.state.TuiMsg,
-    fg: tui.Color,
-    bg: tui.Color,
+    fg: ui.tokens.PackedColor,
+    bg: ui.tokens.PackedColor,
     bold: bool,
     pad_x: u8,
     mut v: tui.View<ns.tui.state.TuiMsg>,
@@ -147,7 +147,7 @@ priv fn nav_badge(
     state: ns.tui.state.TuiState,
     tab: ns.tui.state.TuiTab,
     pal: ns.tui.theme.NoirPalette,
-) -> (str, tui.Color) {
+) -> (str, ui.tokens.PackedColor) {
     let is_active = state.active_tab == tab
     match tab {
         .Overview => (if is_active { "1" } else { "" }, pal.muted)

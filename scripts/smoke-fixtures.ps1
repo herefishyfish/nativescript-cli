@@ -217,7 +217,7 @@ if (Test-Path $f2) {
     if ($j) { Assert-Check "fosi-audio custom android.release augmentation preserved" ($j.data.value -eq "./app/compat/localize-release.ts") "val=$($j.data.value)" }
 
     $j = Assert-JsonOk "fosi-audio plugin scan --json" (Invoke-Ns @("plugin", "scan", "--json", "--no-local-cli", "--path", $f2))
-    if ($j) { Assert-Check "fosi-audio discovered native plugins (>= 5)" ($j.data.included.Count -ge 5) "count=$($j.data.included.Count)" }
+    if ($j -and (Test-Path (Join-Path $f2 "node_modules"))) { Assert-Check "fosi-audio discovered native plugins (>= 5)" ($j.data.included.Count -ge 5) "count=$($j.data.included.Count)" }
 
     $j = Assert-JsonOk "fosi-audio platform list --json" (Invoke-Ns @("platform", "list", "--json", "--no-local-cli", "--path", $f2))
     if ($j) {

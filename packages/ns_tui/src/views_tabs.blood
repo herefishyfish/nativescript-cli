@@ -13,7 +13,7 @@ priv fn level_tag(lvl: ns.core.progress.ProgressLevel) -> str {
 priv fn log_entry_colors(
     lvl: ns.core.progress.ProgressLevel,
     pal: ns.tui.theme.NoirPalette,
-) -> (str, tui.Color, tui.Color) {
+) -> (str, ui.tokens.PackedColor, ui.tokens.PackedColor) {
     match lvl {
         .Error => ("✕", pal.danger, pal.danger)
         .Warn => ("▲", pal.warn, pal.warn)

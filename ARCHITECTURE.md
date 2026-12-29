@@ -1,6 +1,6 @@
 # Architecture
 
-`nativescript-cli` is a 6-package Blood `0.0.23` workspace built around strict package boundaries, compile-time capability checks, and explicit filesystem and process isolation. Compile-time algebraic effects (`service`, `layer`, `provide`) replace the legacy TypeScript `$injector` container, mutable global `$options` bag, and monolithic platform services.
+`nativescript-cli` is a 6-package Blood `0.0.26` workspace built around strict package boundaries, compile-time capability checks, and explicit filesystem and process isolation. Compile-time algebraic effects (`service`, `layer`, `provide`) replace the legacy TypeScript `$injector` container, mutable global `$options` bag, and monolithic platform services.
 
 ## Package dependency graph and capabilities
 

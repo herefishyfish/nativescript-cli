@@ -99,7 +99,7 @@ Use these overrides when installing or running `ns` without internet access:
 
 ## Build and test from source
 
-The workspace targets Blood compiler `0.0.23`, and `workspace.blood` lists all 6 packages (`ns_core`, `ns_fs`, `ns_infra`, `ns_platforms`, `ns_tui`, and `ns_cli`). Node.js `>= 18` (CI uses Node 22) is required for dynamic config and hook tests and for regenerating embedded assets.
+The workspace targets Blood compiler `0.0.26`, and `workspace.blood` lists all 6 packages (`ns_core`, `ns_fs`, `ns_infra`, `ns_platforms`, `ns_tui`, and `ns_cli`). Node.js `>= 18` (CI uses Node 22) is required for dynamic config and hook tests and for regenerating embedded assets.
 
 ### Windows
 
@@ -125,9 +125,10 @@ To build a debug binary or choose a custom output path, run `.\scripts\build.ps1
 
 ### macOS and Linux
 
-Install Blood `0.0.23` onto `PATH`, then run the same verification sequence directly with `blood`:
+Install Blood `0.0.26` onto `PATH`, then run the same verification sequence directly with `blood`:
 
 ```sh
+blood pkg fetch
 blood check
 blood lint
 blood test --engine vm -k ns.core
@@ -172,7 +173,7 @@ node scripts/embed-assets.mjs
 
 ## Pinned CI and release workflows
 
-Both Blood GitHub Actions workflows pin third-party Actions by full commit SHA, pin Blood to `0.0.23`, and verify the Blood compiler archive SHA-256 over HTTPS TLS 1.2+ (`curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs 5`) before extraction.
+Both Blood GitHub Actions workflows pin third-party Actions by full commit SHA, pin Blood to `0.0.26`, and verify the Blood compiler archive SHA-256 over HTTPS TLS 1.2+ (`curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs 5`) before extraction.
 
 ### Continuous integration (`.github/workflows/blood_ci.yml`)
 
@@ -180,11 +181,11 @@ Runs on pushes to `main`, `blood*`, and `feat/blood*`, on pull requests, and via
 
 | Matrix target | Runner | Pinned Blood archive |
 |---|---|---|
-| `linux-x86_64` | `ubuntu-latest` | `blood-0.0.23-linux-x86_64.tar.gz` |
-| `macos-arm64` | `macos-latest` | `blood-0.0.23-macos-arm64.tar.gz` |
-| `windows-x86_64` | `windows-latest` | `blood-0.0.23-windows-x86_64.zip` |
+| `linux-x86_64` | `ubuntu-latest` | `blood-0.0.26-linux-x86_64.tar.gz` |
+| `macos-arm64` | `macos-14` | `blood-0.0.26-macos-arm64.tar.gz` |
+| `windows-x86_64` | `windows-latest` | `blood-0.0.26-windows-x86_64.zip` |
 
-Each target installs Node 22 and Blood `0.0.23`, runs `blood check`, `blood lint`, `blood test --engine vm -k ns.core`, `blood test`, and `blood build ns.cli.main --release`, then smoke-checks `--version` and `--help`.
+Each target installs Node 22 and Blood `0.0.26`, runs `blood pkg fetch`, `blood check`, `blood lint`, `blood test --engine vm -k ns.core`, `blood test`, and `blood build ns.cli.main --release`, then smoke-checks `--version` and `--help`.
 
 ### Release automation (`.github/workflows/blood_release.yml`)
 

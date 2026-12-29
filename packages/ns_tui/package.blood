@@ -7,6 +7,7 @@ Package {
     deps: [
         Dep { name: "ns_core" },
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
         Dep { name: "ansi", source: .Blood },
     ]

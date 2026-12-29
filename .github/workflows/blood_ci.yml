@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: '0.0.23'
+  BLOOD_VERSION: '0.0.26'
 
 jobs:
   verify:
@@ -30,25 +30,25 @@ jobs:
         include:
           - target: linux-x86_64
             os: ubuntu-latest
-            blood_archive: blood-0.0.23-linux-x86_64.tar.gz
-            blood_sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+            blood_archive: blood-0.0.26-linux-x86_64.tar.gz
+            blood_sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
           - target: macos-arm64
-            os: macos-latest
-            blood_archive: blood-0.0.23-macos-arm64.tar.gz
-            blood_sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+            os: macos-14
+            blood_archive: blood-0.0.26-macos-arm64.tar.gz
+            blood_sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
           - target: windows-x86_64
             os: windows-latest
-            blood_archive: blood-0.0.23-windows-x86_64.zip
-            blood_sha256: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
+            blood_archive: blood-0.0.26-windows-x86_64.zip
+            blood_sha256: 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Setup Node.js for dynamic config and hook tests
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
 
@@ -111,13 +111,22 @@ jobs:
             throw "SHA-256 mismatch for ${{ matrix.blood_archive }}: expected $expectedSha256, got $actualSha256"
           }
           if (Test-Path $tmpExtract) { Remove-Item -Recurse -Force $tmpExtract }
-          Expand-Archive -Path $tmpZip -DestinationPath $tmpExtract -Force
+          New-Item -ItemType Directory -Force -Path $tmpExtract | Out-Null
+          & tar.exe -xf $tmpZip -C $tmpExtract
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $bloodExe = Get-ChildItem -Path $tmpExtract -Recurse -Filter 'blood.exe' | Select-Object -First 1
           if (-not $bloodExe) {
             throw "blood.exe not found inside $url"
           }
-          $srcDir = Split-Path -Parent $bloodExe.FullName
-          Copy-Item -Path (Join-Path $srcDir '*') -Destination $binDir -Recurse -Force
+          $parentDir = Split-Path -Parent $bloodExe.FullName
+          $archiveRoot = if ((Split-Path -Leaf $parentDir) -ieq 'bin') { Split-Path -Parent $parentDir } else { $parentDir }
+          if (Test-Path $installRoot) { Remove-Item -Recurse -Force $installRoot }
+          New-Item -ItemType Directory -Force -Path $installRoot | Out-Null
+          Copy-Item -Path (Join-Path $archiveRoot '*') -Destination $installRoot -Recurse -Force
+          if (-not (Test-Path (Join-Path $binDir 'blood.exe')) -and (Test-Path (Join-Path $installRoot 'blood.exe'))) {
+            New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+            Move-Item -LiteralPath (Join-Path $installRoot 'blood.exe') -Destination (Join-Path $binDir 'blood.exe')
+          }
           Add-Content -Path $env:GITHUB_PATH -Value $binDir
           & .\scripts\blood.ps1 --version
 

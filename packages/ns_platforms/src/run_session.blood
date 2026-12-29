@@ -285,7 +285,7 @@ pub fn diff_snapshots(
 
     next.entries.for_each { path, fp =>
         let suppressed = match own_writes.get_view(path) {
-            .Some(wm) => wm.to_owned() == fp.mtime_ns
+            .Some(wm) => wm == fp.mtime_ns
             .None => false
         }
         if !suppressed {

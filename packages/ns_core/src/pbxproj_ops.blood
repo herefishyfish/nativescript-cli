@@ -340,7 +340,7 @@ priv fn source_file_type(name: str) -> str {
 
 priv fn find_file_ref_id_by_path(text: str, rel_path: str) -> Option<str> {
     for obj in parse_section_objects(text, "PBXFileReference") {
-        if get_object_field_value(text, obj, "path") == .Some(rel_path.clone()) { return .Some(obj.id) }
+        if get_object_field_value(text, obj, "path") == .Some(rel_path.clone()) { return .Some(obj.id.clone()) }
     }
     .None
 }
@@ -349,7 +349,7 @@ priv fn find_build_file_for_ref(text: str, ref_field: str, ref_id: str, require_
     for obj in parse_section_objects(text, "PBXBuildFile") {
         if get_object_field_value(text, obj, ref_field) == .Some(ref_id.clone()) {
             let has_settings = find_field_span(text, obj.body_start, obj.body_end, "settings") is .Some(_)
-            if require_embed_settings == has_settings { return .Some(obj.id) }
+            if require_embed_settings == has_settings { return .Some(obj.id.clone()) }
         }
     }
     .None
@@ -547,7 +547,7 @@ priv fn format_spm_requirement(version_rule: str) -> str {
 
 priv fn add_spm_package_impl(pbx_text: str, spec: SpmPackageInput) -> str {
     let loc: SpmLocation = match spec.location {
-        .Some(l) => l
+        .Some(l) => l.clone()
         .None => .Remote { url: spec.repo_url.clone(), requirement: spec.version_rule.clone() }
     }
     let out = pbx_text.clone()

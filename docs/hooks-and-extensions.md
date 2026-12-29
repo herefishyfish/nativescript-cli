@@ -1,6 +1,6 @@
 # Hooks and extensions
 
-This guide documents all three hook tiers in the Blood `0.0.23` NativeScript CLI, structured JSON directives (`HookDirective`), `.ns-hooks.lock.json` integrity verification, JavaScript `$injector` shim compatibility, and out-of-process CLI extensions.
+This guide documents all three hook tiers in the Blood `0.0.26` NativeScript CLI, structured JSON directives (`HookDirective`), `.ns-hooks.lock.json` integrity verification, JavaScript `$injector` shim compatibility, and out-of-process CLI extensions.
 
 ## Legacy Node.js hooks versus Blood CLI hooks
 

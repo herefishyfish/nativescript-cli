@@ -192,7 +192,7 @@ pub fn update(mut state: ns.tui.state.TuiState, move msg: ns.tui.state.TuiMsg) -
         }
         .PaletteExecute => {
             if state.palette_filtered.get_view(state.palette_selected) is .Some(spec_idx_view) {
-                let spec_idx = spec_idx_view.to_owned()
+                let spec_idx = spec_idx_view
                 if state.palette_command_ids.get_view(spec_idx) is .Some(cid_view) {
                     let cid = cid_view.to_owned()
                     state.palette_open = false

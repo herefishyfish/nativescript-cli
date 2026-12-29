@@ -1,6 +1,6 @@
 # Contributing to NativeScript CLI
 
-Thank you for contributing to `nativescript-cli`. This repository contains a 6-package Blood `0.0.23` workspace that compiles to the native `ns` executable.
+Thank you for contributing to `nativescript-cli`. This repository contains a 6-package Blood `0.0.26` workspace that compiles to the native `ns` executable.
 
 The legacy TypeScript and Node.js v9.2.2 implementation is preserved on the `legacy-ts-v9.2.2` branch. Do not send Blood workspace changes to `legacy-ts-v9.2.2`.
 
@@ -8,7 +8,7 @@ The legacy TypeScript and Node.js v9.2.2 implementation is preserved on the `leg
 
 Install these tools before building or testing the workspace:
 
-- **Blood `0.0.23`.** Install `blood` on `PATH` or at `%LOCALAPPDATA%\Programs\Blood\bin\blood.exe` on Windows.
+- **Blood `0.0.26`.** Install `blood` on `PATH` or at `%LOCALAPPDATA%\Programs\Blood\bin\blood.exe` on Windows.
 - **Native C and LLVM linker toolchain.** On Windows, `scripts/blood.ps1` automatically locates `clang.exe`, creates a local `blood-shim/lld-link.exe` shim from Android NDK `ld.lld.exe` when needed, and detects MSVC and Windows SDK `LIB` directories via `vswhere.exe`. On macOS and Linux, install `clang` and a system linker.
 - **Node.js (optional for unit tests, required for some smoke tests).** Needed only for dynamic `nativescript.config.ts` evaluation, Node hooks or extensions, and delegated commands (`preview`, `live`, `generate`, `test`).
 - **Platform SDKs (optional).** Android SDK, Java, and ADB for Android device tests, or Xcode and CocoaPods on macOS for Apple platform tests.

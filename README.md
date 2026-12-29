@@ -2,7 +2,7 @@
 
 NativeScript CLI (`ns`) creates, configures, builds, deploys, and debugs native Android, iOS, visionOS, tvOS, and custom platform applications from a single TypeScript or JavaScript codebase.
 
-This branch rewrites `ns` in [Blood](https://github.com/anomalyco/blood) (`0.0.23`) as a single self-contained native executable across a 6-package workspace (`ns_core`, `ns_fs`, `ns_infra`, `ns_platforms`, `ns_tui`, and `ns_cli`). The rewrite removes Node.js cold-start overhead for local commands, enforces compile-time host capabilities, hardens filesystem and subprocess boundaries, ships a 3-tier hook architecture, and adds an interactive Noir terminal workspace (`ns tui`).
+This branch rewrites `ns` in [Blood](https://github.com/anomalyco/blood) (`0.0.26`) as a single self-contained native executable across a 6-package workspace (`ns_core`, `ns_fs`, `ns_infra`, `ns_platforms`, `ns_tui`, and `ns_cli`). The rewrite removes Node.js cold-start overhead for local commands, enforces compile-time host capabilities, hardens filesystem and subprocess boundaries, ships a 3-tier hook architecture, and adds an interactive Noir terminal workspace (`ns tui`).
 
 The legacy Node.js and TypeScript v9.2.2 CLI remains preserved on the `legacy-ts-v9.2.2` git branch.
 
@@ -115,9 +115,9 @@ The Blood CLI keeps compatibility with existing NativeScript v9.2.2 projects whi
 
 ## CI and release workflows
 
-Two GitHub Actions workflows pin third-party Actions by full commit SHA and verify Blood `0.0.23` compiler archives by SHA-256 over HTTPS TLS 1.2+:
+Two GitHub Actions workflows pin third-party Actions by full commit SHA and verify Blood `0.0.26` compiler archives by SHA-256 over HTTPS TLS 1.2+:
 
-- [`.github/workflows/blood_ci.yml`](.github/workflows/blood_ci.yml) runs on `ubuntu-latest`, `macos-latest`, and `windows-latest` with Blood `0.0.23`. Each runner executes `blood check`, `blood lint`, `blood test --engine vm -k ns.core`, `blood test`, and `blood build ns.cli.main --release`.
+- [`.github/workflows/blood_ci.yml`](.github/workflows/blood_ci.yml) runs on `ubuntu-latest`, `macos-latest`, and `windows-latest` with Blood `0.0.26`. Each runner executes `blood check`, `blood lint`, `blood test --engine vm -k ns.core`, `blood test`, and `blood build ns.cli.main --release`.
 - [`.github/workflows/blood_release.yml`](.github/workflows/blood_release.yml) runs on `v*` tags, builds release archives for `windows-x86_64`, `macos-arm64`, `linux-x86_64`, and `linux-arm64`, generates `SHA256SUMS.txt`, and publishes all assets to GitHub Releases.
 
 ## Security hardening

@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: '0.0.23'
+  BLOOD_VERSION: '0.0.26'
 
 jobs:
   build:
@@ -30,35 +30,35 @@ jobs:
             os: windows-latest
             binary: ns.exe
             archive: ns-windows-x86_64.zip
-            blood_archive: blood-0.0.23-windows-x86_64.zip
-            blood_sha256: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
+            blood_archive: blood-0.0.26-windows-x86_64.zip
+            blood_sha256: 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb
           - target: macos-arm64
             os: macos-14
             binary: ns
             archive: ns-macos-arm64.tar.gz
-            blood_archive: blood-0.0.23-macos-arm64.tar.gz
-            blood_sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+            blood_archive: blood-0.0.26-macos-arm64.tar.gz
+            blood_sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
           - target: linux-x86_64
             os: ubuntu-latest
             binary: ns
             archive: ns-linux-x86_64.tar.gz
-            blood_archive: blood-0.0.23-linux-x86_64.tar.gz
-            blood_sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+            blood_archive: blood-0.0.26-linux-x86_64.tar.gz
+            blood_sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
           - target: linux-arm64
             os: ubuntu-24.04-arm
             binary: ns
             archive: ns-linux-arm64.tar.gz
-            blood_archive: blood-0.0.23-linux-arm64.tar.gz
-            blood_sha256: d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
+            blood_archive: blood-0.0.26-linux-arm64.tar.gz
+            blood_sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Setup Node.js for dynamic config and hook tests
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
 
@@ -120,13 +120,22 @@ jobs:
             throw "SHA-256 mismatch for ${{ matrix.blood_archive }}: expected $expectedSha256, got $actualSha256"
           }
           if (Test-Path $tmpExtract) { Remove-Item -Recurse -Force $tmpExtract }
-          Expand-Archive -Path $tmpZip -DestinationPath $tmpExtract -Force
+          New-Item -ItemType Directory -Force -Path $tmpExtract | Out-Null
+          & tar.exe -xf $tmpZip -C $tmpExtract
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $bloodExe = Get-ChildItem -Path $tmpExtract -Recurse -Filter 'blood.exe' | Select-Object -First 1
           if (-not $bloodExe) {
             throw "blood.exe not found inside $url"
           }
-          $srcDir = Split-Path -Parent $bloodExe.FullName
-          Copy-Item -Path (Join-Path $srcDir '*') -Destination $binDir -Recurse -Force
+          $parentDir = Split-Path -Parent $bloodExe.FullName
+          $archiveRoot = if ((Split-Path -Leaf $parentDir) -ieq 'bin') { Split-Path -Parent $parentDir } else { $parentDir }
+          if (Test-Path $installRoot) { Remove-Item -Recurse -Force $installRoot }
+          New-Item -ItemType Directory -Force -Path $installRoot | Out-Null
+          Copy-Item -Path (Join-Path $archiveRoot '*') -Destination $installRoot -Recurse -Force
+          if (-not (Test-Path (Join-Path $binDir 'blood.exe')) -and (Test-Path (Join-Path $installRoot 'blood.exe'))) {
+            New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+            Move-Item -LiteralPath (Join-Path $installRoot 'blood.exe') -Destination (Join-Path $binDir 'blood.exe')
+          }
           Add-Content -Path $env:GITHUB_PATH -Value $binDir
           & .\scripts\blood.ps1 --version
 
@@ -189,7 +198,7 @@ jobs:
           Compress-Archive -Path "dist\pkg\${{ matrix.binary }}" -DestinationPath "dist\${{ matrix.archive }}" -Force
 
       - name: Upload target archive
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}
           path: dist/${{ matrix.archive }}
@@ -205,7 +214,7 @@ jobs:
 
     steps:
       - name: Download all target archives
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release-assets
           pattern: release-*
@@ -233,7 +242,7 @@ jobs:
 
       - name: Publish release artifacts
         if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true

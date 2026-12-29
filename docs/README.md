@@ -1,6 +1,6 @@
 # Documentation
 
-This hub maps every guide and reference for the Blood `0.0.23` NativeScript CLI (`ns`). Each document follows one documentation mode so you can jump straight to a task, a lookup reference, or an architecture explanation.
+This hub maps every guide and reference for the Blood `0.0.26` NativeScript CLI (`ns`). Each document follows one documentation mode so you can jump straight to a task, a lookup reference, or an architecture explanation.
 
 ## Documentation map
 
@@ -38,4 +38,4 @@ Pick the narrowest extension point that solves your problem. Most projects do no
 | **Project hooks (Tier 1, 2, or 3)** | Run scripts around lifecycle stages or any CLI command, skip a prepare or sync cycle, add watch patterns, or pass validated bundler env vars and args back to `ns`. | JavaScript, Python, Bash, PowerShell, Batch, or any native executable. | No | [Hooks and extensions](hooks-and-extensions.md) |
 | **Custom platform runner** | Add a new target platform such as Windows, Linux, or an embedded runtime by shipping `buildBinary`, `runnerBinary`, or `scripts/*.js` inside an npm package. | Any language compiled to a binary, or Node.js fallback scripts. | No | [Extending platforms](extending-platforms.md) |
 | **CLI extension** | Add new `ns <subcommand>` commands installed under `<profileDir>/extensions/` and discovered lazily on unknown commands. | Compiled Blood binary (`bloodBinary`) or Node.js package (`NodeMap` or `NodeLegacy`). | No | [Hooks and extensions](hooks-and-extensions.md) and [Extending commands and the TUI](extending-commands-and-tui.md) |
-| **Native Blood adapter, built-in command, or TUI tab** | Ship first-party platform toolchains, binary wire protocols, core CLI commands, or interactive workspace views with compile-time capability checks. | Blood `0.0.23` inside `packages/`. | Yes | [Architecture](../ARCHITECTURE.md), [Extending platforms](extending-platforms.md), and [Extending commands and the TUI](extending-commands-and-tui.md) |
+| **Native Blood adapter, built-in command, or TUI tab** | Ship first-party platform toolchains, binary wire protocols, core CLI commands, or interactive workspace views with compile-time capability checks. | Blood `0.0.26` inside `packages/`. | Yes | [Architecture](../ARCHITECTURE.md), [Extending platforms](extending-platforms.md), and [Extending commands and the TUI](extending-commands-and-tui.md) |

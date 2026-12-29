@@ -147,20 +147,20 @@ test "Noir default theme palette tokens and 't' theme cycling Noir -> Blue -> Li
     assert state.theme_mode.label() == "Noir"
 
     let noir = ns.tui.theme.palette(.Noir)
-    assert noir.bg.raw() == tui.Color.rgb(0u8, 0u8, 0u8).raw()
-    assert noir.surface.raw() == tui.Color.rgb(11u8, 11u8, 13u8).raw()
-    assert noir.rail_bg.raw() == tui.Color.rgb(6u8, 6u8, 8u8).raw()
-    assert noir.accent.raw() == tui.Color.rgb(255u8, 255u8, 255u8).raw()
-    assert noir.accent_fg.raw() == tui.Color.rgb(0u8, 0u8, 0u8).raw()
+    assert noir.bg.raw() == ui.tokens.PackedColor.rgb(0u8, 0u8, 0u8).raw()
+    assert noir.surface.raw() == ui.tokens.PackedColor.rgb(11u8, 11u8, 13u8).raw()
+    assert noir.rail_bg.raw() == ui.tokens.PackedColor.rgb(6u8, 6u8, 8u8).raw()
+    assert noir.accent.raw() == ui.tokens.PackedColor.rgb(255u8, 255u8, 255u8).raw()
+    assert noir.accent_fg.raw() == ui.tokens.PackedColor.rgb(0u8, 0u8, 0u8).raw()
 
     let blue = ns.tui.theme.palette(.Blue)
-    assert blue.bg.raw() == tui.Color.rgb(5u8, 9u8, 17u8).raw()
-    assert blue.accent.raw() == tui.Color.rgb(101u8, 173u8, 241u8).raw()
+    assert blue.bg.raw() == ui.tokens.PackedColor.rgb(5u8, 9u8, 17u8).raw()
+    assert blue.accent.raw() == ui.tokens.PackedColor.rgb(101u8, 173u8, 241u8).raw()
 
     let light = ns.tui.theme.palette(.Light)
-    assert light.bg.raw() == tui.Color.rgb(255u8, 255u8, 255u8).raw()
-    assert light.surface.raw() == tui.Color.rgb(244u8, 244u8, 245u8).raw()
-    assert light.accent.raw() == tui.Color.rgb(9u8, 9u8, 11u8).raw()
+    assert light.bg.raw() == ui.tokens.PackedColor.rgb(255u8, 255u8, 255u8).raw()
+    assert light.surface.raw() == ui.tokens.PackedColor.rgb(244u8, 244u8, 245u8).raw()
+    assert light.accent.raw() == ui.tokens.PackedColor.rgb(9u8, 9u8, 11u8).raw()
 
     let app = tui.TestApp.new<ns.tui.state.TuiMsg>(120u16, 36u16)
     let _ = app.draw { v => ns.tui.views.render_root(state, mut v) }
