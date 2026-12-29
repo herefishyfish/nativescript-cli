@@ -117,7 +117,7 @@ The Blood CLI keeps compatibility with existing NativeScript v9.2.2 projects whi
 
 Two GitHub Actions workflows pin third-party Actions by full commit SHA and verify Blood `0.0.26` compiler archives by SHA-256 over HTTPS TLS 1.2+:
 
-- [`.github/workflows/blood_ci.yml`](.github/workflows/blood_ci.yml) runs on `ubuntu-latest`, `macos-26`, and `windows-latest` with Blood `0.0.26`. Each runner executes `blood check`, `blood lint`, `blood test --engine vm -k ns.core`, `blood test`, and `blood build ns.cli.main --release`.
+- [`.github/workflows/blood_ci.yml`](.github/workflows/blood_ci.yml) runs on `ubuntu-latest`, `macos-latest`, and `windows-latest` with Blood `0.0.26`. Each runner executes `blood check`, `blood lint`, `blood test --engine vm -k ns.core`, `blood test`, and `blood build ns.cli.main --release`.
 - [`.github/workflows/blood_release.yml`](.github/workflows/blood_release.yml) runs on `v*` tags, builds release archives for `windows-x86_64`, `macos-arm64`, `linux-x86_64`, and `linux-arm64`, generates `SHA256SUMS.txt`, and publishes all assets to GitHub Releases.
 
 ## Security hardening
