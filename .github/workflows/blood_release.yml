@@ -33,7 +33,7 @@ jobs:
             blood_archive: blood-0.0.26-windows-x86_64.zip
             blood_sha256: 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb
           - target: macos-arm64
-            os: macos-14
+            os: macos-15
             binary: ns
             archive: ns-macos-arm64.tar.gz
             blood_archive: blood-0.0.26-macos-arm64.tar.gz

@@ -182,7 +182,7 @@ Runs on pushes to `main`, `blood*`, and `feat/blood*`, on pull requests, and via
 | Matrix target | Runner | Pinned Blood archive |
 |---|---|---|
 | `linux-x86_64` | `ubuntu-latest` | `blood-0.0.26-linux-x86_64.tar.gz` |
-| `macos-arm64` | `macos-14` | `blood-0.0.26-macos-arm64.tar.gz` |
+| `macos-arm64` | `macos-15` | `blood-0.0.26-macos-arm64.tar.gz` |
 | `windows-x86_64` | `windows-latest` | `blood-0.0.26-windows-x86_64.zip` |
 
 Each target installs Node 22 and Blood `0.0.26`, runs `blood pkg fetch`, `blood check`, `blood lint`, `blood test --engine vm -k ns.core`, `blood test`, and `blood build ns.cli.main --release`, then smoke-checks `--version` and `--help`.
@@ -194,8 +194,8 @@ Runs on tag pushes matching `v*` or manual `workflow_dispatch` with an optional 
 | Matrix target | Runner | Published archive |
 |---|---|---|
 | `windows-x86_64` | `windows-latest` | `ns-windows-x86_64.zip` |
-| `macos-arm64` | `macos-14` | `ns-macos-arm64.tar.gz` |
+| `macos-arm64` | `macos-15` | `ns-macos-arm64.tar.gz` |
 | `linux-x86_64` | `ubuntu-latest` | `ns-linux-x86_64.tar.gz` |
 | `linux-arm64` | `ubuntu-24.04-arm` | `ns-linux-arm64.tar.gz` |
 
-Each `build` job runs `blood check`, `blood test --engine vm -k ns.core`, `blood test`, compiles `ns` (or `ns.exe`) with `--release`, packages the archive, and uploads it as a build artifact. The downstream `release` job (the only job granted `contents: write`) downloads all 4 archives, generates `SHA256SUMS.txt` with `LC_ALL=C sha256sum ns-* | sort -k2 > SHA256SUMS.txt`, and publishes all archives plus `SHA256SUMS.txt` to the GitHub Release via `softprops/action-gh-release`.
+Each `build` job runs `blood pkg fetch`, `blood check`, `blood test --engine vm -k ns.core`, `blood test`, compiles `ns` (or `ns.exe`) with `--release`, packages the archive, and uploads it as a build artifact. The downstream `release` job (the only job granted `contents: write`) downloads all 4 archives, generates `SHA256SUMS.txt` with `LC_ALL=C sha256sum ns-* | sort -k2 > SHA256SUMS.txt`, and publishes all archives plus `SHA256SUMS.txt` to the GitHub Release via `softprops/action-gh-release`.
