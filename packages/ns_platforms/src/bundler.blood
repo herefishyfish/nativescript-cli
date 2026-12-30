@@ -91,6 +91,16 @@ pub fn build_bundler_env_json(req: ns.core.ports.BundleRequest) -> str {
     b.to_str() ?? "{}"
 }
 
+priv fn normalize_host_path(p: str) -> str {
+    if p.starts_with("/") {
+        std.path.normalize_in(.Posix, p.replace("\\", "/"))
+    } else if std.os.target() is .Windows {
+        std.path.normalize_in(.Windows, p.replace("/", "\\"))
+    } else {
+        std.path.normalize_in(std.path.host_flavor(), p)
+    }
+}
+
 /// Computes the platform runtime output directory where compiled bundle files are delivered.
 pub fn platform_app_output_dir(
     project_dir: str,
@@ -99,7 +109,7 @@ pub fn platform_app_output_dir(
     platform: ns.core.model.PlatformKind,
 ) -> str {
     let platforms_dir = ns.fs.join_path(project_dir, build_path)
-    match platform {
+    let raw = match platform {
         .Android => ns.fs.join_path(platforms_dir, "android/app/src/main/assets/app")
         .Ios | .VisionOs | .Tvos => {
             let pname = if project_name.is_empty() {
@@ -111,6 +121,7 @@ pub fn platform_app_output_dir(
         }
         .Custom(name) => ns.fs.join_path3(platforms_dir, name, "app")
     }
+    normalize_host_path(raw)
 }
 
 priv fn json_section_has_key(root: std.json.Value, section: str, pkg_name: str) -> bool {
@@ -300,6 +311,53 @@ priv fn build_common_bundler_env(
     env
 }
 
+priv fn resolve_nativescript_cli_lib(project_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = project_dir.clone()
+    let depth: u64 = 0u64
+    while depth < 16u64 {
+        let cand = ns.fs.join_path(cur, "node_modules/nativescript/lib/nativescript-cli-lib.js")
+        if ns.fs.is_file(cand) {
+            return .Some(normalize_host_path(cand))
+        }
+        match ns.fs.parent_dir(cur) {
+            .Some(next) if next != cur => {
+                cur = next
+                depth += 1u64
+            }
+            _ => break
+        }
+    }
+    .None
+}
+
+priv fn resolve_ns_webpack_bin(project_dir: str, webpack_pkg: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = project_dir.clone()
+    let depth: u64 = 0u64
+    while depth < 16u64 {
+        let cand = ns.fs.join_path3(cur, "node_modules/$webpack_pkg", "dist/bin/index.js")
+        if ns.fs.is_file(cand) {
+            return .Some(normalize_host_path(cand))
+        }
+        match ns.fs.parent_dir(cur) {
+            .Some(next) if next != cur => {
+                cur = next
+                depth += 1u64
+            }
+            _ => break
+        }
+    }
+    .None
+}
+
+priv fn push_webpack_env_flag(mut args: Vec<str>, direct_ns_bin: bool, flag: str) {
+    if direct_ns_bin {
+        args.push("--env.$flag")
+    } else {
+        args.push("--env")
+        args.push(flag.clone())
+    }
+}
+
 /// Builds the `ProcessSpec` for Webpack compilation (non-blocking even when `req.watch` is set,
 /// so `prepare` and watch rebuild cycles never hang).
 pub fn build_webpack_process_spec(
@@ -309,30 +367,74 @@ pub fn build_webpack_process_spec(
     let env_json = build_bundler_env_json(req)
     let env = build_common_bundler_env(req, env_json)
     env.insert("NATIVESCRIPT_WEBPACK_ENV", env_json)
-    if cfg.webpack_package_name is .Some(wpkg) {
-        env.insert("NATIVESCRIPT_WEBPACK_PACKAGE", wpkg.clone())
+    let webpack_pkg = match cfg.webpack_package_name {
+        .Some(wpkg) if !wpkg.trim().is_empty() => {
+            env.insert("NATIVESCRIPT_WEBPACK_PACKAGE", wpkg.clone())
+            wpkg.trim()
+        }
+        _ => "@nativescript/webpack"
+    }
+    if req.config_override is .Some(cfg_ov) && !cfg_ov.trim().is_empty() {
+        env.insert("NATIVESCRIPT_CONFIG_NAME", cfg_ov.trim())
     }
 
     let args: Vec<str> = []
-    let program = resolve_bundler_program(req.project_dir, "webpack", mut args)
+    let direct_ns_bin = false
+    let program = match resolve_ns_webpack_bin(req.project_dir, webpack_pkg) {
+        .Some(entry_js) => {
+            direct_ns_bin = true
+            args.push(entry_js)
+            args.push("build")
+            "node"
+        }
+        .None => resolve_bundler_program(req.project_dir, "webpack", mut args)
+    }
     if resolve_config_path(req.config_path, cfg.bundler_config_path, cfg.webpack_config_path) is .Some(cfg_path) {
         args.push("--config")
         args.push(cfg_path)
     }
 
-    args.push("--env")
-    args.push(req.platform.canonical_name())
+    push_webpack_env_flag(mut args, direct_ns_bin, req.platform.canonical_name())
     if req.hmr {
-        args.push("--env")
-        args.push("hmr")
+        push_webpack_env_flag(mut args, direct_ns_bin, "hmr")
     }
     if req.release {
-        args.push("--env")
-        args.push("production")
+        push_webpack_env_flag(mut args, direct_ns_bin, "production")
     }
     if req.unit_testing {
-        args.push("--env")
-        args.push("unitTesting")
+        push_webpack_env_flag(mut args, direct_ns_bin, "unitTesting")
+    }
+
+    // Forward project config env flags matching legacy NativeScript CLI (`buildEnvData`),
+    // unless explicitly overridden by user `--env.*` args.
+    let app_id = cfg.effective_app_id(req.platform)
+    if !app_id.is_empty() && !req.env_vars.contains("appId") {
+        push_webpack_env_flag(mut args, direct_ns_bin, "appId=$app_id")
+    }
+    if !cfg.app_path.trim().is_empty() && !req.env_vars.contains("appPath") {
+        push_webpack_env_flag(mut args, direct_ns_bin, "appPath=${ns.fs.normalize_slashes(cfg.app_path.trim())}")
+    }
+    if !cfg.app_resources_path.trim().is_empty() && !req.env_vars.contains("appResourcesPath") {
+        push_webpack_env_flag(mut args, direct_ns_bin, "appResourcesPath=${ns.fs.normalize_slashes(cfg.app_resources_path.trim())}")
+    }
+    if !cfg.build_path.trim().is_empty() && !req.env_vars.contains("buildPath") {
+        push_webpack_env_flag(mut args, direct_ns_bin, "buildPath=${ns.fs.normalize_slashes(cfg.build_path.trim())}")
+    }
+    if !req.release && !req.env_vars.contains("sourceMap") {
+        push_webpack_env_flag(mut args, direct_ns_bin, "sourceMap")
+    }
+    if !req.env_vars.contains("nativescriptLibPath") {
+        match resolve_nativescript_cli_lib(req.project_dir) {
+            .Some(lib_path) => push_webpack_env_flag(mut args, direct_ns_bin, "nativescriptLibPath=${ns.fs.normalize_slashes(lib_path)}")
+            .None => {
+                // In `@nativescript/webpack` `getCLILib()`, any boolean `nativescriptLibPath` cleanly returns `false`
+                // without logging the missing-CLI warning. Direct `@nativescript/webpack` `parseEnvFlags` converts
+                // `--env.nativescriptLibPath=false` to boolean `false`; raw `webpack-cli` converts bare `--env nativescriptLibPath`
+                // to boolean `true` (whereas `=false` in raw `webpack-cli` stays string `"false"` and crashes `require`).
+                let flag = if direct_ns_bin { "nativescriptLibPath=false" } else { "nativescriptLibPath" }
+                push_webpack_env_flag(mut args, direct_ns_bin, flag)
+            }
+        }
     }
 
     let env_keys: Vec<str> = []
@@ -340,8 +442,12 @@ pub fn build_webpack_process_spec(
     env_keys.sort()
     for k in env_keys {
         if req.env_vars.get_view(k) is .Some(v) {
-            args.push("--env")
-            args.push("$k=${v.to_owned()}")
+            let val = v.to_owned()
+            if !direct_ns_bin && k == "nativescriptLibPath" && (val == "false" || val == "true") {
+                push_webpack_env_flag(mut args, false, "nativescriptLibPath")
+            } else {
+                push_webpack_env_flag(mut args, direct_ns_bin, "$k=$val")
+            }
         }
     }
     for extra in req.extra_args {

@@ -268,6 +268,39 @@ test "android_expected_artifact_path_includes_flavor_prefix" {
 
     let aab_flavor = ns.fs.normalize_slashes(expected_android_artifact_path("/proj/platforms/android", true, .Release, .Some("prod")))
     assert aab_flavor == "/proj/platforms/android/app/build/outputs/bundle/prod/release/app-prod-release.aab"
+
+    // Windows drive-letter paths never mix backslashes and forward slashes.
+    let win_apk = expected_android_artifact_path("D:\\Code\\fosi-audio\\platforms\\android", false, .Debug, .None)
+    assert win_apk == "D:\\Code\\fosi-audio\\platforms\\android\\app\\build\\outputs\\apk\\debug\\app-debug.apk"
+    assert !win_apk.contains("/")
+
+    let win_aab = expected_android_artifact_path("D:\\Code\\fosi-audio\\platforms\\android", true, .Release, .Some("pro"))
+    assert win_aab == "D:\\Code\\fosi-audio\\platforms\\android\\app\\build\\outputs\\bundle\\pro\\release\\app-pro-release.aab"
+    assert !win_aab.contains("/")
+}
+
+test "android_additional_gradle_properties_and_app_config_idempotent" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/platforms/android")?
+        std.sys.write_text("/p/platforms/android/gradle.properties", "android.useAndroidX=true\n")?
+
+        ensure_additional_gradle_properties("/p/platforms/android")?
+        assert std.sys.Fs.exists("/p/platforms/android/additional_gradle.properties")?
+
+        // Never overwrite user-defined additional_gradle.properties
+        std.sys.write_text("/p/platforms/android/additional_gradle.properties", "customProp=42\n")?
+        ensure_additional_gradle_properties("/p/platforms/android")?
+        assert std.sys.Fs.read_text("/p/platforms/android/additional_gradle.properties")? == "customProp=42\n"
+
+        // App configuration appended once to gradle.properties
+        ensure_android_gradle_properties_app_config("/p/platforms/android", "src", "App_Resources")?
+        let gp1 = std.sys.Fs.read_text("/p/platforms/android/gradle.properties")?
+        assert gp1.contains("# App configuration")
+        assert gp1.contains("appPath = src")
+        assert gp1.contains("appResourcesPath = App_Resources")
+        ensure_android_gradle_properties_app_config("/p/platforms/android", "src", "App_Resources")?
+        assert std.sys.Fs.read_text("/p/platforms/android/gradle.properties")? == gp1
+    }
 }
 
 test "android_prepare_emits_schema_v1_gradle_facts_real_aars_and_modern_gradle_files" {
@@ -725,6 +758,75 @@ test "android_build_plugin_aar_fails_when_output_missing_and_always_cleans_stage
         assert ns.fs.normalize_slashes(ok_path) == "/out/acme-my-plugin.aar"
         assert std.sys.Fs.read_text("/out/acme-my-plugin.aar")? == "AAR_DATA"
         assert !std.sys.Fs.exists("/out/.ns-aar-build")?
+    }
+}
+
+priv layer CountingAarProc(
+    builds: std.sync.Shared<std.sync.Mutex<Vec<Vec<str>>>>,
+): ns.core.ports.ProcessRunner needs { std.sys.Fs } {
+    fn run(_spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "", stderr: "" }
+    }
+    fn run_status(_spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "", stderr: "" }
+    }
+    fn run_streaming(spec: ns.core.ports.ProcessSpec) -> i32 fails { ns.core.error.CliError } {
+        builds.with_mutex { mut b => b.push(spec.args.clone()) }
+        if spec.cwd is .Some(stage_dir) {
+            ns.fs.write_text_atomic(ns.fs.join_path(stage_dir, "build/outputs/aar/app-release.aar"), "BUILT_AAR")?
+        }
+        0
+    }
+    fn which(program: str) -> Option<str> { .Some(program.clone()) }
+}
+
+test "android_stage_plugin_aar_detects_kotlin_sources_passes_tempBuild_and_rebuilds_on_change" {
+    let env_map = std.sys.EnvMap.empty().set("NS_CLI_ASSETS_DIR", "/assets")?
+    let builds = std.sync.Shared.new_mutex<Vec<Vec<str>>>([])
+    defer std.sync.Shared.release_mutex(move builds)
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move env_map),
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        ns.core.progress.ProgressSink.Null,
+        CountingAarProc(builds),
+    } {
+        std.sys.Fs.make_dir_all("/assets/vendor/gradle-plugin")?
+        std.sys.write_text("/assets/vendor/gradle-plugin/build.gradle", "// gradle")?
+        std.sys.Fs.make_dir_all("/proj/platforms/android")?
+        std.sys.Fs.make_dir_all("/proj/node_modules/@acme/kt-plug/platforms/android/kotlin")?
+        std.sys.write_text("/proj/node_modules/@acme/kt-plug/package.json", "{\"name\":\"@acme/kt-plug\"}")?
+        std.sys.write_text("/proj/node_modules/@acme/kt-plug/platforms/android/kotlin/Helper.kt", "class Helper { val v = 1 }")?
+
+        let plug = ns.core.plugins.PluginPackageInfo {
+            name: "@acme/kt-plug",
+            version: "1.0.0",
+            package_dir: "/proj/node_modules/@acme/kt-plug",
+            is_ns_plugin: true,
+            has_android_native: true,
+        }
+
+        // First stage builds AAR and passes -PtempBuild=true, -PappPath, -PappResourcesPath
+        let (_n1, aar1) = stage_plugin_aar_in_project(plug, "/proj", "/proj/platforms/android", "", true)?
+        assert aar1.is_some()
+        assert builds.with_mutex { b => b.len() } == 1
+
+        // Second stage with unchanged sources reuses cached AAR (zero rebuilds)
+        let (_n2, aar2) = stage_plugin_aar_in_project(plug, "/proj", "/proj/platforms/android", "", true)?
+        assert aar2.is_some()
+        assert builds.with_mutex { b => b.len() } == 1
+
+        // Mutating Kotlin source invalidates cached AAR and triggers rebuild
+        std.sys.write_text("/proj/node_modules/@acme/kt-plug/platforms/android/kotlin/Helper.kt", "class Helper { val v = 2 }")?
+        let (_n3, aar3) = stage_plugin_aar_in_project(plug, "/proj", "/proj/platforms/android", "", true)?
+        assert aar3.is_some()
+        let recorded = builds.with_mutex { b => b.clone() }
+        assert recorded.len() == 2
+        assert recorded[0].contains("-PtempBuild=true")
+        assert recorded[0].contains("-PappPath=/proj/app")
+        assert recorded[0].contains("-PappResourcesPath=/proj/App_Resources")
     }
 }
 

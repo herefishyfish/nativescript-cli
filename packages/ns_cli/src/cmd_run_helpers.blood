@@ -1,0 +1,453 @@
+namespace ns.cli.cmd_build_run
+
+pub fn platform_from_suffix(command_id: str) -> ns.core.model.PlatformKind {
+    if command_id.ends_with("|android") { return .Android }
+    if command_id.ends_with("|ios") { return .Ios }
+    if command_id.ends_with("|vision") || command_id.ends_with("|visionos") { return .VisionOs }
+    if command_id.ends_with("|tvos") { return .Tvos }
+    .Android
+}
+
+pub fn parse_custom_platform_arg(
+    parsed: ns.core.model.ParsedArgs,
+    usage_msg: str,
+) -> ns.core.model.PlatformKind fails { ns.core.error.CliError } {
+    match parsed.positional(0) {
+        .Some(p) if !p.trim().is_empty() => ns.core.model.PlatformKind.parse(p)
+        _ => fail ns.core.error.usage(usage_msg)
+    }
+}
+
+pub fn make_build_request(
+    project_dir: str,
+    platform: ns.core.model.PlatformKind,
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.BuildRequest fails { ns.core.error.CliError } {
+    let compile_sdk: Option<u32> = match parsed.flag_u64("compile-sdk") {
+        .Some(v) => {
+            if v == 0 || v > 4_294_967_295u64 {
+                fail ns.core.error.usage("Invalid --compile-sdk value: $v (expected 1..4294967295)")
+            }
+            .Some(v.to_u32())
+        }
+        .None => .None
+    }
+    ns.core.ports.BuildRequest {
+        project_dir: project_dir.clone(),
+        platform: platform.clone(),
+        config_override: global.config_name.clone(),
+        release: parsed.flag_bool("release", false),
+        aab: parsed.flag_bool("aab", false),
+        for_device: parsed.flag_bool("for-device", false),
+        for_appstore: parsed.flag_bool("for-appstore", false),
+        clean: parsed.flag_bool("clean", false),
+        copy_to: parsed.flag_str("copy-to"),
+        gradle_flavor: parsed.flag_str("gradle-flavor"),
+        gradle_path: parsed.flag_str("gradle-path"),
+        gradle_args: parsed.flag_str("gradle-args"),
+        compile_sdk,
+        key_store_path: parsed.flag_str("key-store-path"),
+        key_store_password: parsed.flag_str("key-store-password"),
+        key_store_alias: parsed.flag_str("key-store-alias"),
+        key_store_alias_password: parsed.flag_str("key-store-alias-password"),
+        provision: parsed.flag_str("provision"),
+        team_id: parsed.flag_str("team-id"),
+        env_vars: parsed.env_vars.clone(),
+    }
+}
+
+priv fn normalize_device_key(s: str) -> str {
+    std.text.ascii_lower_str(s.trim()).replace("_", " ")
+}
+
+priv fn device_matches_target(d: ns.core.ports.DeviceInfo, target: str) -> bool {
+    let t_exact = target.trim()
+    if t_exact.is_empty() {
+        return false
+    }
+    if d.id == t_exact || d.name == t_exact {
+        return true
+    }
+    let t_norm = normalize_device_key(t_exact)
+    normalize_device_key(d.id) == t_norm || normalize_device_key(d.name) == t_norm
+}
+
+priv fn is_device_ready(d: ns.core.ports.DeviceInfo) -> bool {
+    d.state is .Connected || d.state is .EmulatorRunning
+}
+
+priv fn supports_emulator_autostart(platform: ns.core.model.PlatformKind) -> bool {
+    match platform {
+        .Android | .Ios | .VisionOs | .Tvos => true
+        .Custom(_) => false
+    }
+}
+
+/// Resolves the target device for `run`, `deploy`, and `debug`, honoring `--device`, `--avd`,
+/// `--for-device`, and `--emulator`/`--simulator`, filtering out offline/unauthorized devices,
+/// and automatically booting an emulator/simulator when needed.
+pub fn pick_or_start_device(
+    platform: ns.core.model.PlatformKind,
+    parsed: ns.core.model.ParsedArgs,
+) -> ns.core.ports.DeviceInfo needs {
+    ns.core.ports.DeviceBridge,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let for_device = parsed.flag_bool("for-device", false)
+    let want_emu_flag = parsed.flag_bool("emulator", false) || parsed.flag_bool("simulator", false)
+    let avd_flag: Option<str> = match parsed.flag_str("avd") {
+        .Some(a) if !a.trim().is_empty() => .Some(a.trim())
+        _ => .None
+    }
+    let dev_flag: Option<str> = match parsed.flag_str("device") {
+        .Some(d) if !d.trim().is_empty() => .Some(d.trim())
+        _ => .None
+    }
+    let want_emulator = want_emu_flag || avd_flag.is_some()
+
+    if for_device && want_emulator {
+        fail ns.core.error.usage("Cannot combine --for-device with --emulator/--simulator or --avd.")
+    }
+
+    let explicit_target: Option<str> = match dev_flag {
+        .Some(d) => .Some(d)
+        .None => avd_flag
+    }
+
+    if explicit_target is .Some(target) {
+        let all_devs = ns.core.ports.DeviceBridge.list_devices(.Some(platform.clone()), true)?
+        for d in all_devs {
+            if is_device_ready(d) && device_matches_target(d, target) {
+                if for_device && d.is_emulator {
+                    fail ns.core.error.usage("Target '$target' is an emulator/simulator, which conflicts with --for-device.")
+                }
+                return d.clone()
+            }
+        }
+        for d in all_devs {
+            if d.state is .EmulatorAvailable && device_matches_target(d, target) {
+                if for_device {
+                    fail ns.core.error.usage("Target '$target' is an emulator/simulator, which conflicts with --for-device.")
+                }
+                ns.core.progress.ProgressSink.emit(.LogLine {
+                    source: "device",
+                    level: .Info,
+                    text: "Starting ${platform.canonical_name()} emulator '${d.id}'...",
+                })
+                return ns.core.ports.DeviceBridge.start_emulator(platform, .Some(d.id.clone()))?
+            }
+        }
+        if want_emulator && !for_device && supports_emulator_autostart(platform) {
+            ns.core.progress.ProgressSink.emit(.LogLine {
+                source: "device",
+                level: .Info,
+                text: "Starting ${platform.canonical_name()} emulator '$target'...",
+            })
+            return ns.core.ports.DeviceBridge.start_emulator(platform, .Some(target.clone()))?
+        }
+        return ns.core.ports.DeviceInfo {
+            id: target.clone(),
+            name: target,
+            platform: platform.clone(),
+            os_version: "",
+            is_emulator: want_emulator,
+            state: .Connected,
+        }
+    }
+
+    let devs = ns.core.ports.DeviceBridge.list_devices(.Some(platform.clone()), false)?
+    if for_device {
+        for d in devs {
+            if is_device_ready(d) && !d.is_emulator {
+                return d.clone()
+            }
+        }
+        fail ns.core.error.CliError.new(
+            .DeviceNotFound,
+            "NS_NO_DEVICE",
+            "No connected physical ${platform.canonical_name()} device found (--for-device).",
+        ).with_hint("Connect a physical device via USB/wireless debugging, or omit --for-device to use an emulator.")
+    }
+
+    if want_emulator {
+        for d in devs {
+            if is_device_ready(d) && d.is_emulator {
+                return d.clone()
+            }
+        }
+        if supports_emulator_autostart(platform) {
+            ns.core.progress.ProgressSink.emit(.LogLine {
+                source: "device",
+                level: .Info,
+                text: "No running ${platform.canonical_name()} emulator found; starting one...",
+            })
+            return ns.core.ports.DeviceBridge.start_emulator(platform, .None)?
+        }
+        fail ns.core.error.CliError.new(
+            .DeviceNotFound,
+            "NS_NO_DEVICE",
+            "No running ${platform.canonical_name()} emulator found.",
+        ).with_hint("Start an emulator or pass --device <id>.")
+    }
+
+    for d in devs {
+        if is_device_ready(d) {
+            return d.clone()
+        }
+    }
+
+    if supports_emulator_autostart(platform) {
+        ns.core.progress.ProgressSink.emit(.LogLine {
+            source: "device",
+            level: .Info,
+            text: "No connected ${platform.canonical_name()} device or running emulator found; starting emulator...",
+        })
+        return ns.core.ports.DeviceBridge.start_emulator(platform, .None)?
+    }
+
+    fail ns.core.error.CliError.new(
+        .DeviceNotFound,
+        "NS_NO_DEVICE",
+        "No connected ${platform.canonical_name()} device or running emulator found.",
+    ).with_hint("Connect a device, start an emulator, or pass --device <id>.")
+}
+
+@derive(Copy, Eq, Show)
+pub enum WatchDefaults {
+    RunDefault
+    OneShot
+}
+
+@derive(Copy, Eq, Show)
+pub struct WatchFlags {
+    pub release: bool = false
+    pub just_launch: bool = false
+    pub hmr: bool = false
+    pub watch: bool = false
+}
+
+/// Resolves `--watch` / `--no-watch` / `--hmr` / `--no-hmr` / `--release` / `--justlaunch` / `--debug-brk`
+/// with last-flag-wins precedence (`--watch --no-watch` disables watch; `--no-watch --watch` enables watch).
+pub fn resolve_watch_flags_for(
+    parsed: ns.core.model.ParsedArgs,
+    defaults: WatchDefaults,
+) -> WatchFlags {
+    let default_watch = defaults is .RunDefault
+    let default_hmr = defaults is .RunDefault
+    let release = parsed.flag_bool("release", false)
+    let just_launch = parsed.flag_bool("justlaunch", false)
+    let debug_brk = parsed.flag_bool("debug-brk", false)
+
+    let explicit_watch: Option<bool> = .None
+    let explicit_hmr: Option<bool> = .None
+    for tok in parsed.raw_args {
+        if tok == "--" {
+            break
+        }
+        if !tok.starts_with("--") || tok.len() <= 2 {
+            continue
+        }
+        let body_view: view str = tok[2..]
+        let (raw_key, inline_val) = ns.core.split_eq(body_view.to_owned())
+        let kebab = ns.core.command.to_kebab_flag(raw_key)
+        if kebab == "watch" {
+            let single = ns.core.command.parse_command_args([tok.clone()])
+            explicit_watch = .Some(single.flag_bool("watch", true))
+        } else if kebab == "no-watch" {
+            let v = match inline_val {
+                .Some(_) => !ns.core.command.parse_command_args([tok.clone()]).flag_bool("no-watch", true)
+                .None => false
+            }
+            explicit_watch = .Some(v)
+        } else if kebab == "hmr" {
+            let single = ns.core.command.parse_command_args([tok.clone()])
+            explicit_hmr = .Some(single.flag_bool("hmr", true))
+        } else if kebab == "no-hmr" {
+            let v = match inline_val {
+                .Some(_) => !ns.core.command.parse_command_args([tok.clone()]).flag_bool("no-hmr", true)
+                .None => false
+            }
+            explicit_hmr = .Some(v)
+        }
+    }
+
+    if explicit_watch.is_none() {
+        if parsed.bool_flags.contains("watch") || parsed.flags.contains("watch") {
+            explicit_watch = .Some(parsed.flag_bool("watch", default_watch))
+        } else if parsed.bool_flags.contains("no-watch") || parsed.flags.contains("no-watch") {
+            explicit_watch = .Some(!parsed.flag_bool("no-watch", false))
+        }
+    }
+    if explicit_hmr.is_none() {
+        if parsed.bool_flags.contains("hmr") || parsed.flags.contains("hmr") {
+            explicit_hmr = .Some(parsed.flag_bool("hmr", default_hmr))
+        } else if parsed.bool_flags.contains("no-hmr") || parsed.flags.contains("no-hmr") {
+            explicit_hmr = .Some(!parsed.flag_bool("no-hmr", false))
+        }
+    }
+
+    let watch = match explicit_watch {
+        .Some(v) => v && !just_launch && !release
+        .None => (default_watch || explicit_hmr == .Some(true)) && !just_launch && !release
+    }
+    let hmr_req = match explicit_hmr {
+        .Some(v) => v
+        .None => default_hmr
+    }
+    let hmr = watch && hmr_req && !release && !just_launch && !debug_brk
+
+    WatchFlags { release, just_launch, hmr, watch }
+}
+
+/// Resolves watch/HMR flags using legacy `ns run` defaults (`watch = true`, `hmr = true`,
+/// disabled by `--no-watch`, `--no-hmr`, `--justlaunch`, or `--release`).
+pub fn resolve_watch_flags(parsed: ns.core.model.ParsedArgs) -> WatchFlags {
+    resolve_watch_flags_for(parsed, .RunDefault)
+}
+
+priv fn parse_port_u16(raw: str, source_label: str) -> u16 fails { ns.core.error.CliError } {
+    let trimmed = raw.trim()
+    let parsed_u64 = try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } => fail ns.core.error.usage("Invalid $source_label value: '$raw' (expected 1..65535)")
+        std.Overflow { .. } => fail ns.core.error.usage("Invalid $source_label value: '$raw' (expected 1..65535)")
+    }
+    if parsed_u64 == 0 || parsed_u64 > 65535u64 {
+        fail ns.core.error.usage("Invalid $source_label value: '$raw' (expected 1..65535)")
+    }
+    parsed_u64.to_u16()
+}
+
+pub fn resolve_livesync_port(parsed: ns.core.model.ParsedArgs) -> u16 needs { std.sys.Env } fails { ns.core.error.CliError } {
+    if parsed.env_vars.get_view("livesyncPort") is .Some(raw) {
+        let s = raw.to_owned()
+        if !s.trim().is_empty() {
+            return parse_port_u16(s, "--env.livesyncPort")?
+        }
+    }
+    if ns.fs.env_var_ci("NS_LIVESYNC_PORT") is .Some(raw) {
+        if !raw.trim().is_empty() {
+            return parse_port_u16(raw, "NS_LIVESYNC_PORT")?
+        }
+    }
+    18181u16
+}
+
+priv fn resolve_pm_override(parsed: ns.core.model.ParsedArgs) -> Option<ns.core.model.PackageManagerKind> {
+    if parsed.flag_str("package-manager") is .Some(raw) {
+        return ns.core.model.PackageManagerKind.parse(raw)
+    }
+    .None
+}
+
+priv fn is_dep_installed(project_dir: str, pkg_name: str) -> bool needs { std.sys.Fs } {
+    let cur = project_dir.clone()
+    let depth: u64 = 0
+    while depth < 16 {
+        let pkg_dir = ns.fs.join_path3(cur, "node_modules", pkg_name)
+        if ns.fs.is_file(ns.fs.join_path(pkg_dir, "package.json")) || ns.fs.is_dir(pkg_dir) {
+            return true
+        }
+        match ns.fs.parent_dir(cur) {
+            .Some(next) if next != cur => {
+                cur = next
+                depth += 1
+            }
+            _ => break
+        }
+    }
+    false
+}
+
+priv fn collect_pkg_dep_names(pkg_val: std.json.Value, section: str, mut out: Vec<str>) {
+    if pkg_val.get_view(section) is .Some(sec_v) {
+        match sec_v.to_owned() {
+            .Object { keys, .. } => {
+                for i in 0..keys.len() {
+                    let k = std.buf.get(keys, i)
+                    if !k.is_empty() {
+                        out.push(k.clone())
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Checks `package.json` `dependencies` and `devDependencies` against `node_modules`
+/// (walking ancestor directories for hoisted workspaces) and returns any missing package names.
+pub fn find_missing_dependencies(project_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let pkg_path = ns.fs.join_path(project_dir, "package.json")
+    if !ns.fs.is_file(pkg_path) {
+        return []
+    }
+    let .Some(pkg_val) = (try ns.fs.read_json_value(pkg_path)).ok() else {
+        return []
+    }
+    let all_deps: Vec<str> = []
+    collect_pkg_dep_names(pkg_val, "dependencies", mut all_deps)
+    collect_pkg_dep_names(pkg_val, "devDependencies", mut all_deps)
+
+    let missing: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for dep in all_deps {
+        if seen.contains(dep) {
+            continue
+        }
+        let _ = seen.insert(dep.clone())
+        if !is_dep_installed(project_dir, dep) {
+            missing.push(dep.clone())
+        }
+    }
+    missing
+}
+
+pub fn ensure_project_dependencies(
+    project_dir: str,
+    parsed: ns.core.model.ParsedArgs,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    ns.core.progress.ProgressSink,
+    ns.core.ports.PackageManager,
+    ns.core.ports.HookRunner,
+} fails { ns.core.error.CliError } {
+    if parsed.flag_bool("disable-npm-install", false) {
+        return
+    }
+    let force = parsed.flag_bool("force", false)
+    let missing = find_missing_dependencies(project_dir)
+    if !force && missing.is_empty() {
+        return
+    }
+
+    let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), resolve_pm_override(parsed))?
+    let start_ms = ns.fs.now_ms()
+    let detail = if !missing.is_empty() {
+        "Installing ${missing.len()} missing package(s) via ${pm.canonical_name()}"
+    } else {
+        "Installing dependencies (--force) via ${pm.canonical_name()}"
+    }
+    ns.core.progress.ProgressSink.emit(.StageStart { stage: "install-deps", detail })
+    if !missing.is_empty() && missing.len() <= 6 {
+        let joined = std.text.join(missing, ", ")
+        ns.core.progress.ProgressSink.emit(.LogLine {
+            source: "deps",
+            level: .Info,
+            text: "Missing packages: $joined",
+        })
+    }
+    let opts = ns.core.ports.InstallOptions {
+        ignore_scripts: parsed.flag_bool("ignore-scripts", false),
+    }
+    ns.core.ports.PackageManager.install_all(project_dir, pm, opts)?
+    ns.core.ports.HookRunner.install_plugin_hooks(project_dir)?
+    ns.core.progress.ProgressSink.emit(.StageDone {
+        stage: "install-deps",
+        elapsed_ms: ns.fs.now_ms() - start_ms,
+        ok: true,
+    })
+}

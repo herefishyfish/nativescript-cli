@@ -357,3 +357,296 @@ test "ns hooks add patches nativescript.config and ns hooks list reports plugin 
         assert dup_res.is_err()
     }
 }
+
+priv struct DeviceCmdTestState {
+    pub devices: Vec<ns.core.ports.DeviceInfo> = []
+    pub events: Vec<str> = []
+}
+
+priv layer StubDeviceBridgeCmd(
+    state: view std.sync.Shared<std.sync.Mutex<DeviceCmdTestState>>,
+): ns.core.ports.DeviceBridge {
+    fn list_devices(
+        platform_filter: Option<ns.core.model.PlatformKind>,
+        include_available_emulators: bool,
+    ) -> Vec<ns.core.ports.DeviceInfo> fails { ns.core.error.CliError } {
+        let out: Vec<ns.core.ports.DeviceInfo> = []
+        state.with_mutex { s =>
+            for d in s.devices {
+                let plat_ok = match platform_filter {
+                    .None => true
+                    .Some(pf) => d.platform == pf
+                }
+                if !plat_ok {
+                    continue
+                }
+                if !include_available_emulators && d.state is .EmulatorAvailable {
+                    continue
+                }
+                out.push(d.clone())
+            }
+        }
+        out
+    }
+    fn start_emulator(platform: ns.core.model.PlatformKind, name: Option<str>) -> ns.core.ports.DeviceInfo fails { ns.core.error.CliError } {
+        let label = match name {
+            .Some(n) => n.clone()
+            .None => "default"
+        }
+        state.with_mutex { mut s => s.events.push("start_emulator:${platform.canonical_name()}:$label") }
+        ns.core.ports.DeviceInfo {
+            id: "emulator-5554",
+            name: label,
+            platform: platform.clone(),
+            os_version: "15",
+            is_emulator: true,
+            state: .EmulatorRunning,
+        }
+    }
+    fn install_app(device_id: str, platform: ns.core.model.PlatformKind, _artifact: str) fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("install:$device_id:${platform.canonical_name()}") }
+    }
+    fn run_app(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, _jl: bool) fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("run:$device_id:${platform.canonical_name()}:$app_id") }
+    }
+    fn stop_app(_d: str, _p: ns.core.model.PlatformKind, _a: str) fails { ns.core.error.CliError } {}
+    fn uninstall_app(_d: str, _p: ns.core.model.PlatformKind, _a: str) fails { ns.core.error.CliError } {}
+    fn list_applications(_d: str, _p: ns.core.model.PlatformKind) -> Vec<str> fails { ns.core.error.CliError } { [] }
+    fn list_files(_d: str, _p: ns.core.model.PlatformKind, _a: str, _r: str) -> Vec<str> fails { ns.core.error.CliError } { [] }
+    fn get_file(_d: str, _p: ns.core.model.PlatformKind, _a: str, _r: str, _l: str) fails { ns.core.error.CliError } {}
+    fn put_file(_d: str, _p: ns.core.model.PlatformKind, _a: str, _l: str, _r: str) fails { ns.core.error.CliError } {}
+    fn stream_logs(device_id: str, platform: ns.core.model.PlatformKind, app_id: Option<str>) fails { ns.core.error.CliError } {
+        let app_label = app_id ?? "*"
+        state.with_mutex { mut s => s.events.push("log:$device_id:${platform.canonical_name()}:$app_label") }
+    }
+    fn start_debug(_d: str, _p: ns.core.model.PlatformKind, _a: str, _port: u16, _b: bool, _i: bool) -> str fails { ns.core.error.CliError } {
+        "ws://localhost:40000"
+    }
+}
+
+test "cmd_devices skips offline devices and parses platform positional in device log and run" {
+    let dev_state = std.sync.Shared.new_mutex(DeviceCmdTestState {
+        devices: [
+            ns.core.ports.DeviceInfo {
+                id: "offline-1",
+                name: "Offline Phone",
+                platform: .Android,
+                os_version: "14",
+                is_emulator: false,
+                state: .Offline,
+            },
+            ns.core.ports.DeviceInfo {
+                id: "192.168.1.50:5555",
+                name: "Pixel_7",
+                platform: .Android,
+                os_version: "15",
+                is_emulator: false,
+                state: .Connected,
+            },
+        ],
+    })
+    defer std.sync.Shared.release_mutex(move dev_state)
+
+    let fake = std.sync.Shared.new_mutex(ns.cli.tests.make_test_fake())
+    defer ns.cli.tests.release_fake(move fake)
+    let wf = std.sync.Shared.new_mutex(WorkflowTestState {})
+    defer std.sync.Shared.release_mutex(move wf)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Random.Live,
+        CapturingProgress(wf),
+        ns.infra.process.ProcessRunnerFake(fake),
+        ns.infra.settings.SettingsStoreLive(.Some("/prof-dev")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+        RecordingHooksWf(wf),
+        ns.infra.extensions.ExtensionHostLive,
+        ns.infra.scanner.ProjectScannerLive,
+        RecordingBundlerWf(wf),
+        RecordingPlatformWf(wf),
+        StubDeviceBridgeCmd(dev_state),
+        ns.platforms.doctor.DoctorService.Live,
+        ns.platforms.scaffold.ScaffoldService.Live,
+        ns.platforms.appstore.AppStoreService.Live,
+        ns.cli.dispatch.CommandExecutor.Live,
+    } {
+        let g = ns.core.model.GlobalOptions { profile_dir: .Some("/prof-dev") }
+
+        // `ns device log android` treats `android` as platform hint (NOT app_id) and skips offline-1!
+        let log1 = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "device|log",
+            args: ["android"],
+            global: g.clone(),
+        })?
+        assert log1.exit_code == 0
+
+        // `ns device log android org.nativescript.demo` passes both platform hint and app_id
+        let log2 = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "device|log",
+            args: ["android", "org.nativescript.demo"],
+            global: g.clone(),
+        })?
+        assert log2.exit_code == 0
+
+        // `ns device run org.nativescript.demo android` honors 2nd positional platform hint
+        let run1 = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "device|run",
+            args: ["org.nativescript.demo", "android"],
+            global: g,
+        })?
+        assert run1.exit_code == 0
+    }
+
+    let evs = dev_state.with_mutex { s => s.events.clone() }
+    assert evs == [
+        "log:192.168.1.50:5555:android:*",
+        "log:192.168.1.50:5555:android:org.nativescript.demo",
+        "run:192.168.1.50:5555:android:org.nativescript.demo",
+    ]
+}
+
+test "pick_or_start_device auto-starts emulator for run, deploy, and debug and honors --emulator, --device <avd>, and --for-device" {
+    let dev_state = std.sync.Shared.new_mutex(DeviceCmdTestState {
+        devices: [
+            ns.core.ports.DeviceInfo {
+                id: "offline-0",
+                name: "Offline",
+                platform: .Android,
+                os_version: "14",
+                is_emulator: false,
+                state: .Offline,
+            },
+            ns.core.ports.DeviceInfo {
+                id: "Medium_Phone_API_36.1",
+                name: "Medium Phone API 36.1",
+                platform: .Android,
+                os_version: "36.1",
+                is_emulator: true,
+                state: .EmulatorAvailable,
+            },
+        ],
+    })
+    defer std.sync.Shared.release_mutex(move dev_state)
+
+    let fake = std.sync.Shared.new_mutex(ns.cli.tests.make_test_fake())
+    defer ns.cli.tests.release_fake(move fake)
+    let wf = std.sync.Shared.new_mutex(WorkflowTestState {})
+    defer std.sync.Shared.release_mutex(move wf)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Random.Live,
+        CapturingProgress(wf),
+        ns.infra.process.ProcessRunnerFake(fake),
+        ns.infra.settings.SettingsStoreLive(.Some("/prof-auto")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+        RecordingHooksWf(wf),
+        ns.infra.extensions.ExtensionHostLive,
+        ns.infra.scanner.ProjectScannerLive,
+        RecordingBundlerWf(wf),
+        RecordingPlatformWf(wf),
+        StubDeviceBridgeCmd(dev_state),
+        ns.platforms.doctor.DoctorService.Live,
+        ns.platforms.scaffold.ScaffoldService.Live,
+        ns.platforms.appstore.AppStoreService.Live,
+        ns.cli.dispatch.CommandExecutor.Live,
+    } {
+        std.sys.Fs.make_dir_all("/auto/platforms/android")?
+        std.sys.Fs.make_dir_all("/auto/node_modules/@nativescript/core")?
+        std.sys.write_text("/auto/package.json", "{\"name\":\"auto\",\"dependencies\":{\"@nativescript/core\":\"9.0.0\"}}")?
+        std.sys.write_text("/auto/nativescript.config.ts", "export default { id: 'org.auto.app' };\n")?
+
+        let g = ns.core.model.GlobalOptions { project_path: .Some("/auto"), profile_dir: .Some("/prof-auto") }
+
+        // 1. No connected/running device (only offline + available AVD): run, deploy, and debug all auto-start default emulator
+        let r1 = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "run|android",
+            args: ["--justlaunch"],
+            global: g.clone(),
+        })?
+        assert r1.exit_code == 0
+        assert r1.summary.contains("emulator-5554")
+
+        let d1 = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "deploy",
+            args: ["android"],
+            global: g.clone(),
+        })?
+        assert d1.exit_code == 0
+        assert d1.summary.contains("emulator-5554")
+
+        let dbg1 = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "debug|android",
+            args: ["--start"],
+            global: g.clone(),
+        })?
+        assert dbg1.exit_code == 0
+        assert (dbg1.data_json ?? "").contains("emulator-5554")
+
+        // 2. --for-device NEVER auto-starts an emulator when no physical device is connected
+        let fd_err = try ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "run|android",
+            args: ["--for-device", "--justlaunch"],
+            global: g.clone(),
+        })
+        assert fd_err.is_err()
+
+        // 3. --for-device + --emulator is rejected as usage error
+        let conflict = try ns.cli.cmd_build_run.pick_or_start_device(
+            .Android,
+            ns.core.command.parse_command_args(["--for-device", "--emulator"]),
+        )
+        assert conflict.is_err()
+
+        // 4. Add a connected physical device (like wireless Pixel 7):
+        //    - default picks physical device without starting emulator
+        //    - `--emulator` still auto-starts an emulator instead of picking the physical device
+        //    - `--device Medium_Phone_API_36.1` boots that specific AVD
+        //    - `--device "Medium Phone API 36.1"` also matches by display name and boots it
+        dev_state.with_mutex { mut s =>
+            s.events.clear()
+            s.devices.push(ns.core.ports.DeviceInfo {
+                id: "192.168.114.247:39245",
+                name: "Pixel_7",
+                platform: .Android,
+                os_version: "15",
+                is_emulator: false,
+                state: .Connected,
+            })
+        }
+
+        let phys = ns.cli.cmd_build_run.pick_or_start_device(.Android, ns.core.command.parse_command_args([]))?
+        assert phys.id == "192.168.114.247:39245"
+
+        let emu = ns.cli.cmd_build_run.pick_or_start_device(.Android, ns.core.command.parse_command_args(["--emulator"]))?
+        assert emu.id == "emulator-5554"
+
+        let avd1 = ns.cli.cmd_build_run.pick_or_start_device(.Android, ns.core.command.parse_command_args(["--device", "Medium_Phone_API_36.1"]))?
+        assert avd1.id == "emulator-5554"
+
+        let avd2 = ns.cli.cmd_build_run.pick_or_start_device(.Android, ns.core.command.parse_command_args(["--device", "Medium Phone API 36.1"]))?
+        assert avd2.id == "emulator-5554"
+
+        let avd_conflict = try ns.cli.cmd_build_run.pick_or_start_device(.Android, ns.core.command.parse_command_args(["--device", "Medium_Phone_API_36.1", "--for-device"]))
+        assert avd_conflict.is_err()
+    }
+
+    let evs2 = dev_state.with_mutex { s => s.events.clone() }
+    assert evs2 == [
+        "start_emulator:android:default",
+        "start_emulator:android:Medium_Phone_API_36.1",
+        "start_emulator:android:Medium_Phone_API_36.1",
+    ]
+}

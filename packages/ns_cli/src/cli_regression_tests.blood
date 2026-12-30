@@ -368,8 +368,8 @@ test "cli_debug_android_launches_app_unless_start_and_dispatches_custom_build_an
             _ => assert false
         }
 
-        // 4. End-to-end `ns run windows --device win-dev` via router -> find_spec_by_id -> cmd_build_run.
-        match ns.core.command.route_args(reg, ["run", "windows", "--device", "win-dev"], ctx) {
+        // 4. End-to-end `ns run windows --device win-dev --no-watch` via router -> find_spec_by_id -> cmd_build_run.
+        match ns.core.command.route_args(reg, ["run", "windows", "--device", "win-dev", "--no-watch"], ctx) {
             .Matched { command_id, remaining_args } => {
                 let r_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
                     command_id,
@@ -452,35 +452,42 @@ test "cli_debug_android_launches_app_unless_start_and_dispatches_custom_build_an
 }
 
 test "cli_watch_flag_precedence_and_unified_watch_hmr_loop" {
-    // 1. Pure last-flag-wins precedence checks on resolve_watch_flags
-    let wf_off = ns.cli.cmd_build_run.resolve_watch_flags(ns.core.command.parse_command_args(["--watch", "--no-watch"]))
-    assert !wf_off.watch
-    assert !wf_off.hmr
+    // 1. Legacy `ns run` defaults (watch=true, hmr=true) and last-flag-wins precedence
+    let wf_default = ns.cli.cmd_build_run.resolve_watch_flags(ns.core.command.parse_command_args([]))
+    assert wf_default.watch && wf_default.hmr
 
-    let wf_on = ns.cli.cmd_build_run.resolve_watch_flags(ns.core.command.parse_command_args(["--no-watch", "--watch"]))
-    assert wf_on.watch
-    assert !wf_on.hmr
+    let wf_build_default = ns.cli.cmd_build_run.resolve_watch_flags_for(ns.core.command.parse_command_args([]), .OneShot)
+    assert !wf_build_default.watch && !wf_build_default.hmr
+
+    let wf_no_hmr = ns.cli.cmd_build_run.resolve_watch_flags(ns.core.command.parse_command_args(["--no-hmr"]))
+    assert wf_no_hmr.watch && !wf_no_hmr.hmr
+
+    let wf_hmr_toggle = ns.cli.cmd_build_run.resolve_watch_flags(ns.core.command.parse_command_args(["--no-hmr", "--hmr"]))
+    assert wf_hmr_toggle.watch && wf_hmr_toggle.hmr
+
+    let wf_off = ns.cli.cmd_build_run.resolve_watch_flags(ns.core.command.parse_command_args(["--watch", "--no-watch"]))
+    assert !wf_off.watch && !wf_off.hmr
+
+    let wf_on = ns.cli.cmd_build_run.resolve_watch_flags(ns.core.command.parse_command_args(["--no-watch", "--watch", "--no-hmr"]))
+    assert wf_on.watch && !wf_on.hmr
 
     let wf_eq_on = ns.cli.cmd_build_run.resolve_watch_flags(ns.core.command.parse_command_args(["--watch=false", "--watch=true"]))
-    assert wf_eq_on.watch
+    assert wf_eq_on.watch && wf_eq_on.hmr
 
     let wf_eq_off = ns.cli.cmd_build_run.resolve_watch_flags(ns.core.command.parse_command_args(["--watch=true", "--watch=false"]))
-    assert !wf_eq_off.watch
+    assert !wf_eq_off.watch && !wf_eq_off.hmr
 
     let wf_hmr_off = ns.cli.cmd_build_run.resolve_watch_flags(ns.core.command.parse_command_args(["--hmr", "--no-watch"]))
-    assert !wf_hmr_off.watch
-    assert !wf_hmr_off.hmr
-
-    let wf_hmr_on = ns.cli.cmd_build_run.resolve_watch_flags(ns.core.command.parse_command_args(["--no-watch", "--watch", "--hmr"]))
-    assert wf_hmr_on.watch
-    assert wf_hmr_on.hmr
+    assert !wf_hmr_off.watch && !wf_hmr_off.hmr
 
     let wf_pass = ns.cli.cmd_build_run.resolve_watch_flags(ns.core.command.parse_command_args(["--no-watch", "--", "--watch"]))
     assert !wf_pass.watch
 
     let wf_rel = ns.cli.cmd_build_run.resolve_watch_flags(ns.core.command.parse_command_args(["--watch", "--hmr", "--release"]))
-    assert !wf_rel.watch
-    assert !wf_rel.hmr
+    assert !wf_rel.watch && !wf_rel.hmr
+
+    let wf_jl = ns.cli.cmd_build_run.resolve_watch_flags(ns.core.command.parse_command_args(["--justlaunch"]))
+    assert !wf_jl.watch && !wf_jl.hmr && wf_jl.just_launch
 
     // 2. End-to-end: unified Bundler.start_watch_session only (no LiveSyncEngine.watch_and_sync or sync_once)
     let fake = std.sync.Shared.new(std.sync.Mutex.new(make_test_fake()))
@@ -520,10 +527,10 @@ test "cli_watch_flag_precedence_and_unified_watch_hmr_loop" {
             output_mode: .Human,
         }
 
-        // Plain --watch invokes ONLY Bundler.start_watch_session with poll_ms / settle_ms / max_cycles
+        // --no-hmr keeps watch ON with hmr=false and honors poll_ms / settle_ms / max_cycles
         let w_plain = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
             command_id: "run|android",
-            args: ["--watch", "--watch-cycles", "3", "--poll-ms", "125", "--settle-ms", "75"],
+            args: ["--no-hmr", "--watch-cycles", "3", "--poll-ms", "125", "--settle-ms", "75"],
             global: g.clone(),
         })?
         assert w_plain.exit_code == 0
@@ -532,10 +539,10 @@ test "cli_watch_flag_precedence_and_unified_watch_hmr_loop" {
         assert (w_plain.data_json ?? "").contains("\"cycles\":3")
         assert (w_plain.data_json ?? "").contains("\"hmrOrigin\":null")
 
-        // --watch --hmr invokes ONLY Bundler.start_watch_session with hmr=true
+        // Bare `ns run android` (no --watch/--hmr flags) defaults to watch=true AND hmr=true!
         let w_hmr = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
             command_id: "run|android",
-            args: ["--watch", "--hmr", "--watch-cycles", "2"],
+            args: ["--watch-cycles", "2"],
             global: g.clone(),
         })?
         assert w_hmr.exit_code == 0
@@ -551,21 +558,28 @@ test "cli_watch_flag_precedence_and_unified_watch_hmr_loop" {
         })?
         assert (w_off.data_json ?? "").contains("\"watch\":false")
 
-        // --no-watch --watch enables watch (last flag wins)
+        // --no-watch --watch --no-hmr re-enables watch (last flag wins)
         let w_re_on = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
             command_id: "run|android",
-            args: ["--no-watch", "--watch", "--watch-cycles", "1"],
+            args: ["--no-watch", "--watch", "--no-hmr", "--watch-cycles", "1"],
             global: g.clone(),
         })?
         assert (w_re_on.data_json ?? "").contains("\"watch\":true")
 
-        // --watch --justlaunch stays one-shot
+        // --justlaunch and --release stay one-shot (watch=false)
         let jl_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
             command_id: "run|android",
-            args: ["--watch", "--justlaunch"],
-            global: g,
+            args: ["--justlaunch"],
+            global: g.clone(),
         })?
         assert (jl_out.data_json ?? "").contains("\"watch\":false")
+
+        let rel_out = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "run|android",
+            args: ["--release"],
+            global: g,
+        })?
+        assert (rel_out.data_json ?? "").contains("\"watch\":false")
     }
 
     let events = flow.with_mutex { mut s => s.events.clone() }

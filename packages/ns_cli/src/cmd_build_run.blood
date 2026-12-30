@@ -1,277 +1,5 @@
 namespace ns.cli.cmd_build_run
 
-priv fn platform_from_suffix(command_id: str) -> ns.core.model.PlatformKind {
-    if command_id.ends_with("|android") { return .Android }
-    if command_id.ends_with("|ios") { return .Ios }
-    if command_id.ends_with("|vision") || command_id.ends_with("|visionos") { return .VisionOs }
-    if command_id.ends_with("|tvos") { return .Tvos }
-    .Android
-}
-
-priv fn make_build_request(
-    project_dir: str,
-    platform: ns.core.model.PlatformKind,
-    parsed: ns.core.model.ParsedArgs,
-    global: ns.core.model.GlobalOptions,
-) -> ns.core.ports.BuildRequest fails { ns.core.error.CliError } {
-    let compile_sdk: Option<u32> = match parsed.flag_u64("compile-sdk") {
-        .Some(v) => {
-            if v == 0 || v > 4_294_967_295u64 {
-                fail ns.core.error.usage("Invalid --compile-sdk value: $v (expected 1..4294967295)")
-            }
-            .Some(v.to_u32())
-        }
-        .None => .None
-    }
-    ns.core.ports.BuildRequest {
-        project_dir: project_dir.clone(),
-        platform: platform.clone(),
-        config_override: global.config_name.clone(),
-        release: parsed.flag_bool("release", false),
-        aab: parsed.flag_bool("aab", false),
-        for_device: parsed.flag_bool("for-device", false),
-        for_appstore: parsed.flag_bool("for-appstore", false),
-        clean: parsed.flag_bool("clean", false),
-        copy_to: parsed.flag_str("copy-to"),
-        gradle_flavor: parsed.flag_str("gradle-flavor"),
-        gradle_path: parsed.flag_str("gradle-path"),
-        gradle_args: parsed.flag_str("gradle-args"),
-        compile_sdk,
-        key_store_path: parsed.flag_str("key-store-path"),
-        key_store_password: parsed.flag_str("key-store-password"),
-        key_store_alias: parsed.flag_str("key-store-alias"),
-        key_store_alias_password: parsed.flag_str("key-store-alias-password"),
-        provision: parsed.flag_str("provision"),
-        team_id: parsed.flag_str("team-id"),
-        env_vars: parsed.env_vars.clone(),
-    }
-}
-
-priv fn pick_device(
-    platform: ns.core.model.PlatformKind,
-    parsed: ns.core.model.ParsedArgs,
-) -> ns.core.ports.DeviceInfo needs { ns.core.ports.DeviceBridge } fails { ns.core.error.CliError } {
-    if parsed.flag_str("device") is .Some(explicit_id) {
-        return ns.core.ports.DeviceInfo {
-            id: explicit_id.clone(),
-            name: explicit_id,
-            platform: platform.clone(),
-            os_version: "",
-            is_emulator: parsed.flag_bool("emulator", false) || parsed.flag_bool("simulator", false),
-            state: .Connected,
-        }
-    }
-    let devs = ns.core.ports.DeviceBridge.list_devices(.Some(platform.clone()), false)?
-    if devs.is_empty() {
-        fail ns.core.error.CliError.new(
-            .DeviceNotFound,
-            "NS_NO_DEVICE",
-            "No connected ${platform.canonical_name()} device or running emulator found.",
-        ).with_hint("Connect a device, start an emulator, or pass --device <id>.")
-    }
-    devs[0].clone()
-}
-
-@derive(Copy, Eq, Show)
-pub struct WatchFlags {
-    pub release: bool = false
-    pub just_launch: bool = false
-    pub hmr: bool = false
-    pub watch: bool = false
-}
-
-/// Resolves `--watch` / `--no-watch` / `--hmr` / `--release` / `--justlaunch` with
-/// last-flag-wins precedence (`--watch --no-watch` disables watch; `--no-watch --watch` enables watch).
-pub fn resolve_watch_flags(parsed: ns.core.model.ParsedArgs) -> WatchFlags {
-    let release = parsed.flag_bool("release", false)
-    let just_launch = parsed.flag_bool("justlaunch", false)
-    let hmr_req = parsed.flag_bool("hmr", false) && !release
-
-    let explicit_watch: Option<bool> = .None
-    for tok in parsed.raw_args {
-        if tok == "--" {
-            break
-        }
-        if !tok.starts_with("--") || tok.len() <= 2 {
-            continue
-        }
-        let body_view: view str = tok[2..]
-        let (raw_key, inline_val) = ns.core.split_eq(body_view.to_owned())
-        let kebab = ns.core.command.to_kebab_flag(raw_key)
-        if kebab == "watch" {
-            let single = ns.core.command.parse_command_args([tok.clone()])
-            explicit_watch = .Some(single.flag_bool("watch", true))
-        } else if kebab == "no-watch" {
-            let v = match inline_val {
-                .Some(_) => !ns.core.command.parse_command_args([tok.clone()]).flag_bool("no-watch", true)
-                .None => false
-            }
-            explicit_watch = .Some(v)
-        }
-    }
-
-    if explicit_watch.is_none() {
-        if parsed.bool_flags.contains("watch") || parsed.flags.contains("watch") {
-            explicit_watch = .Some(parsed.flag_bool("watch", false))
-        } else if parsed.bool_flags.contains("no-watch") || parsed.flags.contains("no-watch") {
-            explicit_watch = .Some(!parsed.flag_bool("no-watch", false))
-        }
-    }
-
-    let watch = match explicit_watch {
-        .Some(v) => v && !just_launch && !release
-        .None => hmr_req && !just_launch && !release
-    }
-
-    WatchFlags { release, just_launch, hmr: hmr_req && watch, watch }
-}
-
-priv fn parse_port_u16(raw: str, source_label: str) -> u16 fails { ns.core.error.CliError } {
-    let trimmed = raw.trim()
-    let parsed_u64 = try {
-        std.num.parse_u64(trimmed)?
-    } catch {
-        std.Malformed { .. } => fail ns.core.error.usage("Invalid $source_label value: '$raw' (expected 1..65535)")
-        std.Overflow { .. } => fail ns.core.error.usage("Invalid $source_label value: '$raw' (expected 1..65535)")
-    }
-    if parsed_u64 == 0 || parsed_u64 > 65535u64 {
-        fail ns.core.error.usage("Invalid $source_label value: '$raw' (expected 1..65535)")
-    }
-    parsed_u64.to_u16()
-}
-
-pub fn resolve_livesync_port(parsed: ns.core.model.ParsedArgs) -> u16 needs { std.sys.Env } fails { ns.core.error.CliError } {
-    if parsed.env_vars.get_view("livesyncPort") is .Some(raw) {
-        let s = raw.to_owned()
-        if !s.trim().is_empty() {
-            return parse_port_u16(s, "--env.livesyncPort")?
-        }
-    }
-    if ns.fs.env_var_ci("NS_LIVESYNC_PORT") is .Some(raw) {
-        if !raw.trim().is_empty() {
-            return parse_port_u16(raw, "NS_LIVESYNC_PORT")?
-        }
-    }
-    18181u16
-}
-
-priv fn resolve_pm_override(parsed: ns.core.model.ParsedArgs) -> Option<ns.core.model.PackageManagerKind> {
-    if parsed.flag_str("package-manager") is .Some(raw) {
-        return ns.core.model.PackageManagerKind.parse(raw)
-    }
-    .None
-}
-
-priv fn is_dep_installed(project_dir: str, pkg_name: str) -> bool needs { std.sys.Fs } {
-    let cur = project_dir.clone()
-    let depth: u64 = 0
-    while depth < 16 {
-        let pkg_dir = ns.fs.join_path3(cur, "node_modules", pkg_name)
-        if ns.fs.is_file(ns.fs.join_path(pkg_dir, "package.json")) || ns.fs.is_dir(pkg_dir) {
-            return true
-        }
-        match ns.fs.parent_dir(cur) {
-            .Some(next) if next != cur => {
-                cur = next
-                depth += 1
-            }
-            _ => break
-        }
-    }
-    false
-}
-
-priv fn collect_pkg_dep_names(pkg_val: std.json.Value, section: str, mut out: Vec<str>) {
-    if pkg_val.get_view(section) is .Some(sec_v) {
-        match sec_v.to_owned() {
-            .Object { keys, .. } => {
-                for i in 0..keys.len() {
-                    let k = std.buf.get(keys, i)
-                    if !k.is_empty() {
-                        out.push(k.clone())
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Checks `package.json` `dependencies` and `devDependencies` against `node_modules`
-/// (walking ancestor directories for hoisted workspaces) and returns any missing package names.
-pub fn find_missing_dependencies(project_dir: str) -> Vec<str> needs { std.sys.Fs } {
-    let pkg_path = ns.fs.join_path(project_dir, "package.json")
-    if !ns.fs.is_file(pkg_path) {
-        return []
-    }
-    let .Some(pkg_val) = (try ns.fs.read_json_value(pkg_path)).ok() else {
-        return []
-    }
-    let all_deps: Vec<str> = []
-    collect_pkg_dep_names(pkg_val, "dependencies", mut all_deps)
-    collect_pkg_dep_names(pkg_val, "devDependencies", mut all_deps)
-
-    let missing: Vec<str> = []
-    let seen: Set<str> = Set.new()
-    for dep in all_deps {
-        if seen.contains(dep) {
-            continue
-        }
-        let _ = seen.insert(dep.clone())
-        if !is_dep_installed(project_dir, dep) {
-            missing.push(dep.clone())
-        }
-    }
-    missing
-}
-
-priv fn ensure_project_dependencies(
-    project_dir: str,
-    parsed: ns.core.model.ParsedArgs,
-) needs {
-    std.sys.Fs,
-    std.sys.Clock,
-    ns.core.progress.ProgressSink,
-    ns.core.ports.PackageManager,
-    ns.core.ports.HookRunner,
-} fails { ns.core.error.CliError } {
-    if parsed.flag_bool("disable-npm-install", false) {
-        return
-    }
-    let force = parsed.flag_bool("force", false)
-    let missing = find_missing_dependencies(project_dir)
-    if !force && missing.is_empty() {
-        return
-    }
-
-    let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), resolve_pm_override(parsed))?
-    let start_ms = ns.fs.now_ms()
-    let detail = if !missing.is_empty() {
-        "Installing ${missing.len()} missing package(s) via ${pm.canonical_name()}"
-    } else {
-        "Installing dependencies (--force) via ${pm.canonical_name()}"
-    }
-    ns.core.progress.ProgressSink.emit(.StageStart { stage: "install-deps", detail })
-    if !missing.is_empty() && missing.len() <= 6 {
-        let joined = std.text.join(missing, ", ")
-        ns.core.progress.ProgressSink.emit(.LogLine {
-            source: "deps",
-            level: .Info,
-            text: "Missing packages: $joined",
-        })
-    }
-    let opts = ns.core.ports.InstallOptions {
-        ignore_scripts: parsed.flag_bool("ignore-scripts", false),
-    }
-    ns.core.ports.PackageManager.install_all(project_dir, pm, opts)?
-    ns.core.ports.HookRunner.install_plugin_hooks(project_dir)?
-    ns.core.progress.ProgressSink.emit(.StageDone {
-        stage: "install-deps",
-        elapsed_ms: ns.fs.now_ms() - start_ms,
-        ok: true,
-    })
-}
-
 /// Shared bundle + native prepare pipeline used by `prepare`, `build`, `deploy`, `run`, and `debug`.
 /// Reuses `existing_cfg` when already loaded so callers avoid redundant config loads.
 priv fn bundle_and_prepare(
@@ -291,7 +19,12 @@ priv fn bundle_and_prepare(
     ns.core.ports.PlatformDriver,
     ns.core.ports.HookRunner,
 } fails { ns.core.error.CliError } {
-    let wf = resolve_watch_flags(parsed)
+    let defaults: WatchDefaults = if command_label == "run" && !(global.output_mode is .Json) {
+        .RunDefault
+    } else {
+        .OneShot
+    }
+    let wf = resolve_watch_flags_for(parsed, defaults)
     let skip_native = parsed.flag_bool("skip-native", false)
 
     ensure_project_dependencies(project_dir, parsed)?
@@ -490,7 +223,7 @@ priv fn handle_deploy(
     let req = make_build_request(project_dir, platform, parsed, global)?
     let _ = bundle_and_prepare(project_dir, platform, "deploy", .None, parsed, global)?
     let build_res = ns.core.ports.PlatformDriver.build(req)?
-    let dev = pick_device(platform, parsed)?
+    let dev = pick_or_start_device(platform, parsed)?
     ns.core.ports.DeviceBridge.install_app(dev.id, platform, build_res.artifact_path)?
     let w = std.json.Writer.new()
     w.begin_object()
@@ -527,7 +260,7 @@ priv fn run_single_platform(
     let (cfg, bundle_res, _out_dir) = bundle_and_prepare(project_dir, platform, "run", .None, parsed, global)?
     let app_id = cfg.effective_app_id(platform)
     let build_res = ns.core.ports.PlatformDriver.build(req)?
-    let dev = pick_device(platform, parsed)?
+    let dev = pick_or_start_device(platform, parsed)?
     ns.core.ports.DeviceBridge.install_app(dev.id, platform, build_res.artifact_path)?
     ns.core.ports.DeviceBridge.run_app(dev.id, platform, app_id, wf.just_launch)?
 
@@ -677,7 +410,7 @@ priv fn handle_debug(
     }
     let attach_only = parsed.flag_bool("start", false)
     let project_dir = ns.cli.output.resolve_project_dir(global)?
-    let dev = pick_device(platform, parsed)?
+    let dev = pick_or_start_device(platform, parsed)?
     let app_id: str = if !attach_only {
         let req = make_build_request(project_dir, platform, parsed, global)?
         let (cfg, _bundle_res, _out_dir) = bundle_and_prepare(project_dir, platform, "debug", .None, parsed, global)?
@@ -921,16 +654,6 @@ priv fn handle_typings(
         exit_code: 0,
         summary: "Generated ${platform.canonical_name()} TypeScript declarations in $out_dir.",
         data_json: .Some(w.finish()),
-    }
-}
-
-priv fn parse_custom_platform_arg(
-    parsed: ns.core.model.ParsedArgs,
-    usage_msg: str,
-) -> ns.core.model.PlatformKind fails { ns.core.error.CliError } {
-    match parsed.positional(0) {
-        .Some(p) if !p.trim().is_empty() => ns.core.model.PlatformKind.parse(p)
-        _ => fail ns.core.error.usage(usage_msg)
     }
 }
 

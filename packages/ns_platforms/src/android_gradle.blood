@@ -151,7 +151,20 @@ pub fn build_gradle_env(req: ns.core.ports.BuildRequest) -> Map<str, str> {
     env
 }
 
-/// Computes the expected Android APK or AAB output path, including `$flavor-` when `gradle_flavor` is set.
+/// Normalizes path separators consistently for the host OS (or POSIX for virtual `/...` paths
+/// and Windows `\` for drive-letter paths regardless of host, preventing mixed `\` and `/`).
+pub fn normalize_host_path(p: str) -> str {
+    if p.starts_with("/") {
+        std.path.normalize_in(.Posix, p.replace("\\", "/"))
+    } else if std.os.target() is .Windows || (p.len() >= 2 && p.byte(1) == ':') {
+        std.path.normalize_in(.Windows, p.replace("/", "\\"))
+    } else {
+        std.path.normalize_in(std.path.host_flavor(), p)
+    }
+}
+
+/// Computes the expected Android APK or AAB output path with consistent host separators,
+/// including `$flavor-` when `gradle_flavor` is set.
 pub fn expected_android_artifact_path(
     android_dir: str,
     aab: bool,
@@ -167,7 +180,7 @@ pub fn expected_android_artifact_path(
         .Some(fl) if !fl.trim().is_empty() => "${fl.trim()}-"
         _ => ""
     }
-    if aab {
+    let raw = if aab {
         ns.fs.join_path(
             android_dir,
             "app/build/outputs/bundle/$flavor_seg$variant_dir/app-$flavor_prefix$variant_dir.aab",
@@ -178,6 +191,43 @@ pub fn expected_android_artifact_path(
             "app/build/outputs/apk/$flavor_seg$variant_dir/app-$flavor_prefix$variant_dir.apk",
         )
     }
+    normalize_host_path(raw)
+}
+
+/// Ensures `additional_gradle.properties` exists in `android_dir` so `@nativescript/android`'s
+/// `loadPropertyFile("$rootDir/additional_gradle.properties")` does not emit a missing-file warning.
+/// Never overwrites an existing file.
+pub fn ensure_additional_gradle_properties(
+    android_dir: str,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let props_path = ns.fs.join_path(android_dir, "additional_gradle.properties")
+    if !ns.fs.path_exists(props_path) {
+        ns.fs.write_text_atomic(
+            props_path,
+            "# Optional additional Gradle properties loaded by @nativescript/android\n",
+        )?
+    }
+}
+
+/// Ensures `gradle.properties` carries the `# App configuration` block (`appPath` and `appResourcesPath`),
+/// matching legacy NativeScript CLI `platform-controller.ts`.
+pub fn ensure_android_gradle_properties_app_config(
+    android_dir: str,
+    app_path: str,
+    app_resources_path: str,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let props_path = ns.fs.join_path(android_dir, "gradle.properties")
+    if !ns.fs.is_file(props_path) {
+        return
+    }
+    let contents = ns.fs.read_text_opt(props_path) ?? ""
+    if contents.contains("# App configuration") {
+        return
+    }
+    let norm_app = ns.fs.normalize_slashes(app_path.trim())
+    let norm_res = ns.fs.normalize_slashes(app_resources_path.trim())
+    let updated = "$contents\n\n# App configuration\nappPath = $norm_app\nappResourcesPath = $norm_res\n"
+    ns.fs.write_text_atomic(props_path, updated)?
 }
 
 pub fn sync_android_app_resources(
@@ -249,7 +299,32 @@ pub fn encode_dependencies_json(plugins: Vec<ns.core.plugins.PluginPackageInfo>,
 priv fn plugin_needs_aar_build(native_dir: str) -> bool needs { std.sys.Fs } {
     ns.fs.is_dir(ns.fs.join_path(native_dir, "res"))
         || ns.fs.is_dir(ns.fs.join_path(native_dir, "java"))
+        || ns.fs.is_dir(ns.fs.join_path(native_dir, "kotlin"))
+        || ns.fs.is_dir(ns.fs.join_path(native_dir, "assets"))
+        || ns.fs.is_dir(ns.fs.join_path(native_dir, "jniLibs"))
+        || ns.fs.is_dir(ns.fs.join_path(native_dir, "cpp"))
         || ns.fs.is_file(ns.fs.join_path(native_dir, "AndroidManifest.xml"))
+        || ns.fs.is_file(ns.fs.join_path(native_dir, "include.gradle"))
+}
+
+priv fn compute_plugin_native_hash(native_dir: str) -> str needs { std.sys.Fs } {
+    let files: Map<str, str> = Map.new()
+    for sub in ["res", "java", "kotlin", "assets", "jniLibs", "cpp"] {
+        let dir = ns.fs.join_path(native_dir, sub)
+        if ns.fs.is_dir(dir) {
+            let _ = (try ns.fs.collect_tree_hashes(dir, sub, mut files)).ok()
+        }
+    }
+    for fname in ["AndroidManifest.xml", "include.gradle"] {
+        let fp = ns.fs.join_path(native_dir, fname)
+        if ns.fs.is_file(fp) {
+            if (try ns.fs.read_bytes_cli(fp)).ok() is .Some(bytes) {
+                files.insert(fname.clone(), ns.core.hashes.sha256_hex(bytes))
+            }
+        }
+    }
+    let manifest = ns.core.hashes.encode_nshashes(ns.core.hashes.HashManifest { files })
+    ns.core.hashes.sha256_hex(std.bytes.of_str(manifest))
 }
 
 priv fn find_prebuilt_aar_in_dir(dir: str, preferred_name: str) -> Option<str> needs { std.sys.Fs } {
@@ -476,6 +551,17 @@ priv fn run_plugin_aar_stage(
 
     let gradle_exe = resolve_gradle_executable(spec.build_stage, spec.gradle_path)
     let args: Vec<str> = ["assembleRelease", "-PpluginDir=${spec.work_dir}"]
+    if spec.android_dir is .Some(ad) && !ad.is_empty() {
+        args.push("-PtempBuild=true")
+        let facts_file = ns.fs.join_path(ad, "nativescript-gradle.json")
+        if ns.fs.is_file(facts_file) {
+            args.push("-Pnativescript.factsFile=${ns.fs.normalize_slashes(facts_file)}")
+        }
+    }
+    if spec.project_dir is .Some(pd) && !pd.is_empty() {
+        args.push("-PappPath=${ns.fs.normalize_slashes(ns.fs.join_path(pd, "app"))}")
+        args.push("-PappResourcesPath=${ns.fs.normalize_slashes(ns.fs.join_path(pd, "App_Resources"))}")
+    }
     if spec.gradle_args is .Some(extra) && !extra.trim().is_empty() {
         for tok in ns.platforms.assets.split_shell_args(extra) {
             args.push(tok.clone())
@@ -634,10 +720,19 @@ pub fn stage_plugin_aar_in_project(
         native_dir.clone()
     }
     let staged_aar = ns.fs.join_path(out_dir, "$aar_name.aar")
+    let staged_hash_file = ns.fs.join_path(out_dir, "$aar_name.aar.sha256")
+    let needs_build = plugin_needs_aar_build(native_dir)
+    let native_hash = if needs_build { compute_plugin_native_hash(native_dir) } else { "" }
 
-    // 1. Existing staged AAR already present.
+    // 1. Existing staged AAR already present (invalidate only when CLI-managed hash marker differs).
     if ns.fs.is_file(staged_aar) {
-        return (aar_name, .Some(staged_aar))
+        let stale = match ns.fs.read_text_opt(staged_hash_file) {
+            .Some(prev_h) if needs_build => prev_h.trim() != native_hash
+            _ => false
+        }
+        if !stale {
+            return (aar_name, .Some(staged_aar))
+        }
     }
 
     // 2. Existing prebuilt AAR in plugin's platforms/android directory.
@@ -650,7 +745,7 @@ pub fn stage_plugin_aar_in_project(
     }
 
     // 3. Native sources present without prebuilt AAR: build via vendor/gradle-plugin when available (on disk or embedded).
-    if plugin_needs_aar_build(native_dir) {
+    if needs_build {
         let has_gradle_plugin = match ns.fs.find_assets_root() {
             .Some(assets_root) => ns.fs.is_dir(ns.fs.join_path(assets_root, ns.fs.ASSET_GRADLE_PLUGIN_DIR))
             .None => false
@@ -676,6 +771,7 @@ pub fn stage_plugin_aar_in_project(
             ) {
                 .Ok(built) => {
                     if ns.fs.is_file(built) {
+                        let _ = (try ns.fs.write_text_atomic(staged_hash_file, native_hash)).ok()
                         return (aar_name, .Some(built.clone()))
                     }
                 }

@@ -1,5 +1,13 @@
 namespace ns.cli.cmd_devices
 
+priv fn norm_dev_key(s: str) -> str {
+    std.text.ascii_lower_str(s.trim()).replace("_", " ")
+}
+
+priv fn is_ready_device(d: ns.core.ports.DeviceInfo) -> bool {
+    d.state is .Connected || d.state is .EmulatorRunning
+}
+
 priv fn resolve_target_device(
     parsed: ns.core.model.ParsedArgs,
     platform_hint: Option<ns.core.model.PlatformKind>,
@@ -29,6 +37,17 @@ priv fn resolve_target_device(
                     return d.clone()
                 }
             }
+            let key = norm_dev_key(id)
+            for d in all_devs {
+                if is_ready_device(d) && (norm_dev_key(d.id) == key || norm_dev_key(d.name) == key) {
+                    return d.clone()
+                }
+            }
+            for d in all_devs {
+                if norm_dev_key(d.id) == key || norm_dev_key(d.name) == key {
+                    return d.clone()
+                }
+            }
         }
         fail ns.core.error.CliError.new(
             .DeviceNotFound,
@@ -37,6 +56,11 @@ priv fn resolve_target_device(
         ).with_hint("Verify the device ID with `ns device list --available-devices`, or pass `--platform <platform>` explicitly.")
     }
     let devs = ns.core.ports.DeviceBridge.list_devices(effective_hint, false)?
+    for d in devs {
+        if is_ready_device(d) {
+            return d.clone()
+        }
+    }
     if devs.is_empty() {
         fail ns.core.error.CliError.new(
             .DeviceNotFound,
@@ -147,8 +171,19 @@ pub fn dispatch(
         "device|android" | "devices|android" => handle_list_devices(.Some(.Android), parsed, use_color)?
         "device|ios" | "devices|ios" => handle_list_devices(.Some(.Ios), parsed, use_color)?
         "device|log" => {
-            let dev = resolve_target_device(parsed, .None)?
-            ns.core.ports.DeviceBridge.stream_logs(dev.id, dev.platform, parsed.positional(0))?
+            let (plat_hint, app_id_opt): (Option<ns.core.model.PlatformKind>, Option<str>) = match parsed.positional(0) {
+                .Some(raw) if !raw.trim().is_empty() => {
+                    let low = std.text.ascii_lower_str(raw.trim())
+                    if low == "android" || low == "ios" || low == "vision" || low == "visionos" || low == "tvos" {
+                        (.Some(ns.core.model.PlatformKind.parse(low)), parsed.positional(1))
+                    } else {
+                        (.None, .Some(raw.clone()))
+                    }
+                }
+                _ => (.None, .None)
+            }
+            let dev = resolve_target_device(parsed, plat_hint)?
+            ns.core.ports.DeviceBridge.stream_logs(dev.id, dev.platform, app_id_opt)?
             ns.core.ports.CommandOutcome {
                 exit_code: 0,
                 summary: "Log stream finished for ${dev.id}.",
@@ -156,7 +191,11 @@ pub fn dispatch(
             }
         }
         "device|run" => {
-            let dev = resolve_target_device(parsed, .None)?
+            let plat_hint: Option<ns.core.model.PlatformKind> = match parsed.positional(1) {
+                .Some(raw) if !raw.trim().is_empty() => .Some(ns.core.model.PlatformKind.parse(raw))
+                _ => .None
+            }
+            let dev = resolve_target_device(parsed, plat_hint)?
             let app_id = resolve_app_id(parsed.positional(0), dev.platform, global)?
             ns.core.ports.DeviceBridge.run_app(dev.id, dev.platform, app_id, true)?
             ns.core.ports.CommandOutcome {
@@ -192,7 +231,11 @@ pub fn dispatch(
             }
         }
         "device|uninstall" => {
-            let dev = resolve_target_device(parsed, .None)?
+            let plat_hint: Option<ns.core.model.PlatformKind> = match parsed.positional(1) {
+                .Some(raw) if !raw.trim().is_empty() => .Some(ns.core.model.PlatformKind.parse(raw))
+                _ => .None
+            }
+            let dev = resolve_target_device(parsed, plat_hint)?
             let app_id = resolve_app_id(parsed.positional(0), dev.platform, global)?
             ns.core.ports.DeviceBridge.uninstall_app(dev.id, dev.platform, app_id)?
             ns.core.ports.CommandOutcome {

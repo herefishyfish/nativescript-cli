@@ -345,3 +345,69 @@ test "bundler_forwards_validated_extra_env_threads_config_override_and_blocks_cm
     }
     assert ov_box.with_mutex { mut ov => ov.clone() } == .Some("nativescript.staging.ts")
 }
+
+test "bundler_direct_ns_webpack_bin_env_flags_and_nativescript_lib_path" {
+    let cfg = ns.core.config.NativeScriptConfig {
+        id: "org.nativescript.fosi",
+        app_path: "src",
+        app_resources_path: "App_Resources",
+        build_path: "platforms",
+    }
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Env.Empty } {
+        // 1. When @nativescript/webpack/dist/bin/index.js exists, invoke `node <entry> build` with `--env.*`
+        std.sys.Fs.make_dir_all("/fosi/node_modules/@nativescript/webpack/dist/bin")?
+        std.sys.write_text("/fosi/node_modules/@nativescript/webpack/dist/bin/index.js", "// ns-webpack\n")?
+
+        let spec_dbg = build_webpack_process_spec(
+            ns.core.ports.BundleRequest {
+                project_dir: "/fosi",
+                platform: .Android,
+                bundler: .Webpack,
+                config_override: .Some("nativescript.config.ts"),
+            },
+            cfg,
+        )
+        assert spec_dbg.program == "node"
+        assert spec_dbg.args.len() >= 2
+        assert spec_dbg.args[0] == "/fosi/node_modules/@nativescript/webpack/dist/bin/index.js"
+        assert spec_dbg.args[1] == "build"
+        assert spec_dbg.args.contains("--env.android")
+        assert spec_dbg.args.contains("--env.appId=org.nativescript.fosi")
+        assert spec_dbg.args.contains("--env.appPath=src")
+        assert spec_dbg.args.contains("--env.appResourcesPath=App_Resources")
+        assert spec_dbg.args.contains("--env.buildPath=platforms")
+        assert spec_dbg.args.contains("--env.sourceMap")
+        assert spec_dbg.args.contains("--env.nativescriptLibPath=false")
+        assert spec_dbg.env.get_view("NATIVESCRIPT_CONFIG_NAME").map { move v => v.to_owned() } == .Some("nativescript.config.ts")
+
+        // 2. When local nativescript-cli-lib.js exists, pass its path instead of false
+        std.sys.Fs.make_dir_all("/fosi/node_modules/nativescript/lib")?
+        std.sys.write_text("/fosi/node_modules/nativescript/lib/nativescript-cli-lib.js", "module.exports = {};\n")?
+        let spec_lib = build_webpack_process_spec(
+            ns.core.ports.BundleRequest {
+                project_dir: "/fosi",
+                platform: .Android,
+                bundler: .Webpack,
+                release: true,
+            },
+            cfg,
+        )
+        assert spec_lib.args.contains("--env.nativescriptLibPath=/fosi/node_modules/nativescript/lib/nativescript-cli-lib.js")
+        assert spec_lib.args.contains("--env.production")
+        assert !spec_lib.args.contains("--env.sourceMap")
+
+        // 3. Fallback raw webpack-cli without @nativescript/webpack bin passes bare `--env nativescriptLibPath`
+        // (never `--env nativescriptLibPath=false`, which webpack-cli parses as string "false" and crashes require()).
+        let spec_raw = build_webpack_process_spec(
+            ns.core.ports.BundleRequest {
+                project_dir: "/plain",
+                platform: .Android,
+                bundler: .Webpack,
+            },
+            cfg,
+        )
+        assert spec_raw.program != "node"
+        assert spec_raw.args.contains("nativescriptLibPath")
+        assert !spec_raw.args.contains("nativescriptLibPath=false")
+    }
+}
