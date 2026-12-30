@@ -445,6 +445,7 @@ pub struct DeviceInfo {
 
 pub service DeviceBridge {
     fn list_devices(platform_filter: Option<ns.core.model.PlatformKind>, include_available_emulators: bool) -> Vec<DeviceInfo> fails { ns.core.error.CliError }
+    fn start_emulator(platform: ns.core.model.PlatformKind, name: Option<str>) -> DeviceInfo fails { ns.core.error.CliError }
     fn install_app(device_id: str, platform: ns.core.model.PlatformKind, artifact_path: str) fails { ns.core.error.CliError }
     fn run_app(device_id: str, platform: ns.core.model.PlatformKind, app_id: str, just_launch: bool) fails { ns.core.error.CliError }
     fn stop_app(device_id: str, platform: ns.core.model.PlatformKind, app_id: str) fails { ns.core.error.CliError }

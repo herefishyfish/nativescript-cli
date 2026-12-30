@@ -95,6 +95,22 @@ priv layer RecordingDeviceBridge(
         }]
     }
 
+    fn start_emulator(platform: ns.core.model.PlatformKind, name: Option<str>) -> ns.core.ports.DeviceInfo fails { ns.core.error.CliError } {
+        let label = match name {
+            .Some(n) => n.clone()
+            .None => "emulator-5554"
+        }
+        state.with_mutex { mut s => s.events.push("start_emulator:${platform.canonical_name()}:$label") }
+        ns.core.ports.DeviceInfo {
+            id: "emulator-5554",
+            name: label,
+            platform: platform.clone(),
+            os_version: "14",
+            is_emulator: true,
+            state: .EmulatorRunning,
+        }
+    }
+
     fn install_app(device_id: str, platform: ns.core.model.PlatformKind, _artifact_path: str) fails { ns.core.error.CliError } {
         state.with_mutex { mut s => s.events.push("install:$device_id:${platform.canonical_name()}") }
     }

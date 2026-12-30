@@ -231,3 +231,228 @@ pub fn parse_devicectl_devices_json(json_str: str) -> Vec<ns.core.ports.DeviceIn
     }
     out
 }
+
+/// Parses `emulator -list-avds` stdout into AVD names, filtering blank lines and diagnostic log lines.
+pub fn parse_emulator_list_avds(output: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for raw_line in output.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        // Android emulator occasionally prints diagnostic lines like `INFO    | ...` or `WARNING | ...`.
+        if line.contains("|")
+            || line.starts_with("INFO ")
+            || line.starts_with("WARNING ")
+            || line.starts_with("ERROR ")
+            || line.starts_with("DEBUG ")
+            || line.starts_with("handleCpuAcceleration:")
+            || line.starts_with("emulator:")
+        {
+            continue
+        }
+        if !seen.contains(line) {
+            let _ = seen.insert(line.clone())
+            out.push(line)
+        }
+    }
+    out
+}
+
+priv fn is_valid_android_activity_name(activity: str) -> bool {
+    if activity.is_empty() {
+        return false
+    }
+    for i in 0..activity.len() {
+        let b = activity.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '$'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses `adb shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER <app_id>`
+/// (or `pm dump`) stdout into a validated `<app_id>/<activity>` component name.
+pub fn parse_android_launchable_activity(output: str, app_id: str) -> Option<str> {
+    let prefix = "${app_id.trim()}/"
+    if prefix.len() <= 1u64 {
+        return .None
+    }
+    for raw_line in output.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        // Exact brief line: `org.nativescript.demo/com.tns.NativeScriptActivity` or `org.nativescript.demo/.MainActivity`
+        if line.starts_with(prefix) && !line.contains(" ") {
+            let act_v: view str = line[prefix.len()..]
+            let act = act_v.to_owned()
+            if is_valid_android_activity_name(act) {
+                return .Some(line)
+            }
+        }
+        // Fallback scan for tokens inside `pm dump` output (e.g. `cmp=org.nativescript.demo/.MainActivity`)
+        for tok in ns.platforms.assets.split_shell_args(line) {
+            let cleaned = tok.trim()
+            let candidate = if cleaned.starts_with("cmp=") {
+                let cv: view str = cleaned[4..]
+                cv.to_owned()
+            } else {
+                cleaned
+            }
+            while candidate.ends_with("}") || candidate.ends_with(")") || candidate.ends_with(",") {
+                let tv: view str = candidate[0..(candidate.len() - 1u64)]
+                candidate = tv.to_owned()
+            }
+            if candidate.starts_with(prefix) {
+                let act_v: view str = candidate[prefix.len()..]
+                let act = act_v.to_owned()
+                if is_valid_android_activity_name(act) {
+                    return .Some(candidate)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Inspects `adb` command stdout/stderr for Android errors that can occur even when `adb` exits 0.
+pub fn android_command_output_error(stdout: str, stderr: str) -> Option<str> {
+    let combined = "${stdout.trim()}\n${stderr.trim()}"
+    for raw_line in combined.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        let low = std.text.ascii_lower_str(line)
+        if line.starts_with("Failure [")
+            || line.starts_with("Error type ")
+            || line.starts_with("Error:")
+            || low.contains("no activities found to run")
+            || low.contains("monkey aborted")
+            || low.contains("activity class ") && low.contains("does not exist")
+            || low.contains("securityexception")
+            || low.contains("unable to resolve intent")
+        {
+            return .Some(line)
+        }
+    }
+    .None
+}
+
+priv fn parse_version_parts(ver: str) -> Vec<u64> {
+    let parts: Vec<u64> = []
+    for seg in ver.trim().split(".") {
+        let t = seg.trim()
+        if t.is_empty() {
+            continue
+        }
+        let parsed: Option<u64> = try {
+            .Some(std.num.parse_u64(t)?)
+        } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+        parts.push(parsed ?? 0u64)
+    }
+    parts
+}
+
+/// Compares two dotted numeric version strings (e.g. `"18.2"` > `"18.10"` is false; `"18.10"` > `"18.2"` is true).
+/// Returns > 0 if `a > b`, < 0 if `a < b`, 0 if equal.
+pub fn compare_dotted_versions(a: str, b: str) -> i32 {
+    let pa = parse_version_parts(a)
+    let pb = parse_version_parts(b)
+    let max_len = if pa.len() > pb.len() { pa.len() } else { pb.len() }
+    for i in 0..max_len {
+        let va = if i < pa.len() { pa[i] } else { 0u64 }
+        let vb = if i < pb.len() { pb[i] } else { 0u64 }
+        if va > vb { return 1i32 }
+        if va < vb { return -1i32 }
+    }
+    0i32
+}
+
+priv fn apple_sim_preference_score(sim: ns.core.ports.DeviceInfo) -> i32 {
+    let low = std.text.ascii_lower_str(sim.name)
+    let score: i32 = 0i32
+    if sim.state is .EmulatorRunning {
+        score += 100i32
+    }
+    if sim.platform == .Ios {
+        if low.contains("iphone") {
+            score += 20i32
+        }
+        if low.contains("pro") {
+            score += 5i32
+        }
+    }
+    score
+}
+
+priv fn is_better_apple_sim(cand: ns.core.ports.DeviceInfo, best: ns.core.ports.DeviceInfo) -> bool {
+    let cmp = compare_dotted_versions(cand.os_version, best.os_version)
+    if cmp != 0i32 {
+        return cmp > 0i32
+    }
+    apple_sim_preference_score(cand) > apple_sim_preference_score(best)
+}
+
+/// Picks the target Apple simulator matching `platform` and optional `name` (by UDID or name),
+/// or the latest available OS runtime simulator for `platform` when `name` is `.None`.
+pub fn select_apple_simulator(
+    sims: Vec<ns.core.ports.DeviceInfo>,
+    platform: ns.core.model.PlatformKind,
+    name: Option<str>,
+) -> Option<ns.core.ports.DeviceInfo> {
+    let filtered: Vec<ns.core.ports.DeviceInfo> = []
+    for d in sims {
+        if d.platform == platform && d.is_emulator {
+            filtered.push(d.clone())
+        }
+    }
+    if filtered.is_empty() {
+        return .None
+    }
+
+    if name is .Some(raw_target) {
+        let target = raw_target.trim()
+        if !target.is_empty() {
+            let target_low = std.text.ascii_lower_str(target)
+            // 1. Exact UDID match (case-insensitive).
+            for d in filtered {
+                if std.text.ascii_lower_str(d.id) == target_low {
+                    return .Some(d.clone())
+                }
+            }
+            // 2. Exact name match (case-insensitive), choosing highest OS version if multiple exist.
+            let best_named: Option<ns.core.ports.DeviceInfo> = .None
+            for d in filtered {
+                if std.text.ascii_lower_str(d.name) == target_low {
+                    match best_named {
+                        .None => best_named = .Some(d.clone())
+                        .Some(cur) => if is_better_apple_sim(d, cur) { best_named = .Some(d.clone()) }
+                    }
+                }
+            }
+            return best_named
+        }
+    }
+
+    let best: Option<ns.core.ports.DeviceInfo> = .None
+    for d in filtered {
+        match best {
+            .None => best = .Some(d.clone())
+            .Some(cur) => if is_better_apple_sim(d, cur) { best = .Some(d.clone()) }
+        }
+    }
+    best
+}

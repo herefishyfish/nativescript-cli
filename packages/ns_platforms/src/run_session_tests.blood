@@ -209,6 +209,7 @@ test "run_session_cleartext_manifest_and_vite_hmr_origin_routing" {
 
     provide {
         std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Empty,
         SessionProcessMock(st),
     } {
         let manifest_path = write_android_cleartext_debug_manifest("/proj/platforms/android")?
@@ -258,6 +259,7 @@ test "run_session_apple_sim_sync_containment_and_refresh" {
 
     provide {
         std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Empty,
         SessionProcessMock(st),
     } {
         std.sys.Fs.make_dir_all("/out")?
@@ -377,6 +379,8 @@ test "run_session_livesync_forward_and_batch_uid" {
     defer std.sync.Shared.release_mutex(move st)
 
     provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Empty,
         std.sys.Net.Live,
         std.sys.Random.Live,
         SessionProcessMock(st),
@@ -445,4 +449,35 @@ test "run_session_skip_preserves_pending_edits_and_recompiles_src_before_out_via
     assert compile_ov == .Some("nativescript.watch.ts")
     assert hooks.contains("before-prepareJSApp")
     assert hooks.contains("after-prepareJSApp")
+}
+
+test "run_session_watch_log_command_and_sdk_adb_resolution" {
+    let st = std.sync.Shared.new_mutex(SessionMockState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    let env_sdk = std.sys.EnvMap.empty().set("ANDROID_HOME", "/android-sdk")?
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move env_sdk),
+        SessionProcessMock(st),
+    } {
+        std.sys.Fs.make_dir_all("/android-sdk/platform-tools")?
+        std.sys.write_text("/android-sdk/platform-tools/adb", "ADB")?
+
+        let origin = setup_vite_hmr_origin("emulator-5554", .Android, 5173u16, true)?
+        assert origin == "http://10.0.2.2:5173"
+
+        let cmd_opt = build_watch_log_command("emulator-5554", .Android, "org.nativescript.demo", .Some("4242"))
+        assert cmd_opt.is_some()
+        if cmd_opt is .Some((prog, args, tag)) {
+            assert ns.fs.normalize_slashes(prog).ends_with("/android-sdk/platform-tools/adb")
+            assert tag == "logcat"
+            let joined = std.text.join(args, " ")
+            assert joined.contains("-s emulator-5554 logcat -v time --pid=4242 -T 1 JS:V TNS.Native:V TNS.Java:V")
+        }
+    }
+
+    let calls = st.with_mutex { mut s => s.calls.clone() }
+    assert calls.len() == 1
+    assert ns.fs.normalize_slashes(calls[0]).contains("/android-sdk/platform-tools/adb -s emulator-5554 reverse tcp:5173 tcp:5173")
 }

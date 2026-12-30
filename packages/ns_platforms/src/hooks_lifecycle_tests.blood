@@ -94,6 +94,13 @@ priv layer RecordingBundler(state: std.sync.Shared<std.sync.Mutex<LifecycleLog>>
 
 priv layer RecordingDeviceBridge(state: std.sync.Shared<std.sync.Mutex<LifecycleLog>>): ns.core.ports.DeviceBridge {
     fn list_devices(_pf: Option<ns.core.model.PlatformKind>, _inc: bool) -> Vec<ns.core.ports.DeviceInfo> fails { ns.core.error.CliError } { [] }
+    fn start_emulator(platform: ns.core.model.PlatformKind, name: Option<str>) -> ns.core.ports.DeviceInfo fails { ns.core.error.CliError } {
+        let id = match name {
+            .Some(n) => n.clone()
+            .None => "emulator-5554"
+        }
+        ns.core.ports.DeviceInfo { id: id.clone(), name: id, platform: platform.clone(), os_version: "", is_emulator: true, state: .EmulatorRunning }
+    }
     fn install_app(device_id: str, _platform: ns.core.model.PlatformKind, _artifact_path: str) fails { ns.core.error.CliError } {
         state.with_mutex { mut s => s.events.push("inner:install_app:$device_id") }
     }

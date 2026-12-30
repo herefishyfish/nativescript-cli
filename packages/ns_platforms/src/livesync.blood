@@ -205,9 +205,9 @@ pub fn setup_android_livesync_forward(
     device_id: str,
     app_id: str,
     port: u16,
-) needs { ns.core.ports.ProcessRunner } fails { ns.core.error.CliError } {
+) needs { std.sys.Fs, std.sys.Env, ns.core.ports.ProcessRunner } fails { ns.core.error.CliError } {
     let valid_app = ns.core.validate_app_id(app_id)?
-    let adb = ns.core.ports.ProcessRunner.which("adb") ?? "adb"
+    let adb = resolve_adb_program()
     let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
         program: adb,
         args: ["-s", device_id.clone(), "forward", "tcp:$port", "localabstract:$valid_app-livesync"],
@@ -218,8 +218,8 @@ pub fn setup_android_livesync_forward(
 pub fn remove_android_livesync_forward(
     device_id: str,
     port: u16,
-) needs { ns.core.ports.ProcessRunner } {
-    let adb = ns.core.ports.ProcessRunner.which("adb") ?? "adb"
+) needs { std.sys.Fs, std.sys.Env, ns.core.ports.ProcessRunner } {
+    let adb = resolve_adb_program()
     let _ = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
         program: adb,
         args: ["-s", device_id.clone(), "forward", "--remove", "tcp:$port"],

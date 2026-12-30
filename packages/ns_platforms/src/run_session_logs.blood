@@ -1,0 +1,149 @@
+namespace ns.platforms.run_session
+
+/// Builds `(program, args, source_tag)` for background device log streaming during interactive watch sessions.
+pub fn build_watch_log_command(
+    device_id: str,
+    platform: ns.core.model.PlatformKind,
+    app_id: str,
+    pid_opt: Option<str>,
+) -> Option<(str, Vec<str>, str)> needs { std.sys.Fs, std.sys.Env, ns.core.ports.ProcessRunner } {
+    match platform {
+        .Android => {
+            let adb = ns.platforms.devices.resolve_adb_program()
+            let args: Vec<str> = ["-s", device_id.clone(), "logcat", "-v", "time"]
+            if pid_opt is .Some(pid) && ns.core.is_ascii_digits(pid.trim()) {
+                args.push("--pid=${pid.trim()}")
+            }
+            args.push("-T")
+            args.push("1")
+            args.push("JS:V")
+            args.push("TNS.Native:V")
+            args.push("TNS.Java:V")
+            args.push("System.err:V")
+            args.push("chromium:V")
+            args.push("AndroidRuntime:E")
+            args.push("*:S")
+            .Some((adb, args, "logcat"))
+        }
+        .Ios | .VisionOs | .Tvos => {
+            if !(std.os.target() is .MacOs) {
+                return .None
+            }
+            let args: Vec<str> = ["simctl", "spawn", device_id.clone(), "log", "stream", "--style", "compact"]
+            if !app_id.trim().is_empty() {
+                if (try ns.platforms.devices.build_simctl_log_predicate(app_id)).ok() is .Some(pred) {
+                    args.push("--predicate")
+                    args.push(pred)
+                }
+            }
+            .Some(("xcrun", args, "simctl-log"))
+        }
+        _ => .None
+    }
+}
+
+/// Spawns a non-blocking device logcat/simctl child for interactive (`max_cycles == .None`) watch sessions.
+pub fn spawn_watch_log_child(
+    req: ns.core.ports.WatchSessionRequest,
+) -> Option<(std.sys.IoChild, str)> needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    ns.core.ports.ProcessRunner,
+} {
+    if req.max_cycles.is_some() {
+        return .None
+    }
+    let pid_opt: Option<str> = if req.platform == .Android && !req.app_id.trim().is_empty() {
+        if (try ns.core.validate_app_id(req.app_id)).ok() is .Some(valid_app) {
+            let adb = ns.platforms.devices.resolve_adb_program()
+            ns.platforms.devices.query_android_app_pid(adb, req.device_id, valid_app, 3u64, 250u64)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some((program, args, tag)) = build_watch_log_command(req.device_id, req.platform, req.app_id, pid_opt) else {
+        return .None
+    }
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    match try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) {
+        .Ok(child) => {
+            child.close_stdin()
+            .Some((move child, tag))
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn flush_watch_log_lines(
+    mut buf: std.bytes.Bytes,
+    source: str,
+) needs { ns.core.progress.ProgressSink } {
+    loop {
+        let len = buf.len()
+        if len == 0 {
+            break
+        }
+        let nl = std.bytes.find_byte(buf.view_of(), 0, len, '\n')
+        if nl >= len {
+            break
+        }
+        let line_end = if nl > 0 && buf.view_of()[nl - 1] == '\r' { nl - 1 } else { nl }
+        let text = std.text.from_utf8_lossy(buf.view_of()[0..line_end])
+        if !text.trim().is_empty() {
+            ns.core.progress.ProgressSink.emit(.LogLine {
+                source: source.clone(),
+                level: .Info,
+                text,
+            })
+        }
+        buf.consume(nl + 1)
+    }
+}
+
+/// Drains available lines from the background watch log stream without blocking the watch loop.
+pub fn drain_watch_log_child(
+    move child_opt: Option<(std.sys.IoChild, str)>,
+    mut buf: std.bytes.Bytes,
+) -> Option<(std.sys.IoChild, str)> needs { std.sys.Process, ns.core.progress.ProgressSink } {
+    let .Some((child, tag)) = move child_opt else { return .None }
+    let eof = false
+    let burst: u64 = 0u64
+    while burst < 16u64 {
+        match try child.read_stdout_within(mut buf, 1_000_000u64) {
+            .Ok(n) => {
+                if n == 0 {
+                    eof = true
+                    break
+                }
+                flush_watch_log_lines(mut buf, tag)
+                burst += 1u64
+            }
+            .Err(e) => {
+                if !(e.kind is .TimedOut | .WouldBlock) {
+                    eof = true
+                }
+                break
+            }
+        }
+    }
+    if eof {
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+    .Some((move child, tag))
+}
+
+/// Terminates and cleans up any active background watch log child process.
+pub fn close_watch_log_child(move child_opt: Option<(std.sys.IoChild, str)>) needs { std.sys.Process } {
+    match move child_opt {
+        .Some((child, _)) => std.sys.IoChild.abort(move child)
+        .None => {}
+    }
+}

@@ -134,6 +134,13 @@ priv layer MockLiveSyncDevices: ns.core.ports.DeviceBridge {
         ]
     }
     fn install_app(_device_id: str, _platform: ns.core.model.PlatformKind, _artifact_path: str) fails { ns.core.error.CliError } {}
+    fn start_emulator(platform: ns.core.model.PlatformKind, name: Option<str>) -> ns.core.ports.DeviceInfo fails { ns.core.error.CliError } {
+        let id = match name {
+            .Some(n) => n.clone()
+            .None => "emulator-5554"
+        }
+        ns.core.ports.DeviceInfo { id: id.clone(), name: id, platform: platform.clone(), os_version: "14", is_emulator: true, state: .EmulatorRunning }
+    }
     fn run_app(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str, _just_launch: bool) fails { ns.core.error.CliError } {}
     fn stop_app(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str) fails { ns.core.error.CliError } {}
     fn uninstall_app(_device_id: str, _platform: ns.core.model.PlatformKind, _app_id: str) fails { ns.core.error.CliError } {}
@@ -507,6 +514,9 @@ test "livesync_os_watch_attaches_tempdir_and_falls_back_when_no_roots" {
 
 priv layer EmptyDevicesBridge: ns.core.ports.DeviceBridge {
     fn list_devices(_pf: Option<ns.core.model.PlatformKind>, _inc: bool) -> Vec<ns.core.ports.DeviceInfo> fails { ns.core.error.CliError } { [] }
+    fn start_emulator(platform: ns.core.model.PlatformKind, _n: Option<str>) -> ns.core.ports.DeviceInfo fails { ns.core.error.CliError } {
+        fail ns.core.error.CliError.new(.DeviceNotFound, "NS_NO_AVD", "No ${platform.canonical_name()} emulator available.")
+    }
     fn install_app(_d: str, _p: ns.core.model.PlatformKind, _a: str) fails { ns.core.error.CliError } {}
     fn run_app(_d: str, _p: ns.core.model.PlatformKind, _a: str, _jl: bool) fails { ns.core.error.CliError } {}
     fn stop_app(_d: str, _p: ns.core.model.PlatformKind, _a: str) fails { ns.core.error.CliError } {}

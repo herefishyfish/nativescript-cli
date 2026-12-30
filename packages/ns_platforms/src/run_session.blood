@@ -26,7 +26,7 @@ pub struct TreeSnapshot {
 
 /// Default directory names excluded when snapshotting a NativeScript project source tree.
 pub fn default_ignore_dirs() -> Vec<str> {
-    ["node_modules", ".git", "platforms", ".ns-vite-build"]
+    ["node_modules", ".git", "platforms", ".ns-vite-build", ".gradle"]
 }
 
 /// Records an own-write path and mtime so `diff_snapshots` suppresses self-inflicted watch churn.
@@ -438,10 +438,10 @@ pub fn setup_vite_hmr_origin(
     platform: ns.core.model.PlatformKind,
     port: u16,
     is_emulator: bool,
-) -> str needs { ns.core.ports.ProcessRunner } fails { ns.core.error.CliError } {
+) -> str needs { std.sys.Fs, std.sys.Env, ns.core.ports.ProcessRunner } fails { ns.core.error.CliError } {
     match platform {
         .Android => {
-            let adb = ns.core.ports.ProcessRunner.which("adb") ?? "adb"
+            let adb = ns.platforms.devices.resolve_adb_program()
             let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
                 program: adb,
                 args: ["-s", device_id.clone(), "reverse", "tcp:$port", "tcp:$port"],
@@ -464,6 +464,7 @@ pub fn setup_hmr_session(
     build_path: str,
 ) -> (Option<str>, Option<str>) needs {
     std.sys.Fs,
+    std.sys.Env,
     ns.core.ports.ProcessRunner,
 } fails { ns.core.error.CliError } {
     if !req.hmr {
@@ -492,7 +493,7 @@ pub fn sync_changes_to_android(
     app_out_dir: str,
     changes: Vec<SyncChange>,
     port: u16,
-) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Random, ns.core.ports.ProcessRunner } fails { ns.core.error.CliError } {
+) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random, ns.core.ports.ProcessRunner } fails { ns.core.error.CliError } {
     if changes.is_empty() {
         return 0u64
     }
@@ -579,7 +580,7 @@ priv fn build_hook_json(req: ns.core.ports.WatchSessionRequest, files_count: u64
 priv fn sync_platform_changes(
     req: ns.core.ports.WatchSessionRequest,
     changes: Vec<SyncChange>,
-) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Random, ns.core.ports.ProcessRunner } fails { ns.core.error.CliError } {
+) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random, ns.core.ports.ProcessRunner } fails { ns.core.error.CliError } {
     if changes.is_empty() {
         return 0u64
     }
@@ -604,6 +605,7 @@ priv fn execute_watch_sync_cycle(
     own_writes: Map<str, i64>,
 ) -> WatchCycleOutcome needs {
     std.sys.Fs,
+    std.sys.Env,
     std.sys.Net,
     std.sys.Random,
     ns.core.ports.Bundler,
@@ -661,8 +663,10 @@ priv fn run_watch_loop_inner(
     mut report: ns.core.ports.WatchSessionReport,
 ) needs {
     std.sys.Fs,
+    std.sys.Env,
     std.sys.Net,
     std.sys.Clock,
+    std.sys.Process,
     std.sys.Random,
     std.sys.Signals,
     ns.core.ports.Bundler,
@@ -672,6 +676,10 @@ priv fn run_watch_loop_inner(
 } {
     let sig_watcher = open_termination_signal_watcher()
     defer close_termination_signal_watcher(move sig_watcher)
+
+    let log_child = spawn_watch_log_child(req)
+    defer close_watch_log_child(move log_child)
+    let log_buf = std.bytes.Bytes.new()
 
     let ignore = default_ignore_dirs()
     let prev_src = snapshot_tree_with_patterns(req.project_dir, ignore, extra_watch_patterns)
@@ -690,6 +698,7 @@ priv fn run_watch_loop_inner(
             })
             break
         }
+        log_child = drain_watch_log_child(move log_child, mut log_buf)
         if req.poll_interval_ms > 0u64 {
             std.sys.Clock.sleep(std.time.Duration { ns: req.poll_interval_ms.to_i64() * 1_000_000i64 })
         }
@@ -772,8 +781,10 @@ pub fn run_watch_loop(
     req: ns.core.ports.WatchSessionRequest,
 ) -> ns.core.ports.WatchSessionReport needs {
     std.sys.Fs,
+    std.sys.Env,
     std.sys.Net,
     std.sys.Clock,
+    std.sys.Process,
     std.sys.Random,
     std.sys.Signals,
     ns.core.ports.Bundler,

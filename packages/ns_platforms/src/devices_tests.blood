@@ -177,6 +177,7 @@ test "devices_adb_shell_injection_rejected_and_put_file_cleans_tmp_on_error" {
     provide {
         std.sys.Fs = std.sys.MemFs,
         std.sys.Env.Empty,
+        std.sys.Clock.Fixed,
         ns.core.progress.ProgressSink.Null,
         MockDeviceConfigLoader(st, ns.core.config.NativeScriptConfig {}),
         MockAdbRunner(st),
@@ -269,6 +270,7 @@ test "devices_deduplicates_running_avds_and_wires_devicectl" {
     provide {
         std.sys.Fs = std.sys.MemFs,
         std.sys.Env.Fixed(move env_map),
+        std.sys.Clock.Fixed,
         ns.core.progress.ProgressSink.Null,
         MockDeviceConfigLoader(st, ns.core.config.NativeScriptConfig {}),
         MockAdbRunner(st),
@@ -306,6 +308,7 @@ test "devices_physical_apple_devicectl_batching_stop_app_and_android_aab_bundlet
     provide {
         std.sys.Fs = std.sys.MemFs,
         std.sys.Env.Fixed(move bt_env),
+        std.sys.Clock.Fixed,
         ns.core.progress.ProgressSink.Null,
         MockDeviceConfigLoader(st, ns.core.config.NativeScriptConfig {}),
         MockAdbRunner(st),
@@ -389,6 +392,7 @@ test "custom_platform_config_loader_precedence_and_device_bridge_live_in" {
     provide {
         std.sys.Fs = std.sys.MemFs,
         std.sys.Env.Empty,
+        std.sys.Clock.Fixed,
         ns.core.progress.ProgressSink.Null,
         MockDeviceConfigLoader(st, custom_cfg),
         MockAdbRunner(st),
@@ -473,4 +477,320 @@ test "custom_platform_config_loader_precedence_and_device_bridge_live_in" {
         if c.contains("ns-win-runner") && c.contains(" debug ") && c.contains("--debug-brk") { saw_bin_debug = true }
     }
     assert saw_fb_run && saw_fb_open && saw_bin_install && saw_bin_run && saw_bin_open && saw_bin_debug
+}
+
+priv struct EmulatorMockState {
+    pub avds_stdout: str = ""
+    pub devices_polls: Vec<str> = []
+    pub devices_poll_idx: u64 = 0u64
+    pub boot_polls: Vec<str> = []
+    pub boot_poll_idx: u64 = 0u64
+    pub avd_name_stdout: str = ""
+    pub resolve_activity_stdout: str = ""
+    pub am_start_stdout: str = ""
+    pub am_start_exit: i32 = 0
+    pub monkey_stdout: str = ""
+    pub monkey_exit: i32 = 0
+    pub install_stdout: str = ""
+    pub uninstall_stdout: str = ""
+    pub which_map: Map<str, str> = Map.new()
+    pub calls: Vec<str> = []
+    pub spawn_envs: Vec<(str, str)> = []
+}
+
+priv layer EmulatorMockRunner(
+    state: std.sync.Shared<std.sync.Mutex<EmulatorMockState>>,
+): ns.core.ports.ProcessRunner {
+    fn run(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        let joined = std.text.join(spec.args, " ")
+        let out_text = state.with_mutex { mut s =>
+            s.calls.push("${spec.program} $joined")
+            if spec.env.get_view("NS_EMU_EXE") is .Some(exe) {
+                let avd = spec.env.get_view("NS_EMU_AVD").map { move v => v.to_owned() } ?? ""
+                s.spawn_envs.push((exe.to_owned(), avd))
+            }
+            if joined.contains(" install ") {
+                s.install_stdout.clone()
+            } else if joined.contains(" uninstall ") {
+                s.uninstall_stdout.clone()
+            } else {
+                ""
+            }
+        }
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: out_text, stderr: "" }
+    }
+
+    fn run_status(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        let joined = std.text.join(spec.args, " ")
+        state.with_mutex { mut s =>
+            s.calls.push("${spec.program} $joined")
+            if joined == "-list-avds" {
+                ns.core.ports.ProcessOutput { exit_code: 0, stdout: s.avds_stdout.clone(), stderr: "" }
+            } else if joined.contains("devices -l") {
+                let idx = s.devices_poll_idx
+                let out = if s.devices_polls.is_empty() {
+                    ""
+                } else if idx < s.devices_polls.len() {
+                    s.devices_poll_idx += 1u64
+                    s.devices_polls[idx].clone()
+                } else {
+                    s.devices_polls[s.devices_polls.len() - 1u64].clone()
+                }
+                ns.core.ports.ProcessOutput { exit_code: 0, stdout: out, stderr: "" }
+            } else if joined.contains("sys.boot_completed") {
+                let idx = s.boot_poll_idx
+                let out = if s.boot_polls.is_empty() {
+                    ""
+                } else if idx < s.boot_polls.len() {
+                    s.boot_poll_idx += 1u64
+                    s.boot_polls[idx].clone()
+                } else {
+                    s.boot_polls[s.boot_polls.len() - 1u64].clone()
+                }
+                ns.core.ports.ProcessOutput { exit_code: 0, stdout: out, stderr: "" }
+            } else if joined.contains("emu avd name") {
+                ns.core.ports.ProcessOutput { exit_code: 0, stdout: s.avd_name_stdout.clone(), stderr: "" }
+            } else if joined.contains("resolve-activity") {
+                ns.core.ports.ProcessOutput { exit_code: 0, stdout: s.resolve_activity_stdout.clone(), stderr: "" }
+            } else if joined.contains("'am' 'start'") {
+                ns.core.ports.ProcessOutput { exit_code: s.am_start_exit, stdout: s.am_start_stdout.clone(), stderr: "" }
+            } else if joined.contains("'monkey'") {
+                ns.core.ports.ProcessOutput { exit_code: s.monkey_exit, stdout: s.monkey_stdout.clone(), stderr: "" }
+            } else {
+                ns.core.ports.ProcessOutput { exit_code: 0, stdout: "", stderr: "" }
+            }
+        }
+    }
+
+    fn run_streaming(spec: ns.core.ports.ProcessSpec) -> i32 fails { ns.core.error.CliError } {
+        let joined = std.text.join(spec.args, " ")
+        state.with_mutex { mut s => s.calls.push("${spec.program} $joined") }
+        130
+    }
+
+    fn which(program: str) -> Option<str> {
+        state.with_mutex { mut s =>
+            match s.which_map.get_view(program) {
+                .Some(v) => .Some(v.to_owned())
+                .None => .None
+            }
+        }
+    }
+}
+
+test "devices_android_sdk_tool_discovery_and_detached_spawn_specs" {
+    let st = std.sync.Shared.new_mutex(EmulatorMockState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    // 1. ANDROID_HOME wins over ANDROID_SDK_ROOT and PATH.
+    let env_home = std.sys.EnvMap.empty()
+        .set("ANDROID_HOME", "/sdk-home")?
+        .set("ANDROID_SDK_ROOT", "/sdk-root")?
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move env_home),
+        EmulatorMockRunner(st),
+    } {
+        std.sys.Fs.make_dir_all("/sdk-home/platform-tools")?
+        std.sys.Fs.make_dir_all("/sdk-home/emulator")?
+        std.sys.write_text("/sdk-home/platform-tools/adb", "ADB")?
+        std.sys.write_text("/sdk-home/emulator/emulator", "EMU")?
+
+        let adb = resolve_adb_program()
+        let emu = resolve_emulator_program()
+        assert ns.fs.normalize_slashes(adb).ends_with("/sdk-home/platform-tools/adb")
+        assert emu.is_some()
+        assert ns.fs.normalize_slashes(emu ?? "").ends_with("/sdk-home/emulator/emulator")
+    }
+
+    // 2. ANDROID_SDK_ROOT fallback when ANDROID_HOME is unset.
+    let env_root = std.sys.EnvMap.empty().set("ANDROID_SDK_ROOT", "/sdk-root")?
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move env_root),
+        EmulatorMockRunner(st),
+    } {
+        std.sys.Fs.make_dir_all("/sdk-root/tools")?
+        std.sys.write_text("/sdk-root/tools/emulator", "LEGACY-EMU")?
+        let emu = resolve_emulator_program()
+        assert ns.fs.normalize_slashes(emu ?? "").ends_with("/sdk-root/tools/emulator")
+    }
+
+    // 3. OS default SDK dir fallback when ANDROID_HOME/ANDROID_SDK_ROOT/PATH are absent.
+    let env_default = std.sys.EnvMap.empty()
+        .set("LOCALAPPDATA", "/winlocal")?
+        .set("HOME", "/unixhome")?
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move env_default),
+        EmulatorMockRunner(st),
+    } {
+        for d in android_sdk_default_dirs() {
+            std.sys.Fs.make_dir_all(ns.fs.join_path(d, "platform-tools"))?
+            std.sys.Fs.make_dir_all(ns.fs.join_path(d, "emulator"))?
+            std.sys.write_text(ns.fs.join_path3(d, "platform-tools", "adb"), "ADB")?
+            std.sys.write_text(ns.fs.join_path3(d, "emulator", "emulator"), "EMU")?
+        }
+        assert resolve_adb_program() != "adb"
+        assert resolve_emulator_program().is_some()
+    }
+
+    // 4. Detached spawn specs pass exe & AVD via env vars with literal $env: / $ syntax (no double dollar).
+    let win_spec = build_android_emulator_spawn_spec("C:\\Sdk\\emulator\\emulator.exe", "Medium_Phone_API_36.1", true)
+    assert win_spec.program == "powershell.exe"
+    let win_cmd = win_spec.args[3]
+    assert win_cmd.contains("$$env:NS_EMU_EXE") && !win_cmd.contains("$$$$")
+    assert win_cmd.contains("$$env:NS_EMU_AVD")
+    assert win_spec.env.get_view("NS_EMU_EXE").map { move v => v.to_owned() } == .Some("C:\\Sdk\\emulator\\emulator.exe")
+    assert win_spec.env.get_view("NS_EMU_AVD").map { move v => v.to_owned() } == .Some("Medium_Phone_API_36.1")
+
+    let unix_spec = build_android_emulator_spawn_spec("/sdk/emulator/emulator", "Pixel_8", false)
+    assert unix_spec.program == "/bin/sh"
+    assert unix_spec.args[1].contains("nohup") && unix_spec.args[1].contains("$$NS_EMU_EXE") && !unix_spec.args[1].contains("$$$$")
+}
+
+test "devices_start_emulator_android_polling_reuse_and_errors" {
+    let st = std.sync.Shared.new_mutex(EmulatorMockState {
+        avds_stdout: "INFO    | Storing crashdata in: /tmp\nMedium_Phone_API_36.1\nns_aot_emu\n",
+        devices_polls: [
+            "List of devices attached\n192.168.1.5:5555 device model:Pixel_7\n",
+            "List of devices attached\n192.168.1.5:5555 device model:Pixel_7\nemulator-5554 offline\n",
+            "List of devices attached\n192.168.1.5:5555 device model:Pixel_7\nemulator-5554 device model:sdk_gphone64_x86_64\n",
+        ],
+        boot_polls: ["\n", "1\r\n"],
+        avd_name_stdout: "ns_aot_emu\nOK\n",
+    })
+    defer std.sync.Shared.release_mutex(move st)
+
+    let env_map = std.sys.EnvMap.empty().set("ANDROID_HOME", "/sdk")?
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move env_map),
+        std.sys.Clock.Fixed,
+        ns.core.progress.ProgressSink.Null,
+        EmulatorMockRunner(st),
+    } {
+        std.sys.Fs.make_dir_all("/sdk/platform-tools")?
+        std.sys.Fs.make_dir_all("/sdk/emulator")?
+        std.sys.write_text("/sdk/platform-tools/adb", "ADB")?
+        std.sys.write_text("/sdk/emulator/emulator", "EMU")?
+
+        let avds = parse_emulator_list_avds("INFO    | info\nMedium_Phone_API_36.1\nWARNING | warn\nns_aot_emu\n")
+        assert avds.len() == 2 && avds[0] == "Medium_Phone_API_36.1" && avds[1] == "ns_aot_emu"
+
+        // Boot specific requested AVD with polling (offline -> device, boot "" -> "1").
+        let booted = start_android_emulator_with_config(.Some("ns_aot_emu"), 10_000i64, 0u64, .Some(6u64))?
+        assert booted.id == "emulator-5554"
+        assert booted.platform == .Android
+        assert booted.is_emulator
+        assert booted.state == .EmulatorRunning
+
+        // Calling again for the already-booted AVD reuses it without spawning a second emulator!
+        let reused = start_android_emulator_with_config(.Some("ns_aot_emu"), 10_000i64, 0u64, .Some(3u64))?
+        assert reused.id == "emulator-5554"
+
+        // Unknown AVD name fails with NS_AVD_NOT_FOUND.
+        let bad_avd = try start_android_emulator_with_config(.Some("DoesNotExist"), 5_000i64, 0u64, .Some(2u64))
+        assert bad_avd.is_err()
+    }
+
+    let spawns = st.with_mutex { mut s => s.spawn_envs.clone() }
+    assert spawns.len() == 1u64
+    assert spawns[0].1 == "ns_aot_emu"
+
+    // Timeout case when boot never reaches "1".
+    let st_to = std.sync.Shared.new_mutex(EmulatorMockState {
+        avds_stdout: "Pixel_8\n",
+        devices_polls: ["List of devices attached\nemulator-5556 device model:Pixel_8\n"],
+        boot_polls: ["0\n"],
+    })
+    defer std.sync.Shared.release_mutex(move st_to)
+    let env_to = std.sys.EnvMap.empty().set("ANDROID_HOME", "/sdk")?
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move env_to),
+        std.sys.Clock.Fixed,
+        ns.core.progress.ProgressSink.Null,
+        EmulatorMockRunner(st_to),
+    } {
+        std.sys.Fs.make_dir_all("/sdk/platform-tools")?
+        std.sys.Fs.make_dir_all("/sdk/emulator")?
+        std.sys.write_text("/sdk/platform-tools/adb", "ADB")?
+        std.sys.write_text("/sdk/emulator/emulator", "EMU")?
+        let res = try start_android_emulator_with_config(.None, 5_000i64, 0u64, .Some(2u64))
+        assert res.is_err()
+    }
+}
+
+test "devices_apple_simulator_selection_and_android_launch_error_detection" {
+    let sims: Vec<ns.core.ports.DeviceInfo> = [
+        ns.core.ports.DeviceInfo { id: "SIM-OLD", name: "iPhone 15", platform: .Ios, os_version: "17.5", is_emulator: true, state: .EmulatorAvailable },
+        ns.core.ports.DeviceInfo { id: "SIM-IPAD", name: "iPad Pro", platform: .Ios, os_version: "18.2", is_emulator: true, state: .EmulatorAvailable },
+        ns.core.ports.DeviceInfo { id: "SIM-NEW", name: "iPhone 16 Pro", platform: .Ios, os_version: "18.2", is_emulator: true, state: .EmulatorAvailable },
+        ns.core.ports.DeviceInfo { id: "SIM-VIS", name: "Apple Vision Pro", platform: .VisionOs, os_version: "2.1", is_emulator: true, state: .EmulatorAvailable },
+    ]
+    assert select_apple_simulator(sims, .Ios, .None).map { move d => d.id } == .Some("SIM-NEW")
+    assert select_apple_simulator(sims, .Ios, .Some("SIM-OLD")).map { move d => d.id } == .Some("SIM-OLD")
+    assert select_apple_simulator(sims, .Ios, .Some("ipad pro")).map { move d => d.id } == .Some("SIM-IPAD")
+    assert select_apple_simulator(sims, .VisionOs, .None).map { move d => d.id } == .Some("SIM-VIS")
+    assert select_apple_simulator(sims, .Tvos, .None).is_none()
+
+    // Launchable activity resolution & silent error detection.
+    let brief = "priority=0 preferredOrder=0 match=0x108000\norg.nativescript.fosiaudio/com.tns.NativeScriptActivity\n"
+    assert parse_android_launchable_activity(brief, "org.nativescript.fosiaudio") == .Some("org.nativescript.fosiaudio/com.tns.NativeScriptActivity")
+    let short_act = "org.nativescript.custom/.MainActivity\n"
+    assert parse_android_launchable_activity(short_act, "org.nativescript.custom") == .Some("org.nativescript.custom/.MainActivity")
+    assert parse_android_launchable_activity("No activity found\n", "org.nativescript.custom").is_none()
+
+    assert android_command_output_error("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]", "").is_some()
+    assert android_command_output_error("** No activities found to run, monkey aborted.", "").is_some()
+    assert android_command_output_error("Error type 3\nError: Activity class {a/b} does not exist.", "").is_some()
+    assert android_command_output_error("Success", "").is_none()
+
+    // Verify DeviceBridge.run_app uses resolved activity, falls back to monkey, and rejects silent failures.
+    let st = std.sync.Shared.new_mutex(EmulatorMockState {
+        resolve_activity_stdout: "priority=0\norg.nativescript.demo/.CustomLauncherActivity\n",
+        am_start_stdout: "Starting: Intent { act=android.intent.action.MAIN cmp=org.nativescript.demo/.CustomLauncherActivity }\n",
+    })
+    defer std.sync.Shared.release_mutex(move st)
+
+    let dummy_cfg_st = std.sync.Shared.new_mutex(MockAdbState {})
+    defer std.sync.Shared.release_mutex(move dummy_cfg_st)
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Empty,
+        std.sys.Clock.Fixed,
+        ns.core.progress.ProgressSink.Null,
+        MockDeviceConfigLoader(dummy_cfg_st, ns.core.config.NativeScriptConfig {}),
+        EmulatorMockRunner(st),
+        DeviceBridge.LiveIn(.None),
+    } {
+        ns.core.ports.DeviceBridge.run_app("emulator-5554", .Android, "org.nativescript.demo", false)?
+
+        // Silent monkey failure (exit 0 + "No activities found to run") MUST fail!
+        st.with_mutex { mut s =>
+            s.resolve_activity_stdout = ""
+            s.monkey_stdout = "** No activities found to run, monkey aborted.\n"
+        }
+        assert (try ns.core.ports.DeviceBridge.run_app("emulator-5554", .Android, "org.nativescript.demo", true)).is_err()
+
+        // Silent install failure (exit 0 + "Failure [INSTALL_FAILED_...]") MUST fail!
+        st.with_mutex { mut s => s.install_stdout = "Failure [INSTALL_FAILED_VERSION_DOWNGRADE]\n" }
+        assert (try ns.core.ports.DeviceBridge.install_app("emulator-5554", .Android, "/app.apk")).is_err()
+
+        // Ctrl-C (exit 130) on logcat stream exits cleanly without error!
+        ns.core.ports.DeviceBridge.stream_logs("emulator-5554", .Android, .Some("org.nativescript.demo"))?
+    }
+
+    let calls = st.with_mutex { mut s => s.calls.clone() }
+    let saw_custom_am = false
+    let saw_logcat_t1 = false
+    for c in calls {
+        if c.contains("'am' 'start'") && c.contains("org.nativescript.demo/.CustomLauncherActivity") { saw_custom_am = true }
+        if c.contains("logcat -v time -T 1 JS:V TNS.Native:V TNS.Java:V") { saw_logcat_t1 = true }
+    }
+    assert saw_custom_am && saw_logcat_t1
 }

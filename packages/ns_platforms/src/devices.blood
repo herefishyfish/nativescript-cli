@@ -1,7 +1,7 @@
 namespace ns.platforms.devices
 
-priv fn adb_program() -> str needs { ns.core.ports.ProcessRunner } {
-    ns.core.ports.ProcessRunner.which("adb") ?? "adb"
+priv fn adb_program() -> str needs { std.sys.Fs, std.sys.Env, ns.core.ports.ProcessRunner } {
+    resolve_adb_program()
 }
 
 priv fn unsupported_device_op(op: str, custom_name: str) -> ns.core.error.CliError {
@@ -54,57 +54,6 @@ priv fn apple_app_data_dir(
         args: ["simctl", "get_app_container", device_id.clone(), valid_app, "data"],
     })?
     out.stdout.trim()
-}
-
-priv fn avd_home_dir() -> Option<str> needs { std.sys.Env } {
-    if std.sys.Env.var("ANDROID_AVD_HOME") is .Some(dir) && !dir.trim().is_empty() {
-        return .Some(dir.trim())
-    }
-    if std.sys.Env.var("ANDROID_SDK_HOME") is .Some(sdk_home) && !sdk_home.trim().is_empty() {
-        return .Some(ns.fs.join_path(sdk_home.trim(), ".android/avd"))
-    }
-    let home: Option<str> = match std.sys.Env.var("HOME") {
-        .Some(h) if !h.trim().is_empty() => .Some(h)
-        _ => std.sys.Env.var("USERPROFILE")
-    }
-    match home {
-        .Some(h) if !h.trim().is_empty() => .Some(ns.fs.join_path(h.trim(), ".android/avd"))
-        _ => .None
-    }
-}
-
-priv fn scan_available_avds() -> Vec<ns.core.ports.DeviceInfo> needs { std.sys.Fs, std.sys.Env } {
-    let out: Vec<ns.core.ports.DeviceInfo> = []
-    let .Some(avd_dir) = avd_home_dir() else { return out }
-    if !ns.fs.is_dir(avd_dir) {
-        return out
-    }
-    for entry in (try std.sys.Fs.list(avd_dir)).ok() ?? [] {
-        if entry.kind is .File && entry.name.ends_with(".ini") {
-            let stem_v: view str = entry.name[0..(entry.name.len() - 4)]
-            let avd_name = stem_v.to_owned()
-            let content = ns.fs.read_text_opt(ns.fs.join_path(avd_dir, entry.name)) ?? ""
-            out.push(parse_avd_ini(avd_name, content))
-        }
-    }
-    out
-}
-
-priv fn query_running_avd_name(adb: str, serial: str) -> Option<str> needs { ns.core.ports.ProcessRunner } {
-    let .Some(out) = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
-        program: adb.clone(),
-        args: ["-s", serial.clone(), "emu", "avd", "name"],
-    })).ok() else { return .None }
-    if out.exit_code != 0 {
-        return .None
-    }
-    for raw_line in out.stdout.lines() {
-        let trimmed = raw_line.trim()
-        if !trimmed.is_empty() && trimmed != "OK" {
-            return .Some(trimmed)
-        }
-    }
-    .None
 }
 
 priv fn platform_matches_filter(p: ns.core.model.PlatformKind, filter: Option<ns.core.model.PlatformKind>) -> bool {
@@ -406,6 +355,7 @@ pub layer DeviceBridge.LiveIn(project_dir: Option<str>): ns.core.ports.DeviceBri
     needs {
         std.sys.Fs,
         std.sys.Env,
+        std.sys.Clock,
         ns.core.ports.ConfigLoader,
         ns.core.ports.ProcessRunner,
         ns.core.progress.ProgressSink,
@@ -443,11 +393,33 @@ pub layer DeviceBridge.LiveIn(project_dir: Option<str>): ns.core.ports.DeviceBri
                 }
             }
             if include_available_emulators {
+                let added_avd_keys: Set<str> = Set.new()
                 for avd in scan_available_avds() {
-                    if !running_avd_keys.contains(std.text.ascii_lower_str(avd.id))
-                        && !running_avd_keys.contains(std.text.ascii_lower_str(avd.name))
-                    {
+                    let low_id = std.text.ascii_lower_str(avd.id)
+                    let low_name = std.text.ascii_lower_str(avd.name)
+                    if !running_avd_keys.contains(low_id) && !running_avd_keys.contains(low_name) {
+                        let _ = added_avd_keys.insert(low_id)
+                        let _ = added_avd_keys.insert(low_name)
                         result.push(avd.clone())
+                    }
+                }
+                for avd_name in list_emulator_avd_names() {
+                    let low_id = std.text.ascii_lower_str(avd_name)
+                    let low_disp = std.text.ascii_lower_str(avd_name.replace("_", " "))
+                    if !running_avd_keys.contains(low_id)
+                        && !running_avd_keys.contains(low_disp)
+                        && !added_avd_keys.contains(low_id)
+                        && !added_avd_keys.contains(low_disp)
+                    {
+                        let _ = added_avd_keys.insert(low_id)
+                        result.push(ns.core.ports.DeviceInfo {
+                            id: avd_name.clone(),
+                            name: avd_name.replace("_", " "),
+                            platform: .Android,
+                            os_version: "",
+                            is_emulator: true,
+                            state: .EmulatorAvailable,
+                        })
                     }
                 }
             }
@@ -472,6 +444,13 @@ pub layer DeviceBridge.LiveIn(project_dir: Option<str>): ns.core.ports.DeviceBri
         result
     }
 
+    fn start_emulator(
+        platform: ns.core.model.PlatformKind,
+        name: Option<str>,
+    ) -> ns.core.ports.DeviceInfo fails { ns.core.error.CliError } {
+        start_emulator_live(platform, name)?
+    }
+
     fn install_app(device_id: str, platform: ns.core.model.PlatformKind, artifact_path: str) fails { ns.core.error.CliError } {
         ns.core.progress.ProgressSink.emit(.StageStart { stage: "install", detail: "Installing $artifact_path onto $device_id" })
         match platform {
@@ -480,10 +459,17 @@ pub layer DeviceBridge.LiveIn(project_dir: Option<str>): ns.core.ports.DeviceBri
                     let apks_out = ns.platforms.android_bundletool.default_apks_output_path(artifact_path)
                     ns.platforms.android_bundletool.build_and_install_aab(artifact_path, device_id, apks_out)?
                 } else {
-                    let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                    let out = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
                         program: adb_program(),
                         args: ["-s", device_id.clone(), "install", "-r", artifact_path.clone()],
                     })?
+                    if android_command_output_error(out.stdout, out.stderr) is .Some(err_line) {
+                        fail ns.core.error.CliError.new(
+                            .DeviceActionFailed,
+                            "NS_ANDROID_INSTALL_FAILED",
+                            "Failed to install $artifact_path on $device_id: $err_line",
+                        )
+                    }
                 }
             }
             .Ios | .VisionOs | .Tvos => {
@@ -509,15 +495,56 @@ pub layer DeviceBridge.LiveIn(project_dir: Option<str>): ns.core.ports.DeviceBri
         let valid_app = ns.core.validate_app_id(app_id)?
         match platform {
             .Android => {
-                let tokens: Vec<str> = if just_launch {
-                    ["monkey", "-p", valid_app.clone(), "-c", "android.intent.category.LAUNCHER", "1"]
-                } else {
-                    ["am", "start", "-n", "$valid_app/com.tns.NativeScriptActivity"]
+                let adb = adb_program()
+                let launched = false
+                let resolve_opt = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+                    program: adb.clone(),
+                    args: build_adb_remote_args(
+                        device_id,
+                        "shell",
+                        ["cmd", "package", "resolve-activity", "--brief", "-c", "android.intent.category.LAUNCHER", valid_app.clone()],
+                    ),
+                })).ok()
+                if resolve_opt is .Some(res_out) && res_out.exit_code == 0 {
+                    if parse_android_launchable_activity(res_out.stdout, valid_app) is .Some(component) {
+                        let am_out = ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+                            program: adb.clone(),
+                            args: build_adb_remote_args(
+                                device_id,
+                                "shell",
+                                ["am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n", component],
+                            ),
+                        })?
+                        if am_out.exit_code == 0 && android_command_output_error(am_out.stdout, am_out.stderr).is_none() {
+                            launched = true
+                        }
+                    }
                 }
-                let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
-                    program: adb_program(),
-                    args: build_adb_remote_args(device_id, "shell", tokens),
-                })?
+                if !launched {
+                    let monkey_out = ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+                        program: adb,
+                        args: build_adb_remote_args(
+                            device_id,
+                            "shell",
+                            ["monkey", "-p", valid_app.clone(), "-c", "android.intent.category.LAUNCHER", "1"],
+                        ),
+                    })?
+                    if monkey_out.exit_code != 0 {
+                        let detail = if !monkey_out.stderr.trim().is_empty() { monkey_out.stderr.trim() } else { monkey_out.stdout.trim() }
+                        fail ns.core.error.CliError.new(
+                            .DeviceActionFailed,
+                            "NS_LAUNCH_FAILED",
+                            "Failed to launch Android app '$valid_app' on $device_id: $detail",
+                        )
+                    }
+                    if android_command_output_error(monkey_out.stdout, monkey_out.stderr) is .Some(err_line) {
+                        fail ns.core.error.CliError.new(
+                            .DeviceActionFailed,
+                            "NS_LAUNCH_FAILED",
+                            "Failed to launch Android app '$valid_app' on $device_id: $err_line",
+                        )
+                    }
+                }
             }
             .Ios | .VisionOs | .Tvos => {
                 ns.platforms.apple.ensure_macos("Launching Apple app")?
@@ -582,10 +609,17 @@ pub layer DeviceBridge.LiveIn(project_dir: Option<str>): ns.core.ports.DeviceBri
         let valid_app = ns.core.validate_app_id(app_id)?
         match platform {
             .Android => {
-                let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+                let out = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
                     program: adb_program(),
-                    args: ["-s", device_id.clone(), "uninstall", valid_app],
+                    args: ["-s", device_id.clone(), "uninstall", valid_app.clone()],
                 })?
+                if android_command_output_error(out.stdout, out.stderr) is .Some(err_line) {
+                    fail ns.core.error.CliError.new(
+                        .DeviceActionFailed,
+                        "NS_ANDROID_UNINSTALL_FAILED",
+                        "Failed to uninstall '$valid_app' from $device_id: $err_line",
+                    )
+                }
             }
             .Ios | .VisionOs | .Tvos => {
                 ns.platforms.apple.ensure_macos("Uninstalling Apple app")?
@@ -762,22 +796,23 @@ pub layer DeviceBridge.LiveIn(project_dir: Option<str>): ns.core.ports.DeviceBri
                 let args: Vec<str> = ["-s", device_id.clone(), "logcat", "-v", "time"]
                 if app_id is .Some(aid) && !aid.trim().is_empty() {
                     let valid_app = ns.core.validate_app_id(aid)?
-                    let pid_opt = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
-                        program: adb.clone(),
-                        args: build_adb_remote_args(device_id, "shell", ["pidof", "-s", valid_app]),
-                    })).ok()
-                    if pid_opt is .Some(pid_out) && pid_out.exit_code == 0 {
-                        let pid_str = pid_out.stdout.trim()
-                        if ns.core.is_ascii_digits(pid_str) { args.push("--pid=$pid_str") }
+                    if query_android_app_pid(adb, device_id, valid_app, 3u64, 250u64) is .Some(pid_str) {
+                        args.push("--pid=$pid_str")
                     }
                 }
+                args.push("-T")
+                args.push("1")
                 args.push("JS:V")
                 args.push("TNS.Native:V")
+                args.push("TNS.Java:V")
+                args.push("System.err:V")
+                args.push("chromium:V")
+                args.push("AndroidRuntime:E")
                 args.push("*:S")
                 let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
                     program: adb, args, stream_tag: .Some("logcat"),
                 })?
-                if code != 0 { fail ns.core.error.process_failed("adb logcat", code, "logcat stream exited abnormally") }
+                if code != 0 && code != 130 { fail ns.core.error.process_failed("adb logcat", code, "logcat stream exited abnormally") }
             }
             .Ios | .VisionOs | .Tvos => {
                 ns.platforms.apple.ensure_macos("Streaming Apple simulator logs")?
@@ -789,7 +824,7 @@ pub layer DeviceBridge.LiveIn(project_dir: Option<str>): ns.core.ports.DeviceBri
                 let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
                     program: "xcrun", args, stream_tag: .Some("simctl-log"),
                 })?
-                if code != 0 { fail ns.core.error.process_failed("xcrun simctl", code, "simulator log stream exited abnormally") }
+                if code != 0 && code != 130 { fail ns.core.error.process_failed("xcrun simctl", code, "simulator log stream exited abnormally") }
             }
             .Custom(name) => fail unsupported_device_op("Log streaming", name)
         }
@@ -804,7 +839,15 @@ pub layer DeviceBridge.LiveIn(project_dir: Option<str>): ns.core.ports.DeviceBri
                     program: adb.clone(),
                     args: ["-s", device_id.clone(), "forward", "tcp:$port", "localabstract:$valid_app-inspectorServer"],
                 })?
+                let _ = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+                    program: adb.clone(),
+                    args: build_adb_remote_args(device_id, "shell", ["touch", "/data/local/tmp/$valid_app-debugger-started"]),
+                })).ok()
                 if brk {
+                    let _ = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+                        program: adb.clone(),
+                        args: build_adb_remote_args(device_id, "shell", ["touch", "/data/local/tmp/$valid_app-debugbreak"]),
+                    })).ok()
                     let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
                         program: adb,
                         args: build_adb_remote_args(device_id, "shell", ["am", "broadcast", "-a", "$valid_app-debug", "--ez", "debugBrk", "true"]),

@@ -1,0 +1,665 @@
+namespace ns.platforms.devices
+
+/// Default emulator boot timeout (120 seconds) and poll interval (2 seconds).
+pub const DEFAULT_EMULATOR_BOOT_TIMEOUT_MS: i64 = 120_000i64
+pub const DEFAULT_EMULATOR_POLL_INTERVAL_MS: u64 = 2_000u64
+
+priv fn env_non_empty(key: str) -> Option<str> needs { std.sys.Env } {
+    match ns.fs.env_var_ci(key) {
+        .Some(v) if !v.trim().is_empty() => .Some(v.trim())
+        _ => .None
+    }
+}
+
+/// Returns OS-specific default Android SDK directories (`%LOCALAPPDATA%\Android\Sdk` on Windows,
+/// `~/Library/Android/sdk` on macOS, `~/Android/Sdk` on Linux).
+pub fn android_sdk_default_dirs() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    match std.os.target() {
+        .Windows => {
+            if env_non_empty("LOCALAPPDATA") is .Some(local_app) {
+                dirs.push(ns.fs.join_path3(local_app, "Android", "Sdk"))
+            }
+            if env_non_empty("USERPROFILE") is .Some(prof) {
+                let fallback = ns.fs.join_path(prof, "AppData\\Local\\Android\\Sdk")
+                if !dirs.contains(fallback) {
+                    dirs.push(fallback)
+                }
+            }
+        }
+        .MacOs => {
+            if env_non_empty("HOME") is .Some(home) {
+                dirs.push(ns.fs.join_path3(home, "Library", "Android/sdk"))
+            }
+        }
+        _ => {
+            if env_non_empty("HOME") is .Some(home) {
+                dirs.push(ns.fs.join_path3(home, "Android", "Sdk"))
+                dirs.push(ns.fs.join_path3(home, "Android", "sdk"))
+            }
+        }
+    }
+    dirs
+}
+
+priv fn find_sdk_tool_in_dir(sdk_dir: str, subdir: str, tool_name: str) -> Option<str> needs { std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let exe_path = ns.fs.join_path3(sdk_dir, subdir, "$tool_name.exe")
+        if ns.fs.is_file(exe_path) {
+            return .Some(exe_path)
+        }
+    }
+    let plain_path = ns.fs.join_path3(sdk_dir, subdir, tool_name)
+    if ns.fs.is_file(plain_path) {
+        return .Some(plain_path)
+    }
+    .None
+}
+
+/// Resolves an Android SDK executable (`platform-tools/adb` or `emulator/emulator`) checking:
+/// 1. `ANDROID_HOME`
+/// 2. `ANDROID_SDK_ROOT`
+/// 3. `PATH` via `ProcessRunner.which`
+/// 4. OS default Android SDK directories (`%LOCALAPPDATA%\Android\Sdk`, `~/Library/Android/sdk`, `~/Android/Sdk`)
+pub fn resolve_android_sdk_tool(
+    subdir: str,
+    tool_name: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, ns.core.ports.ProcessRunner } {
+    if env_non_empty("ANDROID_HOME") is .Some(sdk_home) {
+        if find_sdk_tool_in_dir(sdk_home, subdir, tool_name) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    if env_non_empty("ANDROID_SDK_ROOT") is .Some(sdk_root) {
+        if find_sdk_tool_in_dir(sdk_root, subdir, tool_name) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    if ns.core.ports.ProcessRunner.which(tool_name) is .Some(on_path) {
+        let trimmed = on_path.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    for default_dir in android_sdk_default_dirs() {
+        if find_sdk_tool_in_dir(default_dir, subdir, tool_name) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+/// Resolves `adb` executable path via Android SDK discovery, falling back to bare `"adb"`.
+pub fn resolve_adb_program() -> str needs { std.sys.Fs, std.sys.Env, ns.core.ports.ProcessRunner } {
+    resolve_android_sdk_tool("platform-tools", "adb") ?? "adb"
+}
+
+/// Resolves the Android `emulator` executable path via Android SDK discovery
+/// (checking `<sdk>/emulator/emulator[.exe]`, `PATH`, OS defaults, and legacy `<sdk>/tools/emulator[.exe]`).
+pub fn resolve_emulator_program() -> Option<str> needs { std.sys.Fs, std.sys.Env, ns.core.ports.ProcessRunner } {
+    match resolve_android_sdk_tool("emulator", "emulator") {
+        .Some(found) => .Some(found)
+        .None => resolve_android_sdk_tool("tools", "emulator")
+    }
+}
+
+/// Queries the running PID of an Android app via `adb -s <serial> shell pidof -s <app_id>`,
+/// optionally retrying briefly right after launch if the process is still starting.
+pub fn query_android_app_pid(
+    adb: str,
+    device_id: str,
+    valid_app: str,
+    max_attempts: u64,
+    retry_delay_ms: u64,
+) -> Option<str> needs { std.sys.Clock, ns.core.ports.ProcessRunner } {
+    let attempts = if max_attempts == 0u64 { 1u64 } else { max_attempts }
+    let i: u64 = 0u64
+    while i < attempts {
+        let pid_opt = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+            program: adb.clone(),
+            args: build_adb_remote_args(device_id, "shell", ["pidof", "-s", valid_app.clone()]),
+        })).ok()
+        if pid_opt is .Some(pid_out) && pid_out.exit_code == 0 {
+            let pid_str = pid_out.stdout.trim()
+            if ns.core.is_ascii_digits(pid_str) {
+                return .Some(pid_str)
+            }
+        }
+        i += 1u64
+        if i < attempts && retry_delay_ms > 0u64 {
+            std.sys.Clock.sleep(std.time.Duration { ns: retry_delay_ms.to_i64() * 1_000_000i64 })
+        }
+    }
+    .None
+}
+
+/// Resolves the Android AVD home directory (`ANDROID_AVD_HOME`, `ANDROID_SDK_HOME/.android/avd`, or `~/.android/avd`).
+pub fn avd_home_dir() -> Option<str> needs { std.sys.Env } {
+    if env_non_empty("ANDROID_AVD_HOME") is .Some(dir) {
+        return .Some(dir)
+    }
+    if env_non_empty("ANDROID_SDK_HOME") is .Some(sdk_home) {
+        return .Some(ns.fs.join_path(sdk_home, ".android/avd"))
+    }
+    let home: Option<str> = match env_non_empty("HOME") {
+        .Some(h) => .Some(h)
+        .None => env_non_empty("USERPROFILE")
+    }
+    match home {
+        .Some(h) => .Some(ns.fs.join_path(h, ".android/avd"))
+        .None => .None
+    }
+}
+
+/// Scans `~/.android/avd/*.ini` into available Android emulator `DeviceInfo` records.
+pub fn scan_available_avds() -> Vec<ns.core.ports.DeviceInfo> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<ns.core.ports.DeviceInfo> = []
+    let .Some(avd_dir) = avd_home_dir() else { return out }
+    if !ns.fs.is_dir(avd_dir) {
+        return out
+    }
+    for entry in (try std.sys.Fs.list(avd_dir)).ok() ?? [] {
+        if entry.kind is .File && entry.name.ends_with(".ini") {
+            let stem_v: view str = entry.name[0..(entry.name.len() - 4)]
+            let avd_name = stem_v.to_owned()
+            let content = ns.fs.read_text_opt(ns.fs.join_path(avd_dir, entry.name)) ?? ""
+            out.push(parse_avd_ini(avd_name, content))
+        }
+    }
+    out
+}
+
+/// Queries `adb -s <serial> emu avd name` to resolve the AVD name of a running Android emulator.
+pub fn query_running_avd_name(adb: str, serial: str) -> Option<str> needs { ns.core.ports.ProcessRunner } {
+    let .Some(out) = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+        program: adb.clone(),
+        args: ["-s", serial.clone(), "emu", "avd", "name"],
+    })).ok() else { return .None }
+    if out.exit_code != 0 {
+        return .None
+    }
+    for raw_line in out.stdout.lines() {
+        let trimmed = raw_line.trim()
+        if !trimmed.is_empty() && trimmed != "OK" {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+/// Queries available AVD names via `emulator -list-avds`.
+pub fn list_emulator_avd_names() -> Vec<str> needs { std.sys.Fs, std.sys.Env, ns.core.ports.ProcessRunner } {
+    let .Some(emu_bin) = resolve_emulator_program() else { return [] }
+    let .Some(out) = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+        program: emu_bin,
+        args: ["-list-avds"],
+    })).ok() else { return [] }
+    if out.exit_code != 0 {
+        return []
+    }
+    parse_emulator_list_avds(out.stdout)
+}
+
+priv fn avd_name_matches(candidate: str, query: str) -> bool {
+    let c_low = std.text.ascii_lower_str(candidate.trim())
+    let q_low = std.text.ascii_lower_str(query.trim())
+    if c_low == q_low {
+        return true
+    }
+    c_low.replace("_", " ") == q_low.replace("_", " ")
+}
+
+priv fn validate_avd_name(avd_name: str) -> str fails { ns.core.error.CliError } {
+    let trimmed = avd_name.trim()
+    if trimmed.is_empty() {
+        fail ns.core.error.usage("Android AVD name must not be empty.")
+    }
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) < 32u8 {
+            fail ns.core.error.usage("Invalid control character in Android AVD name.")
+        }
+    }
+    trimmed
+}
+
+/// Builds a detached `ProcessSpec` that launches `emulator -avd <avd_name>` without holding
+/// inherited stdout/stderr pipe handles open so the CLI returns immediately.
+/// Arguments are passed through environment variables (`NS_EMU_EXE`, `NS_EMU_AVD`) to prevent shell injection.
+pub fn build_android_emulator_spawn_spec(
+    emu_bin: str,
+    avd_name: str,
+    is_windows: bool,
+) -> ns.core.ports.ProcessSpec {
+    let env: Map<str, str> = Map.new()
+    env.insert("NS_EMU_EXE", emu_bin.clone())
+    env.insert("NS_EMU_AVD", avd_name.clone())
+    if is_windows {
+        ns.core.ports.ProcessSpec {
+            program: "powershell.exe",
+            args: [
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Process -FilePath $$env:NS_EMU_EXE -ArgumentList @('-avd', $$env:NS_EMU_AVD) -ErrorAction Stop",
+            ],
+            env,
+        }
+    } else {
+        ns.core.ports.ProcessSpec {
+            program: "/bin/sh",
+            args: [
+                "-c",
+                "nohup \"$$NS_EMU_EXE\" -avd \"$$NS_EMU_AVD\" >/dev/null 2>&1 </dev/null &",
+            ],
+            env,
+        }
+    }
+}
+
+/// Returns `true` when `adb -s <serial> shell getprop sys.boot_completed` reports `"1"`.
+pub fn is_android_boot_completed(adb: str, serial: str) -> bool needs { ns.core.ports.ProcessRunner } {
+    let .Some(out) = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+        program: adb.clone(),
+        args: ["-s", serial.clone(), "shell", "getprop", "sys.boot_completed"],
+    })).ok() else { return false }
+    out.exit_code == 0 && out.stdout.trim() == "1"
+}
+
+priv fn list_adb_devices_now(adb: str) -> Vec<ns.core.ports.DeviceInfo> needs { ns.core.ports.ProcessRunner } {
+    let .Some(out) = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+        program: adb.clone(),
+        args: ["devices", "-l"],
+    })).ok() else { return [] }
+    if out.exit_code != 0 {
+        return []
+    }
+    parse_adb_devices(out.stdout)
+}
+
+priv fn find_running_android_avd(
+    adb: str,
+    devs: Vec<ns.core.ports.DeviceInfo>,
+    target_avd: str,
+) -> Option<ns.core.ports.DeviceInfo> needs { ns.core.ports.ProcessRunner } {
+    for d in devs {
+        if !d.is_emulator {
+            continue
+        }
+        if avd_name_matches(d.id, target_avd) || avd_name_matches(d.name, target_avd) {
+            return .Some(d.clone())
+        }
+        if d.state is .EmulatorRunning {
+            if query_running_avd_name(adb, d.id) is .Some(running_name) {
+                if avd_name_matches(running_name, target_avd) {
+                    return .Some(d.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn pick_target_avd(
+    available_avds: Vec<str>,
+    running_avd_names: Set<str>,
+    requested: Option<str>,
+) -> str fails { ns.core.error.CliError } {
+    if available_avds.is_empty() {
+        fail ns.core.error.CliError.new(
+            .DeviceNotFound,
+            "NS_NO_AVD",
+            "No Android Virtual Devices (AVDs) found.",
+        ).with_hint("Create an AVD in Android Studio (Device Manager) or via `avdmanager create avd`.")
+    }
+    if requested is .Some(raw_name) {
+        let target = raw_name.trim()
+        if !target.is_empty() {
+            for avd in available_avds {
+                if avd == target {
+                    return avd.clone()
+                }
+            }
+            for avd in available_avds {
+                if avd_name_matches(avd, target) {
+                    return avd.clone()
+                }
+            }
+            let joined = std.text.join(available_avds, ", ")
+            fail ns.core.error.CliError.new(
+                .DeviceNotFound,
+                "NS_AVD_NOT_FOUND",
+                "Android Virtual Device '$target' not found. Available AVDs: $joined",
+            ).with_hint("Run `ns device list --available-devices` to see available AVDs.")
+        }
+    }
+    // Prefer an AVD that is not already running if multiple exist; otherwise fall back to first AVD.
+    for avd in available_avds {
+        if !running_avd_names.contains(std.text.ascii_lower_str(avd)) {
+            return avd.clone()
+        }
+    }
+    available_avds[0].clone()
+}
+
+priv fn wait_for_android_emulator_boot(
+    adb: str,
+    avd_name: str,
+    existing_serials: Set<str>,
+    already_tracked_serial: Option<str>,
+    timeout_ms: i64,
+    poll_interval_ms: u64,
+    max_polls: Option<u64>,
+) -> ns.core.ports.DeviceInfo needs {
+    std.sys.Clock,
+    ns.core.ports.ProcessRunner,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let start_ms = ns.fs.now_ms()
+    let step_ms = if poll_interval_ms > 0u64 { poll_interval_ms.to_i64() } else { 1_000i64 }
+    let derived_max = ((timeout_ms / step_ms) + 2i64).to_u64()
+    let poll_cap = match max_polls {
+        .Some(m) => m
+        .None => if derived_max < 3u64 { 3u64 } else { derived_max }
+    }
+
+    let polls: u64 = 0u64
+    let tracked_serial = already_tracked_serial.clone()
+    while polls < poll_cap {
+        let devs = list_adb_devices_now(adb)
+        let candidate: Option<ns.core.ports.DeviceInfo> = .None
+
+        if tracked_serial is .Some(serial) {
+            for d in devs {
+                if d.id == serial && d.state is .EmulatorRunning {
+                    candidate = .Some(d.clone())
+                    break
+                }
+            }
+        } else {
+            // 1. Match by AVD name reported by `adb -s <serial> emu avd name`.
+            if find_running_android_avd(adb, devs, avd_name) is .Some(matched) {
+                if matched.state is .EmulatorRunning {
+                    tracked_serial = .Some(matched.id.clone())
+                    candidate = .Some(matched)
+                }
+            }
+            // 2. Otherwise match any newly appeared emulator serial not in `existing_serials`.
+            if candidate.is_none() {
+                for d in devs {
+                    if d.is_emulator && d.state is .EmulatorRunning && !existing_serials.contains(d.id) {
+                        tracked_serial = .Some(d.id.clone())
+                        candidate = .Some(d.clone())
+                        break
+                    }
+                }
+            }
+        }
+
+        if candidate is .Some(dev) {
+            if is_android_boot_completed(adb, dev.id) {
+                let display_name = if dev.name.is_empty() || dev.name == dev.id {
+                    avd_name.replace("_", " ")
+                } else {
+                    dev.name.clone()
+                }
+                let elapsed = ns.fs.now_ms() - start_ms
+                ns.core.progress.ProgressSink.emit(.StageDone {
+                    stage: "emulator",
+                    elapsed_ms: elapsed,
+                    ok: true,
+                })
+                ns.core.progress.ProgressSink.emit(.LogLine {
+                    source: "emulator",
+                    level: .Success,
+                    text: "Android emulator '$avd_name' booted (${dev.id}).",
+                })
+                return ns.core.ports.DeviceInfo {
+                    id: dev.id.clone(),
+                    name: display_name,
+                    platform: .Android,
+                    os_version: dev.os_version.clone(),
+                    is_emulator: true,
+                    state: .EmulatorRunning,
+                }
+            }
+        }
+
+        polls += 1u64
+        let elapsed = ns.fs.now_ms() - start_ms
+        if timeout_ms > 0i64 && elapsed >= timeout_ms.to_u64() {
+            break
+        }
+        if polls < poll_cap {
+            if polls == 1u64 || (polls % 5u64) == 0u64 {
+                let text = match tracked_serial {
+                    .Some(s) => "Waiting for Android emulator $avd_name ($s) to finish booting..."
+                    .None => "Waiting for Android emulator $avd_name to finish booting..."
+                }
+                ns.core.progress.ProgressSink.emit(.LogLine {
+                    source: "emulator",
+                    level: .Info,
+                    text,
+                })
+            }
+            if poll_interval_ms > 0u64 {
+                std.sys.Clock.sleep(std.time.Duration { ns: poll_interval_ms.to_i64() * 1_000_000i64 })
+            }
+        }
+    }
+
+    let elapsed = ns.fs.now_ms() - start_ms
+    ns.core.progress.ProgressSink.emit(.StageDone {
+        stage: "emulator",
+        elapsed_ms: elapsed,
+        ok: false,
+    })
+    let secs = if timeout_ms > 0i64 { timeout_ms / 1_000i64 } else { 0i64 }
+    fail ns.core.error.CliError.new(
+        .DeviceActionFailed,
+        "NS_EMULATOR_TIMEOUT",
+        "Timed out waiting for Android emulator '$avd_name' to finish booting after ${secs}s.",
+    ).with_hint("Start the AVD from Android Studio Device Manager or check emulator logs.")
+}
+
+/// Starts an Android AVD (or attaches to it if already running/booting) and waits for `sys.boot_completed=1`.
+pub fn start_android_emulator_with_config(
+    name: Option<str>,
+    timeout_ms: i64,
+    poll_interval_ms: u64,
+    max_polls: Option<u64>,
+) -> ns.core.ports.DeviceInfo needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    ns.core.ports.ProcessRunner,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    let adb = resolve_adb_program()
+    let initial_devs = list_adb_devices_now(adb)
+    let existing_serials: Set<str> = Set.new()
+    let running_avd_names: Set<str> = Set.new()
+
+    for d in initial_devs {
+        if d.is_emulator {
+            let _ = existing_serials.insert(d.id.clone())
+            if d.state is .EmulatorRunning {
+                if query_running_avd_name(adb, d.id) is .Some(rname) {
+                    let _ = running_avd_names.insert(std.text.ascii_lower_str(rname))
+                }
+            }
+        }
+    }
+
+    // If a specific AVD was requested and is already running/booting, reuse it directly!
+    if name is .Some(req_name) && !req_name.trim().is_empty() {
+        if find_running_android_avd(adb, initial_devs, req_name) is .Some(running) {
+            if running.state is .EmulatorRunning && is_android_boot_completed(adb, running.id) {
+                return ns.core.ports.DeviceInfo {
+                    id: running.id.clone(),
+                    name: running.name.clone(),
+                    platform: .Android,
+                    os_version: running.os_version.clone(),
+                    is_emulator: true,
+                    state: .EmulatorRunning,
+                }
+            }
+            ns.core.progress.ProgressSink.emit(.StageStart {
+                stage: "emulator",
+                detail: "Waiting for Android emulator '${req_name.trim()}' (${running.id}) to boot",
+            })
+            return wait_for_android_emulator_boot(
+                adb,
+                req_name.trim(),
+                existing_serials,
+                .Some(running.id.clone()),
+                timeout_ms,
+                poll_interval_ms,
+                max_polls,
+            )?
+        }
+    }
+
+    let .Some(emu_bin) = resolve_emulator_program() else {
+        fail ns.core.error.tool_missing(
+            "emulator",
+            "Install the Android Emulator via Android Studio SDK Manager and set ANDROID_HOME (or add emulator to PATH).",
+        )
+    }
+
+    let avds = list_emulator_avd_names()
+    if avds.is_empty() {
+        for avd in scan_available_avds() {
+            avds.push(avd.id.clone())
+        }
+    }
+
+    let selected_avd = validate_avd_name(pick_target_avd(avds, running_avd_names, name)?)?
+
+    ns.core.progress.ProgressSink.emit(.StageStart {
+        stage: "emulator",
+        detail: "Starting Android emulator '$selected_avd'",
+    })
+    ns.core.progress.ProgressSink.emit(.LogLine {
+        source: "emulator",
+        level: .Info,
+        text: "Launching Android emulator '$selected_avd' ($emu_bin)...",
+    })
+
+    let is_win = std.os.target() is .Windows
+    let spawn_spec = build_android_emulator_spawn_spec(emu_bin, selected_avd, is_win)
+    let _ = ns.core.ports.ProcessRunner.run(spawn_spec)?
+
+    wait_for_android_emulator_boot(
+        adb,
+        selected_avd,
+        existing_serials,
+        .None,
+        timeout_ms,
+        poll_interval_ms,
+        max_polls,
+    )?
+}
+
+/// Boots an Apple simulator (`xcrun simctl list devices available -j` -> `boot` -> `open -a Simulator` -> `bootstatus -b`).
+pub fn start_apple_simulator(
+    platform: ns.core.model.PlatformKind,
+    name: Option<str>,
+) -> ns.core.ports.DeviceInfo needs {
+    std.sys.Clock,
+    ns.core.ports.ProcessRunner,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    ns.platforms.apple.ensure_macos("Starting Apple simulator")?
+    let list_out = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+        program: "xcrun",
+        args: ["simctl", "list", "devices", "available", "-j"],
+    })?
+    let sims = parse_simctl_devices_json(list_out.stdout)?
+    let .Some(chosen) = select_apple_simulator(sims, platform, name) else {
+        let detail = match name {
+            .Some(n) if !n.trim().is_empty() => "No available ${platform.canonical_name()} simulator matching '${n.trim()}' found."
+            _ => "No available ${platform.canonical_name()} simulator found."
+        }
+        fail ns.core.error.CliError.new(.DeviceNotFound, "NS_NO_SIMULATOR", detail)
+            .with_hint("Install a simulator runtime in Xcode -> Settings -> Platforms.")
+    }
+
+    if chosen.state is .EmulatorRunning {
+        return chosen
+    }
+
+    let start_ms = ns.fs.now_ms()
+    ns.core.progress.ProgressSink.emit(.StageStart {
+        stage: "simulator",
+        detail: "Booting ${platform.canonical_name()} simulator '${chosen.name}' (${chosen.id})",
+    })
+
+    let boot_out = ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+        program: "xcrun",
+        args: ["simctl", "boot", chosen.id.clone()],
+    })?
+    let already_booted = std.text.ascii_lower_str(boot_out.stderr).contains("current state: booted")
+    if boot_out.exit_code != 0 && !already_booted {
+        let err_detail = if !boot_out.stderr.trim().is_empty() { boot_out.stderr.trim() } else { boot_out.stdout.trim() }
+        fail ns.core.error.process_failed("xcrun simctl boot", boot_out.exit_code, err_detail)
+    }
+
+    // Best-effort GUI activation; headless CI environments still proceed to `bootstatus -b`.
+    let _ = (try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
+        program: "open",
+        args: ["-a", "Simulator"],
+    })).ok()
+
+    let _ = ns.core.ports.ProcessRunner.run(ns.core.ports.ProcessSpec {
+        program: "xcrun",
+        args: ["simctl", "bootstatus", chosen.id.clone(), "-b"],
+    })?
+
+    let elapsed = ns.fs.now_ms() - start_ms
+    ns.core.progress.ProgressSink.emit(.StageDone {
+        stage: "simulator",
+        elapsed_ms: elapsed,
+        ok: true,
+    })
+    ns.core.progress.ProgressSink.emit(.LogLine {
+        source: "simulator",
+        level: .Success,
+        text: "Simulator '${chosen.name}' booted (${chosen.id}).",
+    })
+
+    ns.core.ports.DeviceInfo {
+        id: chosen.id.clone(),
+        name: chosen.name.clone(),
+        platform: chosen.platform.clone(),
+        os_version: chosen.os_version.clone(),
+        is_emulator: true,
+        state: .EmulatorRunning,
+    }
+}
+
+/// Production entrypoint for `DeviceBridge.start_emulator`.
+pub fn start_emulator_live(
+    platform: ns.core.model.PlatformKind,
+    name: Option<str>,
+) -> ns.core.ports.DeviceInfo needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    ns.core.ports.ProcessRunner,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    match platform {
+        .Android => start_android_emulator_with_config(
+            name,
+            DEFAULT_EMULATOR_BOOT_TIMEOUT_MS,
+            DEFAULT_EMULATOR_POLL_INTERVAL_MS,
+            .None,
+        )?
+        .Ios | .VisionOs | .Tvos => start_apple_simulator(platform, name)?
+        .Custom(custom_name) => fail ns.core.error.CliError.new(
+            .PlatformUnsupported,
+            "NS_DEVICE_UNSUPPORTED",
+            "Starting emulator is not implemented for custom platform '$custom_name'.",
+        )
+    }
+}

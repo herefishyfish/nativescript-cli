@@ -5,6 +5,7 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
     needs {
         std.sys.Fs,
         std.sys.Env,
+        std.sys.Clock,
         ns.core.ports.ConfigLoader,
         ns.core.ports.ProcessRunner,
         ns.core.progress.ProgressSink,
@@ -12,6 +13,9 @@ pub layer DeviceBridge.Live: ns.core.ports.DeviceBridge
 {
     fn list_devices(platform_filter: Option<ns.core.model.PlatformKind>, include_available_emulators: bool) -> Vec<ns.core.ports.DeviceInfo> fails { ns.core.error.CliError } {
         provide { DeviceBridge.LiveIn(.None) } { ns.core.ports.DeviceBridge.list_devices(platform_filter, include_available_emulators)? }
+    }
+    fn start_emulator(platform: ns.core.model.PlatformKind, name: Option<str>) -> ns.core.ports.DeviceInfo fails { ns.core.error.CliError } {
+        provide { DeviceBridge.LiveIn(.None) } { ns.core.ports.DeviceBridge.start_emulator(platform, name)? }
     }
     fn install_app(device_id: str, platform: ns.core.model.PlatformKind, artifact_path: str) fails { ns.core.error.CliError } {
         provide { DeviceBridge.LiveIn(.None) } { ns.core.ports.DeviceBridge.install_app(device_id, platform, artifact_path)? }
