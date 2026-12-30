@@ -101,14 +101,12 @@ pub fn build_gradle_args(
     let variant = if req.release { "Release" } else { "Debug" }
     args.push("$task_prefix$flavor_part$variant")
 
-    let app_path_abs = ns.fs.join_path(req.project_dir, cfg.app_path)
-    let app_res_abs = ns.fs.join_path(req.project_dir, cfg.app_resources_path)
-    let rel_app = ns.core.gradle_facts.normalize_facts_path(android_dir, app_path_abs)
-    let rel_res = ns.core.gradle_facts.normalize_facts_path(android_dir, app_res_abs)
+    let app_path_abs = ns.fs.normalize_slashes(ns.fs.join_path(req.project_dir, cfg.app_path))
+    let app_res_abs = ns.fs.normalize_slashes(ns.fs.join_path(req.project_dir, cfg.app_resources_path))
     let norm_facts = ns.core.gradle_facts.normalize_facts_path(android_dir, facts_file)
 
-    args.push("-PappPath=$rel_app")
-    args.push("-PappResourcesPath=$rel_res")
+    args.push("-PappPath=$app_path_abs")
+    args.push("-PappResourcesPath=$app_res_abs")
     args.push("-Pnativescript.factsFile=$norm_facts")
 
     let app_id = cfg.effective_app_id(.Android)

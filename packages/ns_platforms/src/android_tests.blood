@@ -234,8 +234,8 @@ test "android_build_gradle_args_keeps_signing_secrets_in_env_not_argv" {
     let args = build_gradle_args(req, cfg, "/work/demo/platforms/android/nativescript-gradle.json", "/work/demo/platforms/android")
     assert args[0] == "clean"
     assert args[1] == "bundleStagingRelease"
-    assert args.contains("-PappPath=../../src")
-    assert args.contains("-PappResourcesPath=../../App_Resources")
+    assert args.contains("-PappPath=/work/demo/src")
+    assert args.contains("-PappResourcesPath=/work/demo/App_Resources")
     assert args.contains("-Pnativescript.factsFile=nativescript-gradle.json")
     assert args.contains("-PapplicationId=org.nativescript.demo")
     assert args.contains("-PcompileSdk=android-34")
