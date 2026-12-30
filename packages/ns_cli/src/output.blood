@@ -22,6 +22,110 @@ pub fn write_stderr_line(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(text)
 }
 
+pub fn write_stderr_raw(text: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(bytes.view_of())).ok()
+}
+
+/// Formats millisecond durations concisely (`42ms`, `1.4s`).
+pub fn format_elapsed(ms: u64) -> str {
+    if ms < 1000u64 {
+        return "${ms}ms"
+    }
+    let secs = ms / 1000u64
+    let tenths = (ms % 1000u64) / 100u64
+    "${secs}.${tenths}s"
+}
+
+/// 10-frame Braille spinner sequence for in-place TTY progress.
+pub fn spinner_frame(idx: u64) -> str {
+    match idx % 10u64 {
+        0u64 => "⠋"
+        1u64 => "⠙"
+        2u64 => "⠹"
+        3u64 => "⠸"
+        4u64 => "⠼"
+        5u64 => "⠴"
+        6u64 => "⠦"
+        7u64 => "⠧"
+        8u64 => "⠇"
+        _ => "⠏"
+    }
+}
+
+/// In-place TTY Braille spinner that rewrites cleanly into a final tick (`✓`) or error (`✕`).
+/// Automatically degrades to zero ANSI rewrite sequences on non-TTY pipes or `--json` output.
+pub struct LiveSpinner {
+    pub active: bool = false
+    pub use_color: bool = false
+    pub source: str = ""
+    pub frame: u64 = 0u64
+    pub last_draw_ms: u64 = 0u64
+}
+
+pub fn LiveSpinner.begin(
+    source: str,
+    label: str,
+    mode: ns.core.model.OutputMode,
+    use_color: bool,
+) -> LiveSpinner needs { std.sys.Stdio, std.sys.Clock } {
+    let active = (mode is .Human) && std.sys.Stdio.is_tty(2i32)
+    let now = ns.fs.now_ms()
+    if active {
+        let glyph = bold_white(spinner_frame(0u64), use_color)
+        let txt = white(label, use_color)
+        write_stderr_raw("  $glyph $txt")
+    }
+    LiveSpinner { active, use_color, source: source.clone(), frame: 0u64, last_draw_ms: now }
+}
+
+pub fn LiveSpinner.tick(mut s: LiveSpinner, label: str) needs { std.sys.Stdio, std.sys.Clock } {
+    if !s.active {
+        return
+    }
+    let now = ns.fs.now_ms()
+    if now < s.last_draw_ms + 65u64 {
+        return
+    }
+    s.frame += 1u64
+    s.last_draw_ms = now
+    let glyph = bold_white(spinner_frame(s.frame), s.use_color)
+    let txt = white(label, s.use_color)
+    write_stderr_raw("\r\x1b[2K  $glyph $txt")
+}
+
+pub fn LiveSpinner.finish_ok(
+    mut s: LiveSpinner,
+    done_text: str,
+    elapsed_ms: u64,
+) needs { std.sys.Stdio, ns.core.progress.ProgressSink } {
+    if s.active {
+        write_stderr_raw("\r\x1b[2K")
+        s.active = false
+    }
+    let timing = format_elapsed(elapsed_ms)
+    ns.core.progress.ProgressSink.emit(.LogLine {
+        source: s.source.clone(),
+        level: .Success,
+        text: "$done_text  $timing",
+    })
+}
+
+pub fn LiveSpinner.finish_err(
+    mut s: LiveSpinner,
+    fail_text: str,
+) needs { std.sys.Stdio, ns.core.progress.ProgressSink } {
+    if s.active {
+        write_stderr_raw("\r\x1b[2K")
+        s.active = false
+    }
+    ns.core.progress.ProgressSink.emit(.LogLine {
+        source: s.source.clone(),
+        level: .Error,
+        text: fail_text.clone(),
+    })
+}
+
 // =========================================================================
 // TTY-Aware Noir Monochrome ANSI Helpers
 // =========================================================================
@@ -194,7 +298,7 @@ pub fn format_progress_human(
             let mark = if ok { green("✓", use_color) } else { red("✕", use_color) }
             let name = white(stage, use_color)
             if elapsed_ms > 0 {
-                let timing = zinc("${elapsed_ms}ms", use_color)
+                let timing = zinc(format_elapsed(elapsed_ms), use_color)
                 .Some("  $mark $name  $timing")
             } else {
                 .Some("  $mark $name")
@@ -206,7 +310,13 @@ pub fn format_progress_human(
             }
             match level {
                 .Debug => .Some("  ${zinc("·", use_color)} ${zinc(text, use_color)}")
-                .Info => .Some("  ${zinc("·", use_color)} ${white(text, use_color)}")
+                .Info => {
+                    if text.starts_with("Skipping ") || text.starts_with("(dry run) Skipping ") {
+                        .Some("  ${zinc("○", use_color)} ${zinc(text, use_color)}")
+                    } else {
+                        .Some("  ${zinc("·", use_color)} ${white(text, use_color)}")
+                    }
+                }
                 .Warn => .Some("  ${amber("▲", use_color)} ${amber(text, use_color)}")
                 .Error => .Some("  ${red("✕", use_color)} ${red(text, use_color)}")
                 .Success => .Some("  ${green("✓", use_color)} ${white(text, use_color)}")

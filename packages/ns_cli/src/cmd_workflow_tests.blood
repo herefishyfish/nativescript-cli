@@ -244,11 +244,11 @@ test "clean emits live per-path progress for deleted and skipped targets" {
             s.progress_lines.clear()
             joined
         }
-        assert dry_prog.contains("(dry run) Skipping hooks (not found)")
+        assert dry_prog.contains("○ (dry run) Skipping hooks (not found)")
         assert dry_prog.contains("(dry run) Would clean directory platforms")
         assert dry_prog.contains("(dry run) Would clean directory node_modules")
 
-        // Real clean deletes targets and streams live Cleaning + Cleaned lines
+        // Real clean deletes targets, emits clean ticks (no duplicate Cleaning lines on non-TTY), and concise summary
         let real = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
             command_id: "clean",
             args: [],
@@ -257,11 +257,18 @@ test "clean emits live per-path progress for deleted and skipped targets" {
         assert real.exit_code == 0
         assert !ns.fs.path_exists("/cleanproj/platforms")
         assert !ns.fs.path_exists("/cleanproj/node_modules")
+        assert real.summary == "Project cleaned (2 path(s) removed)."
         let real_prog = wf.with_mutex { mut s => std.text.join(s.progress_lines, "\n") }
-        assert real_prog.contains("Skipping hooks (not found)")
-        assert real_prog.contains("Cleaning directory platforms...")
-        assert real_prog.contains("Cleaned directory platforms")
-        assert real_prog.contains("Cleaning directory node_modules...")
-        assert real_prog.contains("Cleaned directory node_modules")
+        assert real_prog.contains("○ Skipping hooks (not found)")
+        assert real_prog.contains("✓ Cleaned directory platforms")
+        assert real_prog.contains("✓ Cleaned directory node_modules")
+        assert !real_prog.contains("Cleaning directory platforms")
+
+        // Verify Braille spinner sequence and concise elapsed formatting
+        assert ns.cli.output.spinner_frame(0u64) == "⠋"
+        assert ns.cli.output.spinner_frame(9u64) == "⠏"
+        assert ns.cli.output.spinner_frame(10u64) == "⠋"
+        assert ns.cli.output.format_elapsed(42u64) == "42ms"
+        assert ns.cli.output.format_elapsed(1450u64) == "1.4s"
     }
 }

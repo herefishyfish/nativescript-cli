@@ -243,7 +243,7 @@ priv fn check_android_sdk() -> Vec<ns.core.ports.DoctorCheckResult>
                 category: "android",
                 title: "Android SDK",
                 status: .Pass,
-                detail: "Android SDK found at $root (build-tools & platforms present)",
+                detail: "$root (build-tools & platforms)",
             })
         } else {
             out.push(ns.core.ports.DoctorCheckResult {

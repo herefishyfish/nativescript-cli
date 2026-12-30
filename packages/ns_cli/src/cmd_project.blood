@@ -58,11 +58,65 @@ priv fn display_clean_target(project_dir: str, full_path: str) -> str {
     rel
 }
 
+priv fn remove_dir_with_spinner(
+    dir: str,
+    rel: str,
+    mut sp: ns.cli.output.LiveSpinner,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { ns.core.error.CliError } {
+    let .Some(top_entries) = (try ns.fs.list_dir_cli(dir)).ok() else {
+        ns.fs.remove_tree_if_exists(dir)?
+        return
+    }
+
+    // Build granular deletion units (expand `@scope` and top-level subdirs one level)
+    // so large `node_modules` and `platforms` trees animate smoothly with live counts.
+    let units: Vec<(str, bool)> = []
+    for entry in top_entries {
+        let child = ns.fs.join_path(dir, entry.name)
+        if entry.kind is .Dir {
+            if entry.name.starts_with("@") || rel == "platforms" || rel.ends_with("/platforms") {
+                match try ns.fs.list_dir_cli(child) {
+                    .Ok(sub_entries) if !sub_entries.is_empty() => {
+                        for sub in sub_entries {
+                            units.push((ns.fs.join_path(child, sub.name), sub.kind is .Dir))
+                        }
+                        units.push((child, true))
+                    }
+                    _ => units.push((child, true))
+                }
+            } else {
+                units.push((child, true))
+            }
+        } else {
+            units.push((child, false))
+        }
+    }
+
+    let total = units.len()
+    let done: u64 = 0u64
+    for unit in units {
+        if unit.1 {
+            ns.fs.remove_tree_if_exists(unit.0)?
+        } else {
+            ns.fs.remove_file_if_exists(unit.0)?
+        }
+        done += 1u64
+        if total > 1u64 {
+            sp.tick("Cleaning directory $rel ($done/$total)...")
+        } else {
+            sp.tick("Cleaning directory $rel...")
+        }
+    }
+    ns.fs.remove_tree_if_exists(dir)?
+}
+
 priv fn handle_clean(
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
+    use_color: bool,
 ) -> ns.core.ports.CommandOutcome needs {
     std.sys.Fs,
+    std.sys.Stdio,
     std.sys.Clock,
     ns.core.progress.ProgressSink,
     ns.core.ports.ProjectScanner,
@@ -101,7 +155,8 @@ priv fn handle_clean(
             continue
         }
 
-        let kind = if ns.fs.is_dir(t) { "directory" } else { "file" }
+        let is_directory = ns.fs.is_dir(t)
+        let kind = if is_directory { "directory" } else { "file" }
         existing.push(t.clone())
         existing_rel.push(rel.clone())
         if dry_run {
@@ -111,25 +166,35 @@ priv fn handle_clean(
                 text: "(dry run) Would clean $kind $rel",
             })
         } else {
-            ns.core.progress.ProgressSink.emit(.LogLine {
-                source: "clean",
-                level: .Info,
-                text: "Cleaning $kind $rel...",
-            })
+            let sp = ns.cli.output.LiveSpinner.begin(
+                "clean",
+                "Cleaning $kind $rel...",
+                global.output_mode,
+                use_color,
+            )
             let item_start = ns.fs.now_ms()
-            if ns.fs.is_dir(t) {
-                ns.fs.remove_tree_if_exists(t)?
-            } else {
-                ns.fs.remove_file_if_exists(t)?
+            let del_res = try {
+                if is_directory {
+                    remove_dir_with_spinner(t, rel, mut sp)?
+                } else {
+                    ns.fs.remove_file_if_exists(t)?
+                }
+            }
+            if del_res.is_err() {
+                sp.finish_err("Failed to clean $kind $rel")
+                ns.core.progress.ProgressSink.emit(.StageDone {
+                    stage: "clean",
+                    elapsed_ms: ns.fs.now_ms() - start_ms,
+                    ok: false,
+                })
+                if del_res.err() is .Some(err) {
+                    fail err
+                }
             }
             let item_ms = ns.fs.now_ms() - item_start
             removed.push(t.clone())
             removed_rel.push(rel.clone())
-            ns.core.progress.ProgressSink.emit(.LogLine {
-                source: "clean",
-                level: .Success,
-                text: "Cleaned $kind $rel (${item_ms}ms)",
-            })
+            sp.finish_ok("Cleaned $kind $rel", item_ms)
         }
     }
 
@@ -139,26 +204,19 @@ priv fn handle_clean(
         ok: true,
     })
 
-    let lines = std.bytes.Bytes.new()
-    if dry_run {
-        lines.push_str("Dry run — clean targets (${existing_rel.len()}):")
-        for p in existing_rel {
-            lines.push_str("\n  - $p")
-        }
+    let summary = if dry_run {
+        "Dry run complete (${existing_rel.len()} clean target(s))."
     } else if removed_rel.is_empty() {
-        lines.push_str("Project is already clean (no matching build/cache paths found).")
+        "Project is already clean."
     } else {
-        lines.push_str("Project cleaned (${removed_rel.len()} path(s) removed):")
-        for p in removed_rel {
-            lines.push_str("\n  - $p")
-        }
+        "Project cleaned (${removed_rel.len()} path(s) removed)."
     }
 
     let dry_s = if dry_run { "true" } else { "false" }
     let data = "{\"projectDir\":${std.json.encode(project_dir)},\"dryRun\":$dry_s,\"targets\":${std.json.encode(existing)},\"removed\":${std.json.encode(removed)},\"skipped\":${std.json.encode(skipped)}}"
     ns.core.ports.CommandOutcome {
         exit_code: 0,
-        summary: lines.to_str() ?? "",
+        summary,
         data_json: .Some(data),
     }
 }
@@ -617,6 +675,7 @@ pub fn dispatch(
     use_color: bool,
 ) -> ns.core.ports.CommandOutcome needs {
     std.sys.Fs,
+    std.sys.Stdio,
     std.sys.Clock,
     ns.core.progress.ProgressSink,
     ns.core.ports.ProjectScanner,
@@ -628,7 +687,7 @@ pub fn dispatch(
 } fails { ns.core.error.CliError } {
     match command_id {
         "create" => handle_create(parsed, global)?
-        "clean" => handle_clean(parsed, global)?
+        "clean" => handle_clean(parsed, global, use_color)?
         "config|*list" => handle_config_list(parsed, global)?
         "config|get" => handle_config_get(parsed, global)?
         "config|set" => handle_config_set(parsed, global)?
