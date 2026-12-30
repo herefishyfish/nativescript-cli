@@ -594,3 +594,36 @@ test "pbx_single_line_build_settings_semicolon_and_space_separated_scalar_search
         "-all_load",
     ]
 }
+
+test "pbx_remove_source_file_and_sync_extension_bundle_ids" {
+    let base = rename_project(sample_pbxproj(), RenameProjectSpec {
+        old_name: "__PROJECT_NAME__",
+        new_name: "DemoApp",
+        bundle_id: "org.acme.demo",
+    })
+    let with_widget = add_widget_extension_target(base, WidgetExtensionSpec {
+        widget_name: "DemoWidget",
+        bundle_id: "org.acme.demo.DemoWidget",
+        swift_rel_path: "DemoWidget/DemoWidget.swift",
+        info_plist_rel_path: "DemoWidget/Info.plist",
+    })
+
+    // Add two native sources + header search paths, then remove the first one
+    let p1 = add_source_file(with_widget, "OldHelper.swift", "native/old/OldHelper.swift")
+    p1 = append_search_path(p1, "HEADER_SEARCH_PATHS", "$(SRCROOT)/native/old")
+    p1 = add_source_file(p1, "NewHelper.swift", "native/new/NewHelper.swift")
+    p1 = append_search_path(p1, "HEADER_SEARCH_PATHS", "$(SRCROOT)/native/new")
+
+    let p2 = remove_source_file(p1, "native/old/OldHelper.swift")
+    assert !p2.contains("OldHelper.swift")
+    assert !p2.contains("$(SRCROOT)/native/old")
+    assert p2.contains("NewHelper.swift")
+    assert p2.contains("$(SRCROOT)/native/new")
+
+    // Syncing app bundle ID updates BOTH main app AND widget extension target
+    let p3 = sync_bundle_identifiers(p2, "org.acme.staging")
+    assert p3.contains("PRODUCT_BUNDLE_IDENTIFIER = org.acme.staging;")
+    assert p3.contains("PRODUCT_BUNDLE_IDENTIFIER = org.acme.staging.DemoWidget;")
+    assert !p3.contains("PRODUCT_BUNDLE_IDENTIFIER = org.acme.demo;")
+    assert !p3.contains("PRODUCT_BUNDLE_IDENTIFIER = org.acme.demo.DemoWidget;")
+}

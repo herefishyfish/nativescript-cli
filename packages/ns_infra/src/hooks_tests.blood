@@ -755,3 +755,116 @@ test "Tier 3 real Node JS hook_shim emits __NS_HOOK_RESULT__ for sync and async 
         assert skip_dir.notes == ["cached"]
     }
 }
+
+test "Config-listed plugin hooks, autoHooks:false, generated dedup, lock check, and prepare warnings (#6280)" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    fake_state.on_program("node", ns.core.ports.ProcessOutput { exit_code: 0, stdout: "", stderr: "" })
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.hooks.HookRunnerLive(false),
+    } {
+        // Monorepo layout with hoisted plugin-a and local plugin-b
+        std.sys.Fs.make_dir_all("/mono/node_modules/@acme/plugin-a/scripts")?
+        std.sys.Fs.make_dir_all("/mono/apps/app1/node_modules/plugin-b/scripts")?
+        std.sys.Fs.make_dir_all("/mono/apps/app1/hooks/before-prepare")?
+        std.sys.Fs.make_dir_all("/mono/apps/app1/tools")?
+
+        std.sys.write_text("/mono/package.json", "{\"dependencies\":{\"@acme/plugin-a\":\"1.0.0\"}}")?
+        std.sys.write_text(
+            "/mono/node_modules/@acme/plugin-a/package.json",
+            "{\"name\":\"@acme/plugin-a\",\"nativescript\":{\"hooks\":[{\"type\":\"before-prepare\",\"script\":\"scripts/prep.js\"},{\"type\":\"after-prepare\",\"script\":\"scripts/after.js\"}]}}",
+        )?
+        std.sys.write_text("/mono/node_modules/@acme/plugin-a/scripts/prep.js", "module.exports = () => {};")?
+        std.sys.write_text("/mono/node_modules/@acme/plugin-a/scripts/after.js", "module.exports = () => {};")?
+
+        std.sys.write_text(
+            "/mono/apps/app1/node_modules/plugin-b/package.json",
+            "{\"name\":\"plugin-b\",\"nativescript\":{\"hooks\":[{\"type\":\"before-prepare\",\"script\":\"scripts/b.js\"}]}}",
+        )?
+        std.sys.write_text("/mono/apps/app1/node_modules/plugin-b/scripts/b.js", "module.exports = () => {};")?
+        std.sys.write_text("/mono/apps/app1/tools/local.js", "module.exports = () => {};")?
+
+        // Generated hook files in hooks/ for @acme/plugin-a (including a stale script no longer published!)
+        std.sys.write_text(
+            "/mono/apps/app1/hooks/before-prepare/acme-prep.js",
+            "module.exports = require('@acme/plugin-a/scripts/prep.js');\n",
+        )?
+        std.sys.write_text(
+            "/mono/apps/app1/hooks/before-prepare/acme-old.js",
+            "import h from '@acme/plugin-a/scripts/removed.js';\nexport default h;\n",
+        )?
+        std.sys.write_text(
+            "/mono/apps/app1/hooks/before-prepare/user-custom.js",
+            "module.exports = () => {};\n",
+        )?
+
+        std.sys.write_text(
+            "/mono/apps/app1/package.json",
+            "{\"name\":\"app1\",\"dependencies\":{\"plugin-b\":\"1.0.0\"}}",
+        )?
+        // Multiple entries for @acme/plugin-a: last entry wins (only before-prepare!)
+        std.sys.write_text(
+            "/mono/apps/app1/nativescript.config.ts",
+            "export default {\n  id: 'org.app1',\n  hooks: [\n    { from: '@acme/plugin-a' },\n    { type: 'before-prepare', script: 'tools/local.js' },\n    { from: '@acme/plugin-a', types: ['before-prepare'] },\n  ],\n};\n",
+        )?
+
+        let hooks = ns.core.ports.HookRunner.list_hooks("/mono/apps/app1")?
+        // Expect: user-custom.js (from hooks/), tools/local.js, and @acme/plugin-a/scripts/prep.js.
+        // Both generated files for @acme/plugin-a (prep + removed) MUST be suppressed!
+        // And after-prepare from the first @acme/plugin-a entry MUST be overridden by the last entry!
+        assert hooks.len() == 3
+        assert hooks[0].name == "user-custom.js"
+        assert hooks[1].name == "local.js"
+        assert hooks[2].name == "prep.js"
+
+        // Prepare warnings flag undecided plugin-b
+        let cfg = ns.core.ports.ConfigLoader.load_project_config(
+            "/mono/apps/app1",
+            ns.core.config.ConfigEnv { project_dir: "/mono/apps/app1" },
+            .None,
+        )?
+        let warns = ns.infra.hooks.check_prepare_plugin_hooks("/mono/apps/app1", cfg)?
+        assert !warns.is_empty()
+        assert std.text.join(warns, "\n").contains("plugin-b")
+
+        // cli.autoHooks: false skips the hooks/ folder completely (only config hooks run)
+        std.sys.write_text(
+            "/mono/apps/app1/nativescript.config.ts",
+            "export default {\n  id: 'org.app1',\n  cli: { autoHooks: false },\n  hooks: [\n    { from: '@acme/plugin-a', types: ['before-prepare'] },\n  ],\n};\n",
+        )?
+        let no_auto = ns.core.ports.HookRunner.list_hooks("/mono/apps/app1")?
+        assert no_auto.len() == 1
+        assert no_auto[0].name == "prep.js"
+
+        // nativescript-lock.json rejects changed plugin hook script
+        std.sys.write_text(
+            "/mono/apps/app1/nativescript-lock.json",
+            "[{\"name\":\"@acme/plugin-a\",\"hooks\":[{\"type\":\"before-prepare\",\"script\":\"scripts/prep.js\",\"hash\":\"deadbeef\"}]}]",
+        )?
+        let lock_res = try ns.core.ports.HookRunner.run_hook("/mono/apps/app1", "before-prepare", "{}")
+        assert lock_res.is_err()
+        if lock_res.err() is .Some(err) {
+            assert err.kind is .HookVerifyFailed
+        }
+
+        // Missing listed plugin fails check_prepare_plugin_hooks
+        std.sys.write_text(
+            "/mono/apps/app1/nativescript.config.ts",
+            "export default { id: 'org.app1', hooks: [{ from: 'not-installed-plugin' }] };\n",
+        )?
+        let cfg_missing = ns.core.ports.ConfigLoader.load_project_config(
+            "/mono/apps/app1",
+            ns.core.config.ConfigEnv { project_dir: "/mono/apps/app1" },
+            .None,
+        )?
+        let miss_res = try ns.infra.hooks.check_prepare_plugin_hooks("/mono/apps/app1", cfg_missing)
+        assert miss_res.is_err()
+    }
+}

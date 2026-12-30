@@ -39,7 +39,7 @@ ns [options]
 |---|---|
 | `1` to `6` | Jump directly to a workspace view. |
 | `Tab` or `Shift+Tab` | Move to the next or previous view. |
-| `Ctrl+K` or `Ctrl+P` | Open or close the fuzzy command palette indexing all `110` commands. |
+| `Ctrl+K` or `Ctrl+P` | Open or close the fuzzy command palette indexing all `111` commands. |
 | `l` or `L` | Toggle the docked output drawer open or closed. |
 | `t` | Cycle and persist the active theme (`Noir`, `Blue`, `Light`) in `<profileDir>/tui-prefs.json`. |
 | `j`, `k`, `Down`, or `Up` | Move selection in lists, or scroll logs on **Run & Build**. |

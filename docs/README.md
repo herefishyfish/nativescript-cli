@@ -10,7 +10,7 @@ This hub maps every guide and reference for the Blood `0.0.26` NativeScript CLI 
 
 ### Reference
 
-- [CLI reference](cli-reference.md) lists all `110` built-in commands, `6` dynamic custom platform routes, global and command flags, exit codes, JSON output envelopes, environment variables, and `nativescript.config` fields.
+- [CLI reference](cli-reference.md) lists all `111` built-in commands, `6` dynamic custom platform routes, global and command flags, exit codes, JSON output envelopes, environment variables, and `nativescript.config` fields.
 - [Command man pages](man_pages/) contains `96` terminal Markdown help files read directly by `ns help <command>` and compiled into the standalone binary.
 
 ### Interactive TUI

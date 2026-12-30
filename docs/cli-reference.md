@@ -4,7 +4,7 @@ This reference covers every command, flag, output contract, exit code, environme
 
 ## Commands
 
-`packages/ns_core/src/command_registry.blood` defines `110` built-in commands across `10` categories. `packages/ns_core/src/command_router.blood` also matches `6` dynamic custom platform command IDs when the second word is not a built-in platform. Run `ns help --all` to print the current command list from a compiled binary.
+`packages/ns_core/src/command_registry.blood` defines `111` built-in commands across `10` categories. `packages/ns_core/src/command_router.blood` also matches `6` dynamic custom platform command IDs when the second word is not a built-in platform. Run `ns help --all` to print the current command list from a compiled binary.
 
 ### Project
 
@@ -94,6 +94,7 @@ This reference covers every command, flag, output contract, exit code, environme
 | `plugin\|build` | `plugin build` | None | No | `ns plugin build [pluginDir] [--gradle-path <p>]` |
 | `plugin\|create` | `plugin create` | None | No | `ns plugin create [pluginName]` |
 | `hooks\|*list` | `hooks list` | `hooks` | Yes | `ns hooks [list] [--json]` |
+| `hooks\|add` | `hooks add` | None | Yes | `ns hooks add [plugin...]` |
 | `hooks\|install` | `hooks install` | None | Yes | `ns hooks install` |
 | `hooks\|lock` | `hooks lock` | None | Yes | `ns hooks lock` |
 | `hooks\|verify` | `hooks verify` | None | Yes | `ns hooks verify [--json]` |

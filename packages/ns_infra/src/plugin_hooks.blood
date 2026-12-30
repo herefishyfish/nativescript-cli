@@ -1,0 +1,908 @@
+namespace ns.infra.hooks
+
+pub const NS_LOCK_FILE_NAME: str = "nativescript-lock.json"
+
+@derive(Eq, Show, std.Json)
+pub struct PluginHookSpec {
+    @std.Json(rename: "type")
+    pub hook_type: str
+    pub script: str
+    @std.Json(rename: "fullPath", omit_empty)
+    pub full_path: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginWithHooks {
+    pub name: str
+    pub directory: str
+    pub hooks: Vec<PluginHookSpec> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SelectedPluginHooks {
+    pub from: str
+    pub types: Option<Vec<str>> = .None
+    pub plugin: Option<PluginWithHooks> = .None
+    pub hooks: Vec<PluginHookSpec> = []
+    pub unknown_types: Vec<str> = []
+    pub last_index: u64 = 0u64
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PluginHookStatus {
+    Enabled
+    Disabled
+    HooksFolder
+    Undecided
+}
+
+pub fn PluginHookStatus.label(s: PluginHookStatus) -> str {
+    match s {
+        .Enabled => "enabled"
+        .Disabled => "disabled"
+        .HooksFolder => "hooks-folder"
+        .Undecided => "undecided"
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginHookState {
+    pub plugin_name: str
+    pub plugin_dir: str
+    pub hook: PluginHookSpec
+    pub status: PluginHookStatus
+}
+
+@derive(Eq, Show)
+pub struct GeneratedHookRef {
+    pub package_name: str
+    pub script: str
+}
+
+@derive(Eq, Show)
+pub struct NsLockedHook {
+    pub hook_type: str
+    pub script: Option<str> = .None
+    pub hash: str
+}
+
+@derive(Eq, Show)
+pub struct NsLockedPlugin {
+    pub name: str
+    pub hooks: Vec<NsLockedHook> = []
+}
+
+pub fn is_same_hook_type(a: str, b: str) -> bool {
+    std.text.ascii_lower_str(a.trim()) == std.text.ascii_lower_str(b.trim())
+}
+
+pub fn normalize_hook_script(script: str) -> str {
+    let norm = ns.fs.normalize_slashes(script.trim())
+    let parts: Vec<str> = []
+    for seg in norm.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." && !parts.is_empty() && parts[parts.len() - 1] != ".." {
+            let _ = (try parts.pop()).ok()
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn resolve_plugin_script(directory: str, script: str) -> Option<str> needs { std.sys.Fs } {
+    let base = ns.fs.join_path(directory, script)
+    let candidates: Vec<str> = [
+        base.clone(),
+        "$base.js",
+        "$base.cjs",
+        "$base.mjs",
+        ns.fs.join_path(base, "index.js"),
+    ]
+    for cand in candidates {
+        if ns.fs.is_file(cand) {
+            return .Some(cand.clone())
+        }
+    }
+    .None
+}
+
+/// Reads `nativescript.hooks` published by the package in `directory`.
+pub fn read_plugin_hooks(directory: str) -> PluginWithHooks needs { std.sys.Fs } {
+    let pkg_path = ns.fs.join_path(directory, "package.json")
+    let fallback_name = ns.fs.file_basename(directory)
+    let .Some(val) = (try ns.fs.read_json_value(pkg_path)).ok() else {
+        return PluginWithHooks { name: fallback_name, directory: directory.clone() }
+    }
+    let name = match val.get_view("name") {
+        .Some(v) => v.to_owned().as_str() ?? fallback_name
+        .None => fallback_name
+    }
+    let hooks: Vec<PluginHookSpec> = []
+    if val.get_view("nativescript") is .Some(ns_v) {
+        let ns_obj = ns_v.to_owned()
+        if ns_obj.get_view("hooks") is .Some(hooks_v) {
+            match hooks_v.to_owned() {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        match std.buf.get(items, i) {
+                            .Object { keys, values } => {
+                                let htype: Option<str> = .None
+                                let script: Option<str> = .None
+                                for j in 0..keys.len() {
+                                    let k = std.buf.get(keys, j)
+                                    let v = std.buf.get(values, j)
+                                    if k == "type" { htype = v.as_str() }
+                                    else if k == "script" { script = v.as_str() }
+                                }
+                                if htype is .Some(t) && script is .Some(s) {
+                                    let full_path = resolve_plugin_script(directory, s)
+                                    hooks.push(PluginHookSpec { hook_type: t, script: s, full_path })
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    PluginWithHooks { name, directory: directory.clone(), hooks }
+}
+
+/// Resolves a plugin package name (walking upward through `node_modules`) or relative/absolute path.
+pub fn resolve_package_dir(project_dir: str, from: str) -> Option<str> needs { std.sys.Fs } {
+    let trimmed = from.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let is_path = trimmed.starts_with(".")
+        || std.path.is_abs_in(std.path.host_flavor(), trimmed)
+        || trimmed.starts_with("/")
+        || trimmed.starts_with("\\")
+    if is_path {
+        let target = if std.path.is_abs_in(std.path.host_flavor(), trimmed) {
+            std.path.normalize_in(std.path.host_flavor(), trimmed)
+        } else {
+            std.path.normalize_in(std.path.host_flavor(), ns.fs.join_path(project_dir, trimmed))
+        }
+        if ns.fs.is_file(ns.fs.join_path(target, "package.json")) {
+            return .Some(target)
+        }
+        return .None
+    }
+
+    let cur = std.path.normalize_in(std.path.host_flavor(), project_dir)
+    let depth: u64 = 0
+    while depth < 32 {
+        let cand = ns.fs.join_path3(cur, "node_modules", trimmed)
+        if ns.fs.is_file(ns.fs.join_path(cand, "package.json")) {
+            return .Some(cand)
+        }
+        match ns.fs.parent_dir(cur) {
+            .Some(parent) if parent != cur && !parent.is_empty() => {
+                cur = parent
+                depth += 1
+            }
+            _ => break
+        }
+    }
+    .None
+}
+
+/// Returns the `from` specifier that locates `plugin` from `project_dir` (its package name, or a relative path).
+pub fn get_plugin_reference(project_dir: str, plugin: PluginWithHooks) -> str needs { std.sys.Fs } {
+    if resolve_package_dir(project_dir, plugin.name) is .Some(resolved) {
+        if dedup_path_key(resolved) == dedup_path_key(plugin.directory) {
+            return plugin.name.clone()
+        }
+    }
+    let rel = ns.fs.normalize_slashes(std.path.relative_in(std.path.host_flavor(), project_dir, plugin.directory))
+    if rel.starts_with(".") || rel.starts_with("/") {
+        rel
+    } else {
+        "./$rel"
+    }
+}
+
+/// Resolves `{ from, types? }` entries in `config_hooks` so the last entry for each plugin wins.
+pub fn select_plugin_hooks(
+    project_dir: str,
+    config_hooks: Vec<ns.core.config.HookConfigEntry>,
+) -> Vec<SelectedPluginHooks> needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let by_key: Vec<(str, SelectedPluginHooks)> = []
+
+    for idx in 0..config_hooks.len() {
+        let entry = config_hooks[idx]
+        let .Some(from_raw) = entry.from else { continue }
+        let from = from_raw.trim()
+        if from.is_empty() {
+            fail hook_err(
+                "NS_HOOK_INVALID_CONFIG",
+                "`from` in hooks of nativescript.config must be a non-empty package name or path.",
+            )
+        }
+        let dir_opt = resolve_package_dir(project_dir, from)
+        let plugin_opt: Option<PluginWithHooks> = match dir_opt {
+            .Some(d) => .Some(read_plugin_hooks(d))
+            .None => .None
+        }
+        let key = match plugin_opt {
+            .Some(p) => p.name.clone()
+            .None => from.clone()
+        }
+        let hooks_selected: Vec<PluginHookSpec> = []
+        let unknown_types: Vec<str> = []
+
+        if plugin_opt is .Some(p) {
+            match entry.types {
+                .None => {
+                    for h in p.hooks { hooks_selected.push(h.clone()) }
+                }
+                .Some(want_types) => {
+                    for h in p.hooks {
+                        let matched = for wt in want_types {
+                            if is_same_hook_type(wt, h.hook_type) { break true }
+                        } else {
+                            false
+                        }
+                        if matched {
+                            hooks_selected.push(h.clone())
+                        }
+                    }
+                    for wt in want_types {
+                        let exists = for h in p.hooks {
+                            if is_same_hook_type(wt, h.hook_type) { break true }
+                        } else {
+                            false
+                        }
+                        if !exists {
+                            unknown_types.push(wt.clone())
+                        }
+                    }
+                }
+            }
+        }
+
+        let sel = SelectedPluginHooks {
+            from: from.clone(),
+            types: entry.types.clone(),
+            plugin: plugin_opt,
+            hooks: hooks_selected,
+            unknown_types,
+            last_index: idx,
+        }
+
+        // Replace any previous entry for the same plugin so the last entry wins at its final index.
+        let next_list: Vec<(str, SelectedPluginHooks)> = []
+        for pair in by_key {
+            if pair.0 != key {
+                next_list.push(pair.clone())
+            }
+        }
+        next_list.push((key, sel))
+        by_key = next_list
+    }
+
+    let out: Vec<SelectedPluginHooks> = []
+    for pair in by_key {
+        out.push(pair.1.clone())
+    }
+    out
+}
+
+priv fn split_module_specifier(spec: str) -> Option<GeneratedHookRef> {
+    let s = spec.trim()
+    if s.is_empty() || s.starts_with(".") || s.starts_with("/") {
+        return .None
+    }
+    if s.starts_with("@") {
+        let .Some(slash1) = (try s.find("/")).ok() else { return .None }
+        let rest_v: view str = s[(slash1 + 1)..]
+        let rest = rest_v.to_owned()
+        let .Some(slash2) = (try rest.find("/")).ok() else { return .None }
+        let pkg_end = slash1 + 1 + slash2
+        let pkg_v: view str = s[0..pkg_end]
+        let pkg = pkg_v.to_owned()
+        let script_v: view str = s[(pkg_end + 1)..]
+        let script = normalize_hook_script(script_v.to_owned())
+        if pkg.len() > 1 && !script.is_empty() {
+            return .Some(GeneratedHookRef { package_name: pkg, script })
+        }
+        return .None
+    }
+    let .Some(slash) = (try s.find("/")).ok() else { return .None }
+    let pkg_v: view str = s[0..slash]
+    let pkg = pkg_v.to_owned()
+    let script_v: view str = s[(slash + 1)..]
+    let script = normalize_hook_script(script_v.to_owned())
+    if !pkg.is_empty() && !script.is_empty() {
+        return .Some(GeneratedHookRef { package_name: pkg, script })
+    }
+    .None
+}
+
+priv fn extract_quoted_arg(text: str, start: u64) -> Option<(str, u64)> {
+    if start >= text.len() { return .None }
+    let q = text.byte(start)
+    if q != '\'' && q != '"' { return .None }
+    let i = start + 1
+    while i < text.len() {
+        if text.byte(i) == q {
+            let v: view str = text[(start + 1)..i]
+            return .Some((v.to_owned(), i + 1))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parses `@nativescript/hook` generated wrapper files in `hooks/` (CJS `require(...)` and ESM `import ... export default ...`).
+pub fn parse_generated_hook(source: str) -> Option<GeneratedHookRef> {
+    let s = source.trim()
+    if s.is_empty() { return .None }
+
+    // CJS form: `[module.exports = ]require('<pkg>/<script>')[;]`
+    let body = s.clone()
+    if body.starts_with("module.exports") {
+        let rest_v: view str = body[14..]
+        let after = rest_v.to_owned().trim()
+        if after.starts_with("=") {
+            let eq_v: view str = after[1..]
+            body = eq_v.to_owned().trim()
+        }
+    }
+    if body.starts_with("require(") {
+        if extract_quoted_arg(body, 8) is .Some((spec, after_q)) {
+            let tail_v: view str = body[after_q..]
+            let tail = tail_v.to_owned().trim()
+            if tail == ")" || tail == ");" {
+                return split_module_specifier(spec)
+            }
+        }
+    }
+
+    // ESM form: `import <name> from '<pkg>/<script>'; export default <name>;`
+    if s.starts_with("import ") {
+        let rest_v: view str = s[7..]
+        let rest = rest_v.to_owned().trim()
+        let name_end: u64 = 0
+        while name_end < rest.len() {
+            let c = rest.byte(name_end)
+            let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+            if !ok { break }
+            name_end += 1
+        }
+        if name_end > 0 {
+            let name_v: view str = rest[0..name_end]
+            let ident = name_v.to_owned()
+            let after_ident_v: view str = rest[name_end..]
+            let after_ident = after_ident_v.to_owned().trim()
+            if after_ident.starts_with("from ") {
+                let from_v: view str = after_ident[5..]
+                let from_rest = from_v.to_owned().trim()
+                if extract_quoted_arg(from_rest, 0) is .Some((spec, after_q)) {
+                    let after_spec_v: view str = from_rest[after_q..]
+                    let after_spec = after_spec_v.to_owned().trim()
+                    if after_spec.starts_with(";") {
+                        let sv: view str = after_spec[1..]
+                        after_spec = sv.to_owned().trim()
+                    }
+                    if after_spec == "export default $ident" || after_spec == "export default $ident;" {
+                        return split_module_specifier(spec)
+                    }
+                }
+            }
+        }
+    }
+
+    .None
+}
+
+pub fn has_entry_for_plugin(selected: Vec<SelectedPluginHooks>, package_name: str) -> bool {
+    for sel in selected {
+        let name = match sel.plugin {
+            .Some(p) => p.name.clone()
+            .None => sel.from.clone()
+        }
+        if name == package_name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_generated_hook(
+    project_dir: str,
+    plugin: PluginWithHooks,
+    hook: PluginHookSpec,
+) -> bool needs { std.sys.Fs } {
+    let type_dir = ns.fs.join_path3(project_dir, "hooks", hook.hook_type)
+    if !ns.fs.is_dir(type_dir) {
+        return false
+    }
+    let want_script = normalize_hook_script(hook.script)
+    let .Some(entries) = (try ns.fs.list_dir_cli(type_dir)).ok() else { return false }
+    for fe in entries {
+        if !(fe.kind is .File) { continue }
+        let full = ns.fs.join_path(type_dir, fe.name)
+        if ns.fs.read_text_opt(full) is .Some(txt) {
+            if parse_generated_hook(txt) is .Some(gen) {
+                if gen.package_name == plugin.name && gen.script == want_script {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn collect_pkg_json_dep_names(pkg_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !ns.fs.is_file(pkg_path) { return out }
+    let .Some(val) = (try ns.fs.read_json_value(pkg_path)).ok() else { return out }
+    for sec in ["dependencies", "devDependencies"] {
+        if val.get_view(sec) is .Some(sub) {
+            match sub.to_owned() {
+                .Object { keys, .. } => {
+                    for i in 0..keys.len() {
+                        out.push(std.buf.get(keys, i).clone())
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Discovers installed plugins that publish `nativescript.hooks` in `package.json`.
+/// When `upwards` is true, also inspects dependencies declared in ancestor `package.json` files (monorepo roots).
+pub fn find_plugins_with_hooks(
+    project_dir: str,
+    extra_dirs: Vec<str>,
+    upwards: bool,
+) -> Vec<PluginWithHooks> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    let seen_dirs: Set<str> = Set.new()
+    for d in extra_dirs {
+        let key = dedup_path_key(d)
+        if !seen_dirs.contains(key) {
+            let _ = seen_dirs.insert(key)
+            dirs.push(d.clone())
+        }
+    }
+
+    let cur = std.path.normalize_in(std.path.host_flavor(), project_dir)
+    let depth: u64 = 0
+    while depth < 32 {
+        let pkg_path = ns.fs.join_path(cur, "package.json")
+        for dep_name in collect_pkg_json_dep_names(pkg_path) {
+            if resolve_package_dir(cur, dep_name) is .Some(pdir) {
+                let key = dedup_path_key(pdir)
+                if !seen_dirs.contains(key) {
+                    let _ = seen_dirs.insert(key)
+                    dirs.push(pdir)
+                }
+            }
+        }
+        if !upwards { break }
+        match ns.fs.parent_dir(cur) {
+            .Some(parent) if parent != cur && !parent.is_empty() => {
+                cur = parent
+                depth += 1
+            }
+            _ => break
+        }
+    }
+
+    let seen_names: Set<str> = Set.new()
+    let plugins: Vec<PluginWithHooks> = []
+    for d in dirs {
+        let p = read_plugin_hooks(d)
+        if !p.hooks.is_empty() && !seen_names.contains(p.name) {
+            let _ = seen_names.insert(p.name.clone())
+            plugins.push(move p)
+        }
+    }
+    plugins.sort_by { a, b => a.name.cmp(b.name) }
+    plugins
+}
+
+/// Computes the execution status (`enabled`, `disabled`, `hooks-folder`, `undecided`) for each plugin hook.
+pub fn get_plugin_hook_states(
+    project_dir: str,
+    plugins: Vec<PluginWithHooks>,
+    cfg: ns.core.config.NativeScriptConfig,
+) -> Vec<PluginHookState> needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let selected = select_plugin_hooks(project_dir, cfg.hooks)?
+    let uses_folder = cfg.cli.auto_hooks != .Some(false)
+    let out: Vec<PluginHookState> = []
+
+    for plugin in plugins {
+        let matched_sel: Option<SelectedPluginHooks> = .None
+        for sel in selected {
+            if sel.plugin is .Some(sp) && sp.name == plugin.name {
+                matched_sel = .Some(sel.clone())
+                break
+            }
+        }
+        for hook in plugin.hooks {
+            let status: PluginHookStatus = match matched_sel {
+                .Some(sel) => {
+                    let is_en = for sh in sel.hooks {
+                        if is_same_hook_type(sh.hook_type, hook.hook_type) { break true }
+                    } else {
+                        false
+                    }
+                    if is_en { .Enabled } else { .Disabled }
+                }
+                .None => {
+                    if uses_folder && has_generated_hook(project_dir, plugin, hook) {
+                        .HooksFolder
+                    } else {
+                        .Undecided
+                    }
+                }
+            }
+            out.push(PluginHookState {
+                plugin_name: plugin.name.clone(),
+                plugin_dir: plugin.directory.clone(),
+                hook: hook.clone(),
+                status,
+            })
+        }
+    }
+    out
+}
+
+pub fn get_missing_plugins(selected: Vec<SelectedPluginHooks>) -> Vec<str> {
+    let missing: Vec<str> = []
+    for sel in selected {
+        if sel.plugin.is_none() {
+            missing.push(sel.from.clone())
+        }
+    }
+    missing
+}
+
+pub fn get_missing_plugins_message(missing: Vec<str>) -> str {
+    let joined = std.text.join(missing, ", ")
+    "Could not find $joined, listed in hooks in nativescript.config. Install what is missing or take it off the list."
+}
+
+/// Validates listed plugin hooks before prepare (failing on missing listed plugins) and returns
+/// actionable warnings about no-hook plugins, unknown hook types, and undecided plugin hooks.
+pub fn check_prepare_plugin_hooks(
+    project_dir: str,
+    cfg: ns.core.config.NativeScriptConfig,
+) -> Vec<str> needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let selected = select_plugin_hooks(project_dir, cfg.hooks)?
+    let missing = get_missing_plugins(selected)
+    if !missing.is_empty() {
+        fail hook_err("NS_HOOK_PLUGIN_MISSING", get_missing_plugins_message(missing))
+    }
+
+    let warnings: Vec<str> = []
+    for sel in selected {
+        if sel.plugin is .Some(p) {
+            let wants_any = match sel.types {
+                .None => true
+                .Some(ts) => !ts.is_empty()
+            }
+            if p.hooks.is_empty() && wants_any {
+                warnings.push("${sel.from}, listed in hooks in nativescript.config, has no hooks.")
+            } else if !sel.unknown_types.is_empty() {
+                let pub_types: Vec<str> = []
+                for h in p.hooks { pub_types.push(h.hook_type.clone()) }
+                let unk = std.text.join(sel.unknown_types, " or ")
+                let avail = std.text.join(pub_types, ", ")
+                warnings.push("${sel.from} has no $unk hook, listed in hooks in nativescript.config. It has: $avail.")
+            }
+        }
+    }
+
+    let extra_dirs: Vec<str> = []
+    for sel in selected {
+        if sel.plugin is .Some(p) {
+            extra_dirs.push(p.directory.clone())
+        }
+    }
+    let plugins = find_plugins_with_hooks(project_dir, extra_dirs, false)
+    let states = get_plugin_hook_states(project_dir, plugins, cfg)?
+
+    let undecided_order: Vec<str> = []
+    let undecided_types: Map<str, Vec<str>> = Map.new()
+    for st in states {
+        let is_redundant = st.plugin_name == "@nativescript/core"
+            && is_same_hook_type(st.hook.hook_type, "before-checkForChanges")
+        if st.status is .Undecided && !is_redundant {
+            let ref_name = get_plugin_reference(
+                project_dir,
+                PluginWithHooks { name: st.plugin_name.clone(), directory: st.plugin_dir.clone() },
+            )
+            match undecided_types.get_view(ref_name) {
+                .Some(existing) => {
+                    let next = existing.to_owned()
+                    next.push(st.hook.hook_type.clone())
+                    undecided_types.insert(ref_name, next)
+                }
+                .None => {
+                    undecided_order.push(ref_name.clone())
+                    undecided_types.insert(ref_name, [st.hook.hook_type.clone()])
+                }
+            }
+        }
+    }
+    if !undecided_order.is_empty() {
+        let lines: Vec<str> = []
+        for from in undecided_order {
+            if undecided_types.get_view(from) is .Some(ts) {
+                lines.push("  $from: ${std.text.join(ts.to_owned(), ", ")}")
+            }
+        }
+        let body = std.text.join(lines, "\n")
+        warnings.push("These plugins have hooks that don't run:\n$body\nRun `ns hooks add` to choose the ones to run. To leave out a plugin's, add { from: '<plugin>', types: [] } to hooks in nativescript.config.")
+    }
+
+    warnings
+}
+
+/// Reads upstream `nativescript-lock.json` when present (returning `.None` if absent).
+pub fn read_ns_hooks_lock(project_dir: str) -> Option<Vec<NsLockedPlugin>> needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let lock_path = ns.fs.join_path(project_dir, NS_LOCK_FILE_NAME)
+    if !ns.fs.is_file(lock_path) {
+        return .None
+    }
+    let val = ns.fs.read_json_value(lock_path)?
+    match val {
+        .List { items } => {
+            let out: Vec<NsLockedPlugin> = []
+            for i in 0..items.len() {
+                match std.buf.get(items, i) {
+                    .Object { .. } => {
+                        let obj = std.buf.get(items, i)
+                        let pname = match obj.get_view("name") {
+                            .Some(v) => v.to_owned().as_str() ?? ""
+                            .None => ""
+                        }
+                        let hooks: Vec<NsLockedHook> = []
+                        if obj.get_view("hooks") is .Some(hv) {
+                            match hv.to_owned() {
+                                .List { items: hitems } => {
+                                    for j in 0..hitems.len() {
+                                        let hobj = std.buf.get(hitems, j)
+                                        let ht = match hobj.get_view("type") {
+                                            .Some(v) => v.to_owned().as_str() ?? ""
+                                            .None => ""
+                                        }
+                                        let hs: Option<str> = match hobj.get_view("script") {
+                                            .Some(v) => v.to_owned().as_str()
+                                            .None => .None
+                                        }
+                                        let hh = match hobj.get_view("hash") {
+                                            .Some(v) => v.to_owned().as_str() ?? ""
+                                            .None => ""
+                                        }
+                                        if !ht.is_empty() && !hh.is_empty() {
+                                            hooks.push(NsLockedHook { hook_type: ht, script: hs, hash: hh })
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !pname.is_empty() {
+                            out.push(NsLockedPlugin { name: pname, hooks })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Some(out)
+        }
+        _ => fail ns.core.error.json_parse(lock_path, "Failed to read or parse $NS_LOCK_FILE_NAME")
+    }
+}
+
+/// Checks an enabled config-listed plugin hook against `nativescript-lock.json` if present.
+/// Returns an optional warning message; fails on hash mismatch or unlisted hook on a locked plugin.
+pub fn verify_ns_locked_plugin_hook(
+    project_dir: str,
+    plugin_name: str,
+    hook: PluginHookSpec,
+    actual_sha256: str,
+) -> Option<str> needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let .Some(lock) = read_ns_hooks_lock(project_dir)? else { return .None }
+    let matched_plugin: Option<NsLockedPlugin> = .None
+    for lp in lock {
+        if lp.name == plugin_name {
+            matched_plugin = .Some(lp.clone())
+            break
+        }
+    }
+    let .Some(lp) = matched_plugin else {
+        return .Some("The ${hook.hook_type} hook of $plugin_name is not in $NS_LOCK_FILE_NAME. Run `ns hooks lock` to add it.")
+    }
+    let candidates: Vec<NsLockedHook> = []
+    for lh in lp.hooks {
+        let script_ok = match lh.script {
+            .None => true
+            .Some(ls) => ls == hook.script
+        }
+        if lh.hook_type == hook.hook_type && script_ok {
+            candidates.push(lh.clone())
+        }
+    }
+    if candidates.is_empty() {
+        let full = hook.full_path.clone() ?? hook.script.clone()
+        fail ns.core.error.CliError.new(
+            .HookVerifyFailed,
+            "NS_HOOK_LOCK_MISMATCH",
+            "The ${hook.hook_type} hook of $plugin_name is not the one in $NS_LOCK_FILE_NAME. Review $full, then run `ns hooks lock --no-hooks` to accept it.",
+        )
+    }
+    for c in candidates {
+        if c.hash == actual_sha256 {
+            return .None
+        }
+    }
+    let full = hook.full_path.clone() ?? hook.script.clone()
+    fail ns.core.error.CliError.new(
+        .HookVerifyFailed,
+        "NS_HOOK_LOCK_MISMATCH",
+        "The ${hook.hook_type} hook of $plugin_name is not the one in $NS_LOCK_FILE_NAME. Review $full, then run `ns hooks lock --no-hooks` to accept it.",
+    )
+}
+
+/// Filters `<project>/hooks/` files according to `cli.autoHooks` and `{ from }` config entries,
+/// returning `(keep, optional_warning)` for each file.
+pub fn should_include_folder_hook(
+    full_path: str,
+    uses_hooks_folder: bool,
+    selected_plugins: Vec<SelectedPluginHooks>,
+) -> (bool, Option<str>) needs { std.sys.Fs } {
+    if uses_hooks_folder && selected_plugins.is_empty() {
+        return (true, .None)
+    }
+    let content = ns.fs.read_text_opt(full_path) ?? ""
+    let generated = parse_generated_hook(content)
+    if !uses_hooks_folder {
+        let warn: Option<str> = if generated.is_none() {
+            .Some("$full_path will NOT be executed because cli.autoHooks is false in nativescript.config. To run it, move it out of the hooks folder and add it to `hooks` in the config.")
+        } else {
+            .None
+        }
+        return (false, warn)
+    }
+    if generated is .Some(gen) {
+        if has_entry_for_plugin(selected_plugins, gen.package_name) {
+            return (false, .None)
+        }
+    }
+    (true, .None)
+}
+
+/// Appends config-declared script hooks and `{ from, types? }` plugin hooks in declared config order.
+pub fn collect_config_hooks_in_order(
+    project_dir: str,
+    cfg: ns.core.config.NativeScriptConfig,
+    hook_filter: Option<str>,
+    enforce_ns_lock: bool,
+    mut seen_paths: Set<str>,
+    mut out_hooks: Vec<ns.core.ports.DiscoveredHook>,
+    mut out_warnings: Vec<str>,
+) needs { std.sys.Fs, std.sys.Env } fails { ns.core.error.CliError } {
+    let selected = select_plugin_hooks(project_dir, cfg.hooks)?
+    let host_os = ns.core.model.HostOs.current()
+    let host_arch = current_host_arch()
+
+    for idx in 0..cfg.hooks.len() {
+        let entry = cfg.hooks[idx]
+        if entry.from.is_some() {
+            let matched_sel: Option<SelectedPluginHooks> = .None
+            for sel in selected {
+                if sel.last_index == idx {
+                    matched_sel = .Some(sel.clone())
+                    break
+                }
+            }
+            let .Some(sel) = matched_sel else { continue }
+            let .Some(plugin) = sel.plugin else { continue }
+            for ph in sel.hooks {
+                if hook_filter is .Some(want_type) {
+                    if !is_same_hook_type(ph.hook_type, want_type) { continue }
+                }
+                let .Some(full_path_ref) = ph.full_path else {
+                    fail hook_err(
+                        "NS_HOOK_MISSING",
+                        "The ${ph.hook_type} hook of ${plugin.name} has no script at ${ph.script}.",
+                    )
+                }
+                let full_path = full_path_ref.clone()
+                let key = dedup_path_key(full_path)
+                if seen_paths.contains(key) { continue }
+                let _ = seen_paths.insert(key)
+                let digest = sha256_hook_file(full_path)?
+                if enforce_ns_lock {
+                    if verify_ns_locked_plugin_hook(project_dir, plugin.name, ph, digest)? is .Some(w) {
+                        out_warnings.push(w)
+                    }
+                }
+                out_hooks.push(ns.core.ports.DiscoveredHook {
+                    hook_type: ph.hook_type.clone(),
+                    name: ns.fs.file_basename(full_path),
+                    full_path,
+                    source: .ConfigInline,
+                    sha256: digest,
+                })
+            }
+            continue
+        }
+
+        if hook_filter is .Some(want_type) {
+            if entry.r#type != want_type { continue }
+        }
+        let .Some(resolved_script) = entry.resolve_for_host(host_os, host_arch) else {
+            continue
+        }
+        let full_path = if std.path.is_abs_in(std.path.host_flavor(), resolved_script) {
+            resolved_script.clone()
+        } else {
+            ns.fs.join_path(project_dir, resolved_script)
+        }
+        let key = dedup_path_key(full_path)
+        if seen_paths.contains(key) { continue }
+        let _ = seen_paths.insert(key)
+        let digest = sha256_hook_file(full_path)?
+        out_hooks.push(ns.core.ports.DiscoveredHook {
+            hook_type: entry.r#type.clone(),
+            name: ns.fs.file_basename(full_path),
+            full_path,
+            source: .ConfigInline,
+            sha256: digest,
+        })
+    }
+}
+
+/// Installs `@nativescript/hook`-compatible wrapper files into `<project>/hooks/` for plugins
+/// publishing `nativescript.hooks` in `package.json` (including hoisted workspace dependencies).
+pub fn install_published_plugin_hooks(
+    project_dir: str,
+    plugin: PluginWithHooks,
+) needs { std.sys.Fs, ns.core.progress.ProgressSink } fails { ns.core.error.CliError } {
+    if plugin.hooks.is_empty() {
+        return
+    }
+    let safe_name = sanitize_plugin_filename(plugin.name)
+    let hooks_root = ns.fs.join_path(project_dir, "hooks")
+    for ph in plugin.hooks {
+        let safe_type = ns.fs.validate_single_segment(ph.hook_type, false)?
+        let dest_dir = ns.fs.resolve_contained_descendant(hooks_root, safe_type)?
+        let norm_script = normalize_hook_script(ph.script)
+        let base_leaf = ns.fs.file_basename(norm_script)
+        let leaf_js = if std.text.ascii_lower_str(base_leaf).ends_with(".js")
+            || std.text.ascii_lower_str(base_leaf).ends_with(".cjs")
+            || std.text.ascii_lower_str(base_leaf).ends_with(".mjs")
+        {
+            base_leaf
+        } else {
+            "$base_leaf.js"
+        }
+        let dest_leaf = ns.fs.validate_single_segment("$safe_name-$leaf_js", false)?
+        let dest_file = ns.fs.resolve_contained_descendant(dest_dir, dest_leaf)?
+        let wrapper = "module.exports = require('${plugin.name}/$norm_script');\n"
+        if ns.fs.read_text_opt(dest_file) == .Some(wrapper.clone()) {
+            continue
+        }
+        ns.fs.write_text_atomic(dest_file, wrapper)?
+        ns.core.progress.ProgressSink.emit(.LogLine {
+            source: "hooks",
+            level: .Info,
+            text: "Installed plugin hook $safe_type/$dest_leaf",
+        })
+    }
+}

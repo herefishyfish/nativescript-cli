@@ -107,6 +107,24 @@ pub fn add_widget_extension_target(pbx_text: str, spec: WidgetExtensionSpec) -> 
     add_widget_extension_target_impl(pbx_text, spec)
 }
 
+/// Removes a `NativeSource` file reference, its `PBXBuildFile` entries, group/phase references,
+/// and its folder from `HEADER_SEARCH_PATHS` (upstream `#6281`).
+pub fn remove_source_file(pbx_text: str, rel_path: str) -> str {
+    remove_source_file_impl(pbx_text, rel_path)
+}
+
+/// Removes a `PBXGroup` (and all nested files/subgroups), its `PBXBuildFile` entries,
+/// and their folders from `HEADER_SEARCH_PATHS` (upstream `#6281`).
+pub fn remove_pbx_group_with_files(pbx_text: str, group_name: str, group_path: str) -> str {
+    remove_pbx_group_with_files_impl(pbx_text, group_name, group_path)
+}
+
+/// Synchronizes `PRODUCT_BUNDLE_IDENTIFIER` on the main app target and any iOS extension
+/// or watch app targets whose bundle IDs start with the app's bundle ID (upstream `#6281`).
+pub fn sync_bundle_identifiers(pbx_text: str, app_id: str) -> str {
+    sync_bundle_identifiers_impl(pbx_text, app_id)
+}
+
 /// Idempotently applies SwiftPM packages (remote & local, target-scoped, with optional `Embed Frameworks`),
 /// native `.swift`/`.m`/`.h` source files, and main-app `CODE_SIGN_ENTITLEMENTS` to an Xcode `project.pbxproj`.
 pub fn apply_pbxproj_updates(

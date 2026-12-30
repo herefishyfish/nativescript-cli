@@ -1,0 +1,416 @@
+namespace ns.core.pbxproj
+
+priv fn normalize_pbx_folder(raw: str) -> str {
+    let s = pbx_unquote(raw).replace("\\\"", "").replace("\"", "").replace("\\", "/")
+    if s.starts_with("$(SRCROOT)/") {
+        let v: view str = s[11..]
+        s = v.to_owned()
+    } else if s.starts_with("$(PROJECT_DIR)/") {
+        let v: view str = s[15..]
+        s = v.to_owned()
+    }
+    while s.starts_with("./") {
+        let v: view str = s[2..]
+        s = v.to_owned()
+    }
+    while s.ends_with("/") && s.len() > 1 {
+        let v: view str = s[0..(s.len() - 1)]
+        s = v.to_owned()
+    }
+    s
+}
+
+priv fn pbx_parent_dir(file_path: str) -> str {
+    let norm = normalize_pbx_folder(file_path)
+    let i = norm.len()
+    while i > 0 {
+        i -= 1
+        if norm.byte(i) == '/' {
+            return slice_owned(norm, 0, i)
+        }
+    }
+    ""
+}
+
+priv fn find_section_object_line_bounds(
+    text: str,
+    section_name: str,
+    remove_ids: Set<str>,
+) -> Vec<TextEdit> {
+    let edits: Vec<TextEdit> = []
+    let .Some((sec_start, sec_end)) = find_section_bounds(text, section_name) else { return edits }
+    let i = sec_start
+    while i < sec_end {
+        i = skip_ws_and_comments(text, i, sec_end)
+        if i >= sec_end { break }
+        let id_start = i
+        if text.byte(i) == '"' {
+            i = skip_string(text, i)
+        } else {
+            while i < sec_end && is_bare_pbx_byte(text.byte(i)) {
+                i += 1
+            }
+        }
+        let id_raw = slice_owned(text, id_start, i)
+        if id_raw.is_empty() {
+            i += 1
+            continue
+        }
+        let eq_pos = skip_ws_and_comments(text, i, sec_end)
+        if eq_pos >= sec_end || text.byte(eq_pos) != '=' {
+            i = eq_pos + 1
+            continue
+        }
+        let open_pos = skip_ws_and_comments(text, eq_pos + 1, sec_end)
+        if open_pos >= sec_end || text.byte(open_pos) != '{' {
+            i = open_pos + 1
+            continue
+        }
+        let .Some(close_pos) = find_matching_delim(text, open_pos, '{', '}') else { break }
+        let end_pos = close_pos + 1
+        let semi = skip_ws_and_comments(text, end_pos, sec_end)
+        if semi < sec_end && text.byte(semi) == ';' {
+            end_pos = semi + 1
+        }
+        if end_pos < text.len() && text.byte(end_pos) == '\r' {
+            end_pos += 1
+        }
+        if end_pos < text.len() && text.byte(end_pos) == '\n' {
+            end_pos += 1
+        }
+        let obj_id = pbx_unquote(id_raw)
+        if remove_ids.contains(obj_id) {
+            edits.push(TextEdit {
+                start: line_start_at(text, id_start),
+                end: end_pos,
+                replacement: "",
+            })
+        }
+        i = end_pos
+    }
+    edits
+}
+
+priv fn remove_list_items_matching(
+    text: str,
+    list_start: u64,
+    list_end: u64,
+    drop_ids: Set<str>,
+) -> Option<TextEdit> {
+    if list_start >= list_end || text.byte(list_start) != '(' {
+        return .None
+    }
+    let inner_end = list_end - 1
+    let items: Vec<(str, str)> = []
+    let changed = false
+    let i = list_start + 1
+    while i < inner_end {
+        i = skip_ws_and_comments(text, i, inner_end)
+        if i >= inner_end { break }
+        if text.byte(i) == ',' {
+            i += 1
+            continue
+        }
+        let entry_start = i
+        let token = ""
+        if text.byte(i) == '"' {
+            let item_end = skip_string(text, i)
+            token = pbx_unquote(slice_owned(text, entry_start, item_end))
+            i = item_end
+        } else {
+            while i < inner_end && text.byte(i) != ',' && !is_ws(text.byte(i)) {
+                if text.byte(i) == '/' && i + 1 < inner_end && text.byte(i + 1) == '*' {
+                    break
+                }
+                i += 1
+            }
+            token = pbx_unquote(slice_owned(text, entry_start, i))
+        }
+        let raw_end = i
+        while raw_end < inner_end && text.byte(raw_end) != ',' {
+            if text.byte(raw_end) == '"' {
+                raw_end = skip_string(text, raw_end)
+            } else {
+                raw_end += 1
+            }
+        }
+        let raw_entry = slice_owned(text, entry_start, raw_end).trim()
+        if drop_ids.contains(token) {
+            changed = true
+        } else if !raw_entry.is_empty() {
+            items.push((token, raw_entry))
+        }
+        i = if raw_end < inner_end && text.byte(raw_end) == ',' { raw_end + 1 } else { raw_end }
+    }
+    if !changed {
+        return .None
+    }
+    let close_indent = line_indent_at(text, line_start_at(text, list_start))
+    let item_indent = "$close_indent\t"
+    let b = std.bytes.Bytes.new()
+    b.push_str("(\n")
+    for pair in items {
+        b.push_str("$item_indent${pair.1},\n")
+    }
+    b.push_str("$close_indent)")
+    .Some(TextEdit {
+        start: list_start,
+        end: list_end,
+        replacement: b.to_str() ?? "()",
+    })
+}
+
+priv fn remove_header_search_paths_impl(pbx_text: str, folders: Set<str>) -> str {
+    if folders.is_empty() {
+        return pbx_text.clone()
+    }
+    let edits: Vec<TextEdit> = []
+    for cfg in parse_section_objects(pbx_text, "XCBuildConfiguration") {
+        let .Some(bs) = find_field_span(pbx_text, cfg.body_start, cfg.body_end, "buildSettings") else { continue }
+        if bs.val_end <= bs.val_start || pbx_text.byte(bs.val_start) != '{' { continue }
+        let .Some(existing) = find_field_span(pbx_text, bs.val_start + 1, bs.val_end - 1, "HEADER_SEARCH_PATHS") else {
+            continue
+        }
+        if pbx_text.byte(existing.val_start) != '(' { continue }
+        let drop: Set<str> = Set.new()
+        for item in parse_list_items(pbx_text, existing.val_start, existing.val_end) {
+            if folders.contains(normalize_pbx_folder(item)) {
+                let _ = drop.insert(item.clone())
+            }
+        }
+        if !drop.is_empty() {
+            if remove_list_items_matching(pbx_text, existing.val_start, existing.val_end, drop) is .Some(ed) {
+                edits.push(ed)
+            }
+        }
+    }
+    apply_edits(pbx_text, edits)
+}
+
+priv fn remove_pbx_objects_impl(pbx_text: str, remove_ids: Set<str>) -> str {
+    if remove_ids.is_empty() {
+        return pbx_text.clone()
+    }
+    let out = pbx_text.clone()
+    let list_edits: Vec<TextEdit> = []
+    for sec in ["PBXGroup", "PBXVariantGroup"] {
+        for obj in parse_section_objects(out, sec) {
+            if remove_ids.contains(obj.id) { continue }
+            if find_field_span(out, obj.body_start, obj.body_end, "children") is .Some(f) {
+                if remove_list_items_matching(out, f.val_start, f.val_end, remove_ids) is .Some(ed) {
+                    list_edits.push(ed)
+                }
+            }
+        }
+    }
+    for sec in ["PBXSourcesBuildPhase", "PBXFrameworksBuildPhase", "PBXResourcesBuildPhase", "PBXCopyFilesBuildPhase"] {
+        for obj in parse_section_objects(out, sec) {
+            if remove_ids.contains(obj.id) { continue }
+            if find_field_span(out, obj.body_start, obj.body_end, "files") is .Some(f) {
+                if remove_list_items_matching(out, f.val_start, f.val_end, remove_ids) is .Some(ed) {
+                    list_edits.push(ed)
+                }
+            }
+        }
+    }
+    out = apply_edits(out, list_edits)
+
+    let def_edits: Vec<TextEdit> = []
+    for sec in ["PBXBuildFile", "PBXFileReference", "PBXGroup", "PBXVariantGroup"] {
+        for ed in find_section_object_line_bounds(out, sec, remove_ids) {
+            def_edits.push(ed.clone())
+        }
+    }
+    apply_edits(out, def_edits)
+}
+
+priv fn remove_source_file_impl(pbx_text: str, rel_path: str) -> str {
+    let clean = rel_path.trim()
+    if clean.is_empty() {
+        return pbx_text.clone()
+    }
+    let remove_ids: Set<str> = Set.new()
+    let folders: Set<str> = Set.new()
+    let norm_clean = normalize_pbx_folder(clean)
+
+    for fr in parse_section_objects(pbx_text, "PBXFileReference") {
+        if get_object_field_value(pbx_text, fr, "path") is .Some(p) {
+            if p == clean || normalize_pbx_folder(p) == norm_clean {
+                let _ = remove_ids.insert(fr.id.clone())
+                let dir = pbx_parent_dir(p)
+                if !dir.is_empty() {
+                    let _ = folders.insert(dir)
+                }
+            }
+        }
+    }
+    if remove_ids.is_empty() {
+        return pbx_text.clone()
+    }
+    for bf in parse_section_objects(pbx_text, "PBXBuildFile") {
+        if get_object_field_value(pbx_text, bf, "fileRef") is .Some(fref) {
+            if remove_ids.contains(fref) {
+                let _ = remove_ids.insert(bf.id.clone())
+            }
+        }
+    }
+    let out = remove_header_search_paths_impl(pbx_text, folders)
+    remove_pbx_objects_impl(out, remove_ids)
+}
+
+priv fn remove_pbx_group_with_files_impl(pbx_text: str, group_name: str, group_path: str) -> str {
+    let clean_name = group_name.trim()
+    let clean_path = normalize_pbx_folder(group_path.trim())
+    let group_ids: Vec<str> = []
+    for sec in ["PBXGroup", "PBXVariantGroup"] {
+        for g in parse_section_objects(pbx_text, sec) {
+            let gname = get_object_field_value(pbx_text, g, "name") ?? ""
+            let gpath = normalize_pbx_folder(get_object_field_value(pbx_text, g, "path") ?? "")
+            let name_ok = !clean_name.is_empty() && gname == clean_name
+            let path_ok = clean_path.is_empty() || gpath.is_empty() || gpath == clean_path
+            if name_ok && path_ok {
+                group_ids.push(g.id.clone())
+            }
+        }
+    }
+    if group_ids.is_empty() {
+        return pbx_text.clone()
+    }
+
+    let remove_ids: Set<str> = Set.new()
+    let queue: Vec<str> = group_ids.clone()
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head].clone()
+        head += 1
+        if remove_ids.contains(cur) { continue }
+        let _ = remove_ids.insert(cur.clone())
+        for sec in ["PBXGroup", "PBXVariantGroup"] {
+            for g in parse_section_objects(pbx_text, sec) {
+                if g.id != cur { continue }
+                if find_field_span(pbx_text, g.body_start, g.body_end, "children") is .Some(f) {
+                    for cid in parse_list_items(pbx_text, f.val_start, f.val_end) {
+                        if !remove_ids.contains(cid) {
+                            queue.push(cid.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let folders: Set<str> = Set.new()
+    for fr in parse_section_objects(pbx_text, "PBXFileReference") {
+        if remove_ids.contains(fr.id) {
+            if get_object_field_value(pbx_text, fr, "path") is .Some(p) {
+                let dir = pbx_parent_dir(p)
+                if !dir.is_empty() {
+                    let _ = folders.insert(dir)
+                }
+            }
+        }
+    }
+    if !clean_path.is_empty() {
+        let _ = folders.insert(clean_path)
+    }
+    for bf in parse_section_objects(pbx_text, "PBXBuildFile") {
+        if get_object_field_value(pbx_text, bf, "fileRef") is .Some(fref) {
+            if remove_ids.contains(fref) {
+                let _ = remove_ids.insert(bf.id.clone())
+            }
+        }
+    }
+
+    let out = remove_header_search_paths_impl(pbx_text, folders)
+    remove_pbx_objects_impl(out, remove_ids)
+}
+
+priv fn is_extension_or_watch_target(text: str, target: PbxObjectSpan) -> bool {
+    if get_object_field_value(text, target, "productType") is .Some(pt) {
+        let low = std.text.ascii_lower_str(pt)
+        return low.contains("extension") || low.contains("watchapp") || low.contains("watchkit")
+    }
+    false
+}
+
+priv fn extract_bundle_suffix(existing_id: str, old_app_id: Option<str>, fallback_name: str) -> str {
+    let cur = existing_id.trim()
+    if old_app_id is .Some(old) && !old.is_empty() {
+        let prefix = "$old."
+        if cur.starts_with(prefix) && cur.len() > prefix.len() {
+            let v: view str = cur[prefix.len()..]
+            return v.to_owned()
+        }
+    }
+    let i = cur.len()
+    while i > 0 {
+        i -= 1
+        if cur.byte(i) == '.' && i + 1 < cur.len() {
+            let v: view str = cur[(i + 1)..]
+            return v.to_owned()
+        }
+    }
+    fallback_name.clone()
+}
+
+priv fn sync_bundle_identifiers_impl(pbx_text: str, app_id: str) -> str {
+    let clean_id = app_id.trim()
+    if clean_id.is_empty() {
+        return pbx_text.clone()
+    }
+    let main_targets = find_main_app_targets(pbx_text)
+    let main_cfg_ids = collect_config_ids_for_targets(pbx_text, main_targets)
+
+    let old_app_id: Option<str> = .None
+    for cfg in parse_section_objects(pbx_text, "XCBuildConfiguration") {
+        if !main_cfg_ids.contains(cfg.id) { continue }
+        if find_field_span(pbx_text, cfg.body_start, cfg.body_end, "buildSettings") is .Some(bs) {
+            if find_field_span(pbx_text, bs.val_start + 1, bs.val_end - 1, "PRODUCT_BUNDLE_IDENTIFIER") is .Some(f) {
+                let prev = pbx_unquote(slice_owned(pbx_text, f.val_start, f.val_end))
+                if !prev.is_empty() {
+                    old_app_id = .Some(prev)
+                    break
+                }
+            }
+        }
+    }
+
+    let all_target_cfg_ids = collect_target_config_ids(pbx_text)
+    let update_main_ids = main_cfg_ids.clone()
+    for cfg in parse_section_objects(pbx_text, "XCBuildConfiguration") {
+        if all_target_cfg_ids.contains(cfg.id) { continue }
+        if find_field_span(pbx_text, cfg.body_start, cfg.body_end, "buildSettings") is .Some(bs) {
+            if find_field_span(pbx_text, bs.val_start + 1, bs.val_end - 1, "PRODUCT_BUNDLE_IDENTIFIER").is_some() {
+                let _ = update_main_ids.insert(cfg.id.clone())
+            }
+        }
+    }
+
+    let out = set_build_setting_for_config_ids(
+        pbx_text,
+        "PRODUCT_BUNDLE_IDENTIFIER",
+        clean_id,
+        update_main_ids,
+        !update_main_ids.is_empty(),
+    )
+
+    for target in parse_section_objects(out, "PBXNativeTarget") {
+        if !is_extension_or_watch_target(out, target) { continue }
+        let tname = get_object_field_value(out, target, "name") ?? "extension"
+        let t_cfg_ids = collect_config_ids_for_targets(out, [target.clone()])
+        let existing_ext_id: str = ""
+        for cfg in parse_section_objects(out, "XCBuildConfiguration") {
+            if !t_cfg_ids.contains(cfg.id) { continue }
+            if find_field_span(out, cfg.body_start, cfg.body_end, "buildSettings") is .Some(bs) {
+                if find_field_span(out, bs.val_start + 1, bs.val_end - 1, "PRODUCT_BUNDLE_IDENTIFIER") is .Some(f) {
+                    existing_ext_id = pbx_unquote(slice_owned(out, f.val_start, f.val_end))
+                    break
+                }
+            }
+        }
+        let suffix = extract_bundle_suffix(existing_ext_id, old_app_id, tname)
+        let ext_bundle_id = "$clean_id.$suffix"
+        out = set_build_setting_for_config_ids(out, "PRODUCT_BUNDLE_IDENTIFIER", ext_bundle_id, t_cfg_ids, true)
+    }
+    out
+}

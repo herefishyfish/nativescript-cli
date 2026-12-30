@@ -78,7 +78,7 @@ Run the compiled binary directly from `target/ns.exe`:
 .\target\ns.exe doctor --json
 ```
 
-`ns --help` prints a curated summary of daily commands. Pass `--help --all` to list all `110` registered commands, and pass `--no-color` (or set `NO_COLOR=1`) to disable ANSI styling.
+`ns --help` prints a curated summary of daily commands. Pass `--help --all` to list all `111` registered commands, and pass `--no-color` (or set `NO_COLOR=1`) to disable ANSI styling.
 
 ### Shell completions
 
@@ -104,7 +104,7 @@ Pass `--json` to any command to receive a structured JSON envelope on `stdout` a
 
 The Blood CLI keeps compatibility with existing NativeScript v9.2.2 projects while drawing clear boundaries between native Blood code and external tools.
 
-- **Command catalog.** All `109` legacy NativeScript commands plus `ns tui` (`110` registered commands total) live in `packages/ns_core/src/command_registry.blood`, alongside `6` dynamic custom platform command routes. Hierarchical default subcommands (`platform`, `run`, `config`, `device`), plural `devices` aliases, and Jaro-Winkler typo suggestions work out of the box.
+- **Command catalog.** All `110` legacy NativeScript commands plus `ns tui` (`111` registered commands total) live in `packages/ns_core/src/command_registry.blood`, alongside `6` dynamic custom platform command routes. Hierarchical default subcommands (`platform`, `run`, `config`, `device`), plural `devices` aliases, and Jaro-Winkler typo suggestions work out of the box.
 - **Noir CLI and interactive TUI.** `ns tui` (and bare `ns` in an interactive TTY) opens a 6-view Model-View-Update terminal workspace with the Noir Option 1 sidebar rail, a dynamically sized docked output drawer, persisted themes (**Noir**, **Blue**, and **Light**), `TuiLaunchOptions` flag forwarding (`--path`, `--profile-dir`, `--config`, `--no-hooks`), non-blocking subprocess streaming, `--no-hooks` async device and doctor refreshes, and process-tree cancellation (`taskkill /T /F` on Windows, process-group `-pid` `SIGTERM` and `SIGKILL` on Unix). See [docs/tui.md](docs/tui.md).
 - **3-tier hooks and CLI extensions.** Five Blood `..` forwarding layers plus the watch and prepare pipelines run Tier 1 lifecycle hooks, Tier 2 generic command middleware (`CommandExecutor.WithHooks`), and Tier 3 structured JSON directive returns (`HookDirective` via exclusive `NS_HOOK_RESULT_FILE` temp files or column-0 `__NS_HOOK_RESULT__:` stdout lines). Inline `nativescript.config` hooks accept `platform: runner` host maps (`macos-arm64`, `macos`, `linux`, `windows`, `default`), and `resources/scripts/hook_shim.js` runs modern `defineHook` and classic parameter-name DI JavaScript hooks in isolated child processes with `.ns-hooks.lock.json` verification. See [docs/hooks-and-extensions.md](docs/hooks-and-extensions.md).
 - **Hybrid configuration loader.** A native Blood parser (`packages/ns_core/src/config_parser.blood`) reads and patches static `nativescript.config.ts`, `nativescript.config.js`, `nsconfig.json`, and `package.json` without starting Node.js, falling back to Node.js only for dynamic `defineConfig((env) => ...)` callbacks or runtime expressions.
@@ -134,7 +134,7 @@ The Blood rewrite enforces explicit filesystem, process, network, and secret bou
 Start at [docs/README.md](docs/README.md) for the full documentation map and extension-point decision table.
 
 - [docs/installation-and-releases.md](docs/installation-and-releases.md) covers prebuilt installers, security guarantees, offline overrides, source builds, embedded assets, and CI workflows.
-- [docs/cli-reference.md](docs/cli-reference.md) lists all `110` built-in commands, flags, exit codes, JSON envelopes, environment variables, and configuration fields.
+- [docs/cli-reference.md](docs/cli-reference.md) lists all `111` built-in commands, flags, exit codes, JSON envelopes, environment variables, and configuration fields.
 - [docs/tui.md](docs/tui.md) covers launching the Noir TUI, the sidebar rail and docked output drawer, theme persistence, live streaming and cancellation, keyboard shortcuts, and headless testing.
 - [docs/hooks-and-extensions.md](docs/hooks-and-extensions.md) documents all 3 hook tiers, `HookDirective` JSON returns, `.ns-hooks.lock.json`, `$injector` shim compatibility, and CLI extensions.
 - [docs/extending-platforms.md](docs/extending-platforms.md) walks through out-of-process custom platform runners and native Blood platform adapters.

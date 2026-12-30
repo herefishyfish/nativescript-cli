@@ -197,18 +197,30 @@ pub fn prepare(
     // 1. Scan plugins (already topologically sorted and filtered by `ProjectScanner.scan_plugins`).
     let scan_report = ns.core.ports.ProjectScanner.scan_plugins(req.project_dir, cfg)?
 
-    // 2. Compute `.nshashes` across App_Resources/Android to avoid redundant native copies.
+    // 2. Compute `.nshashes` + native config hash (`.nsprepareinfo`) to detect both App_Resources
+    // and dynamic config callback changes (upstream #6281).
     let hashes_path = ns.fs.join_path(android_dir, ".nshashes")
+    let prepare_info_path = ns.fs.join_path(android_dir, ".nsprepareinfo")
     let prev_hashes = match ns.fs.read_text_opt(hashes_path) {
         .Some(txt) => (try ns.core.hashes.decode_nshashes(txt)).ok() ?? ns.core.hashes.HashManifest {}
         .None => ns.core.hashes.HashManifest {}
     }
+    let ns_cfg_hash = ns.core.hashes.compute_ns_config_hash(cfg, .Android)
+    let prev_prep_info: Option<ns.core.hashes.PrepareInfo> = match ns.fs.read_text_opt(prepare_info_path) {
+        .Some(txt) => ns.core.hashes.decode_prepare_info(txt)
+        .None => .None
+    }
+    let config_changed = match prev_prep_info {
+        .Some(info) => info.ns_config_hash != .Some(ns_cfg_hash.clone())
+        .None => true
+    }
+
     let cur_files: Map<str, str> = Map.new()
     ns.fs.collect_tree_hashes(app_res_android, "App_Resources/Android", mut cur_files)?
     let cur_hashes = ns.core.hashes.HashManifest { files: cur_files }
     let diff = ns.core.hashes.diff_hashes(prev_hashes, cur_hashes)
 
-    if !req.skip_native && (req.force || diff.has_changes() || !ns.fs.path_exists(hashes_path)) {
+    if !req.skip_native && (req.force || diff.has_changes() || config_changed || !ns.fs.path_exists(hashes_path)) {
         let copied = sync_android_app_resources(app_res_android, android_dir)?
         ns.fs.write_text_atomic(hashes_path, ns.core.hashes.encode_nshashes(cur_hashes))?
         ns.core.progress.ProgressSink.emit(.LogLine {
@@ -220,7 +232,7 @@ pub fn prepare(
         ns.core.progress.ProgressSink.emit(.LogLine {
             source: "android",
             level: .Debug,
-            text: "Skipped App_Resources/Android sync (.nshashes unchanged)",
+            text: "Skipped App_Resources/Android sync (.nshashes and config unchanged)",
         })
     }
 
@@ -318,6 +330,15 @@ pub fn prepare(
     )?
     let runtime_app_pkg = ns.fs.join_path(android_dir, "app/src/main/assets/app/package.json")
     ns.fs.write_text_atomic(runtime_app_pkg, runtime_pkg_content)?
+
+    if !req.skip_native {
+        let prep_info = ns.core.hashes.PrepareInfo {
+            ns_config_hash: .Some(ns_cfg_hash),
+            release: req.release,
+            changes_require_build: diff.has_changes() || config_changed,
+        }
+        ns.fs.write_text_atomic(prepare_info_path, ns.core.hashes.encode_prepare_info(prep_info))?
+    }
 
     let elapsed = ns.fs.now_ms() - start_ms
     ns.core.progress.ProgressSink.emit(.StageDone { stage: "prepare-android", elapsed_ms: elapsed, ok: true })

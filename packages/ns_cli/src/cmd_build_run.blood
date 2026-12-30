@@ -311,6 +311,17 @@ priv fn bundle_and_prepare(
         )?
     }
 
+    if !global.no_hooks {
+        let hook_warnings = ns.infra.hooks.check_prepare_plugin_hooks(project_dir, cfg)?
+        for w in hook_warnings {
+            ns.core.progress.ProgressSink.emit(.LogLine {
+                source: "hooks",
+                level: .Warn,
+                text: w.clone(),
+            })
+        }
+    }
+
     let prep_req = ns.core.ports.PrepareRequest {
         project_dir: project_dir.clone(),
         platform: platform.clone(),

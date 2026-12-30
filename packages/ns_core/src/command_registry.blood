@@ -144,7 +144,8 @@ priv fn add_plugin_hook_ext_commands(mut cmds: Vec<CommandSpec>) {
     cmds.push(spec("plugin|update", "plugin update", [], .PluginHooks, "Reinstalls/updates NativeScript plugin(s).", "ns plugin update [plugin...]", true))
     cmds.push(spec("plugin|build", "plugin build", [], .PluginHooks, "Compiles Android plugin sources into an .aar.", "ns plugin build [pluginDir] [--gradle-path <p>]", false))
     cmds.push(spec("plugin|create", "plugin create", [], .PluginHooks, "Scaffolds a new NativeScript plugin repository.", "ns plugin create [pluginName]", false))
-    cmds.push(spec("hooks|*list", "hooks list", ["hooks"], .PluginHooks, "Lists project and plugin lifecycle hooks.", "ns hooks [list] [--json]", true))
+    cmds.push(spec("hooks|*list", "hooks list", ["hooks"], .PluginHooks, "Lists the hooks of the project and plugins, and whether they run.", "ns hooks [list] [--json]", true))
+    cmds.push(spec("hooks|add", "hooks add", [], .PluginHooks, "Adds the hooks of plugins to the ones the project runs.", "ns hooks add [plugin...]", true))
     cmds.push(spec("hooks|install", "hooks install", [], .PluginHooks, "Runs plugin postinstall hooks.", "ns hooks install", true))
     cmds.push(spec("hooks|lock", "hooks lock", [], .PluginHooks, "Records SHA-256 digests of project hooks to lockfile.", "ns hooks lock", true))
     cmds.push(spec("hooks|verify", "hooks verify", [], .PluginHooks, "Verifies project hooks against recorded lockfile hashes.", "ns hooks verify [--json]", true))
@@ -224,7 +225,7 @@ priv fn add_env_help_dev_commands(mut cmds: Vec<CommandSpec>) {
     })
 }
 
-/// Builds the canonical 109 legacy + 1 additive (`tui`) = 110 command registry (pure data).
+/// Builds the canonical 110 legacy + 1 additive (`tui`) = 111 command registry (pure data).
 pub fn default_registry() -> CommandRegistry {
     let cmds: Vec<CommandSpec> = []
     add_project_commands(mut cmds)

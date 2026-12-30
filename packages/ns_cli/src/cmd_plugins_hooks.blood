@@ -258,38 +258,219 @@ priv fn handle_plugin_create(
     }
 }
 
+priv fn handle_hooks_add(
+    parsed: ns.core.model.ParsedArgs,
+    global: ns.core.model.GlobalOptions,
+) -> ns.core.ports.CommandOutcome needs {
+    std.sys.Fs,
+    std.sys.Env,
+    ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
+} fails { ns.core.error.CliError } {
+    let project_dir = ns.cli.output.resolve_project_dir(global)?
+    let cfg = ns.core.ports.ConfigLoader.load_project_config(
+        project_dir,
+        ns.core.config.ConfigEnv { command: .Some("hooks add"), project_dir: project_dir.clone() },
+        global.config_name,
+    )?
+    let selected = ns.infra.hooks.select_plugin_hooks(project_dir, cfg.hooks)?
+
+    if parsed.positionals.is_empty() {
+        let extra_dirs: Vec<str> = []
+        for sel in selected {
+            if sel.plugin is .Some(p) { extra_dirs.push(p.directory.clone()) }
+        }
+        let plugins = ns.infra.hooks.find_plugins_with_hooks(project_dir, extra_dirs, true)
+        let states = ns.infra.hooks.get_plugin_hook_states(project_dir, plugins, cfg)?
+        let candidates: Vec<str> = []
+        let seen_cand: Set<str> = Set.new()
+        for st in states {
+            if st.status is .Undecided || st.status is .HooksFolder {
+                let key = "${st.plugin_name}:${std.text.ascii_lower_str(st.hook.hook_type)}"
+                if !seen_cand.contains(key) {
+                    let _ = seen_cand.insert(key)
+                    candidates.push("  ${st.plugin_name}: ${st.hook.hook_type} (${st.hook.script})")
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return ns.core.ports.CommandOutcome {
+                exit_code: 0,
+                summary: "There are no more plugin hooks to add.",
+                data_json: .Some("{\"added\":[]}"),
+            }
+        }
+        let list_body = std.text.join(candidates, "\n")
+        fail ns.core.error.usage(
+            "Name the plugins to add the hooks of (e.g. `ns hooks add <plugin...>`).\nAvailable plugin hooks:\n$list_body",
+        )
+    }
+
+    let unique_froms: Vec<str> = []
+    let seen_froms: Set<str> = Set.new()
+    for raw in parsed.positionals {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() && !seen_froms.contains(trimmed) {
+            let _ = seen_froms.insert(trimmed.clone())
+            unique_froms.push(trimmed)
+        }
+    }
+
+    let added_plugins: Vec<ns.infra.hooks.PluginWithHooks> = []
+    let items_js: Vec<str> = []
+    let items_json: Vec<str> = []
+    for from in unique_froms {
+        let .Some(pdir) = ns.infra.hooks.resolve_package_dir(project_dir, from) else {
+            fail ns.core.error.CliError.new(.HookFailed, "NS_HOOK_PLUGIN_NOT_INSTALLED", "$from is not installed.")
+        }
+        let plugin = ns.infra.hooks.read_plugin_hooks(pdir)
+        if plugin.hooks.is_empty() {
+            fail ns.core.error.CliError.new(.HookFailed, "NS_HOOK_PLUGIN_EMPTY", "$from has no hooks.")
+        }
+        for sel in selected {
+            if sel.plugin is .Some(sp) && sp.name == plugin.name {
+                fail ns.core.error.CliError.new(
+                    .HookFailed,
+                    "NS_HOOK_PLUGIN_ALREADY_LISTED",
+                    "${plugin.name} is already in hooks in nativescript.config. Change its types there.",
+                )
+            }
+        }
+        let esc_js = ns.core.escape_single_quoted_js(from)
+        items_js.push("{ from: '$esc_js' }")
+        items_json.push("{\"from\":${std.json.encode(from)}}")
+        added_plugins.push(move plugin)
+    }
+
+    let edited = ns.infra.config_loader.add_entries_to_config_array(
+        project_dir,
+        "hooks",
+        items_js,
+        items_json,
+        global.config_name,
+    )?
+    if !edited {
+        let snippet_lines: Vec<str> = []
+        for j in items_json {
+            snippet_lines.push("  $j,")
+        }
+        let snippet = std.text.join(snippet_lines, "\n")
+        fail ns.core.error.CliError.new(
+            .ConfigDynamicRequired,
+            "NS_CONFIG_DYNAMIC",
+            "nativescript.config can't be edited automatically. Add this to its hooks:\n$snippet",
+        )
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("Added to hooks in nativescript.config:")
+    for plugin in added_plugins {
+        for h in plugin.hooks {
+            let loc = h.full_path.clone() ?? h.script.clone()
+            out.push_str("\n  ${plugin.name}: ${h.hook_type} ($loc)")
+        }
+    }
+    ns.core.ports.CommandOutcome {
+        exit_code: 0,
+        summary: out.to_str() ?? "Added plugin hooks to nativescript.config.",
+        data_json: .Some(std.json.encode(added_plugins)),
+    }
+}
+
 priv fn handle_hooks(
     command_id: str,
+    parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
     use_color: bool,
 ) -> ns.core.ports.CommandOutcome needs {
+    std.sys.Fs,
+    std.sys.Env,
     ns.core.ports.ProjectScanner,
+    ns.core.ports.ConfigLoader,
     ns.core.ports.HookRunner,
 } fails { ns.core.error.CliError } {
+    if command_id == "hooks|add" {
+        return handle_hooks_add(parsed, global)?
+    }
     let project_dir = ns.cli.output.resolve_project_dir(global)?
     match command_id {
         "hooks|*list" => {
             let hooks = ns.core.ports.HookRunner.list_hooks(project_dir)?
+            let cfg_opt = (try ns.core.ports.ConfigLoader.load_project_config(
+                project_dir,
+                ns.core.config.ConfigEnv { command: .Some("hooks list"), project_dir: project_dir.clone() },
+                global.config_name,
+            )).ok()
+            let plugin_states: Vec<ns.infra.hooks.PluginHookState> = []
+            let missing_plugins: Vec<str> = []
+            if cfg_opt is .Some(cfg) {
+                if (try ns.infra.hooks.select_plugin_hooks(project_dir, cfg.hooks)).ok() is .Some(sel) {
+                    missing_plugins = ns.infra.hooks.get_missing_plugins(sel)
+                    let extra_dirs: Vec<str> = []
+                    for s in sel {
+                        if s.plugin is .Some(p) { extra_dirs.push(p.directory.clone()) }
+                    }
+                    let plugins = ns.infra.hooks.find_plugins_with_hooks(project_dir, extra_dirs, true)
+                    if (try ns.infra.hooks.get_plugin_hook_states(project_dir, plugins, cfg)).ok() is .Some(sts) {
+                        plugin_states = sts
+                    }
+                }
+            }
+
             let b = std.bytes.Bytes.new()
-            if hooks.is_empty() {
+            if !missing_plugins.is_empty() {
+                let msg = ns.infra.hooks.get_missing_plugins_message(missing_plugins)
+                b.push_str("${ns.cli.output.amber("▲", use_color)} ${ns.cli.output.amber(msg, use_color)}\n")
+            }
+            if hooks.is_empty() && plugin_states.is_empty() {
                 b.push_str(ns.cli.output.zinc("No hooks found in project.", use_color))
             } else {
-                let type_w: u64 = 14
-                let name_w: u64 = 16
-                for h in hooks {
-                    let tl = ns.cli.output.char_count(h.hook_type)
-                    if tl > type_w { type_w = tl }
-                    let nl = ns.cli.output.char_count(h.name)
-                    if nl > name_w { name_w = nl }
+                if !hooks.is_empty() {
+                    let type_w: u64 = 14
+                    let name_w: u64 = 16
+                    for h in hooks {
+                        let tl = ns.cli.output.char_count(h.hook_type)
+                        if tl > type_w { type_w = tl }
+                        let nl = ns.cli.output.char_count(h.name)
+                        if nl > name_w { name_w = nl }
+                    }
+                    b.push_str("${ns.cli.output.bold_white("Project Hooks", use_color)}  ${ns.cli.output.zinc("(${hooks.len()})", use_color)}")
+                    for h in hooks {
+                        let short_hash = ns.core.short_hash(h.sha256)
+                        let dot = ns.cli.output.green("●", use_color)
+                        let type_col = ns.cli.output.bold_white(ns.cli.output.pad_right(h.hook_type, type_w), use_color)
+                        let name_col = ns.cli.output.white(ns.cli.output.pad_right(h.name, name_w), use_color)
+                        let meta_col = ns.cli.output.zinc("${h.source.label()} · sha256:$short_hash", use_color)
+                        b.push_str("\n  $dot $type_col  $name_col  $meta_col")
+                    }
                 }
-                b.push_str("${ns.cli.output.bold_white("Project Hooks", use_color)}  ${ns.cli.output.zinc("(${hooks.len()})", use_color)}")
-                for h in hooks {
-                    let short_hash = ns.core.short_hash(h.sha256)
-                    let dot = ns.cli.output.green("●", use_color)
-                    let type_col = ns.cli.output.bold_white(ns.cli.output.pad_right(h.hook_type, type_w), use_color)
-                    let name_col = ns.cli.output.white(ns.cli.output.pad_right(h.name, name_w), use_color)
-                    let meta_col = ns.cli.output.zinc("${h.source.label()} · sha256:$short_hash", use_color)
-                    b.push_str("\n  $dot $type_col  $name_col  $meta_col")
+                if !plugin_states.is_empty() {
+                    if !hooks.is_empty() { b.push_str("\n\n") }
+                    let plug_w: u64 = 18
+                    let htype_w: u64 = 14
+                    let has_undecided = false
+                    for st in plugin_states {
+                        let pl = ns.cli.output.char_count(st.plugin_name)
+                        if pl > plug_w { plug_w = pl }
+                        let tl = ns.cli.output.char_count(st.hook.hook_type)
+                        if tl > htype_w { htype_w = tl }
+                        if st.status is .Undecided { has_undecided = true }
+                    }
+                    b.push_str("${ns.cli.output.bold_white("Plugin Hooks", use_color)}  ${ns.cli.output.zinc("(${plugin_states.len()})", use_color)}")
+                    for st in plugin_states {
+                        let dot = match st.status {
+                            .Enabled | .HooksFolder => ns.cli.output.green("●", use_color)
+                            .Disabled => ns.cli.output.zinc("○", use_color)
+                            .Undecided => ns.cli.output.amber("▲", use_color)
+                        }
+                        let pcol = ns.cli.output.bold_white(ns.cli.output.pad_right(st.plugin_name, plug_w), use_color)
+                        let tcol = ns.cli.output.white(ns.cli.output.pad_right(st.hook.hook_type, htype_w), use_color)
+                        let scol = ns.cli.output.zinc("${st.status.label()} · ${st.hook.script}", use_color)
+                        b.push_str("\n  $dot $pcol  $tcol  $scol")
+                    }
+                    if has_undecided {
+                        b.push_str("\n\n${ns.cli.output.zinc("Run `ns hooks add <plugin>` to choose the hooks to run.", use_color)}")
+                    }
                 }
             }
             ns.core.ports.CommandOutcome {
@@ -397,6 +578,7 @@ pub fn dispatch(
     use_color: bool,
 ) -> ns.core.ports.CommandOutcome needs {
     std.sys.Fs,
+    std.sys.Env,
     ns.core.ports.ProjectScanner,
     ns.core.ports.ConfigLoader,
     ns.core.ports.PackageManager,
@@ -413,7 +595,9 @@ pub fn dispatch(
         }
         "plugin|build" => handle_plugin_build(parsed, global)?
         "plugin|create" => handle_plugin_create(parsed, global)?
-        "hooks|*list" | "hooks|install" | "hooks|lock" | "hooks|verify" => handle_hooks(command_id, global, use_color)?
+        "hooks|*list" | "hooks|add" | "hooks|install" | "hooks|lock" | "hooks|verify" => {
+            handle_hooks(command_id, parsed, global, use_color)?
+        }
         "extension|*list" | "extension|install" | "extension|uninstall" => handle_extensions(command_id, parsed)?
         _ => fail ns.core.error.unknown_command(command_id, .None)
     }

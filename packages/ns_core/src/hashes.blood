@@ -93,3 +93,244 @@ pub fn decode_nshashes(text: str) -> HashManifest fails { ns.core.error.CliError
         _ => fail ns.core.error.json_parse(".nshashes", "expected JSON object")
     }
 }
+
+@derive(Eq, Show, std.Json)
+pub struct PrepareInfo {
+    @std.Json(rename: "nsConfigHash", omit_empty)
+    pub ns_config_hash: Option<str> = .None
+    pub release: bool = false
+    @std.Json(rename: "changesRequireBuild")
+    pub changes_require_build: bool = true
+}
+
+pub fn encode_prepare_info(info: PrepareInfo) -> str {
+    let raw = std.json.encode(info)
+    (try std.json.format_pretty(raw)).ok() ?? raw
+}
+
+pub fn decode_prepare_info(text: str) -> Option<PrepareInfo> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let val = (try std.json.Value.parse(trimmed)).ok()
+    let .Some(obj) = val else { return .None }
+    let ns_config_hash: Option<str> = match obj.get_view("nsConfigHash") {
+        .Some(v) => v.to_owned().as_str()
+        .None => .None
+    }
+    let release = match obj.get_view("release") {
+        .Some(v) => v.to_owned().as_bool() ?? false
+        .None => false
+    }
+    let changes_require_build = match obj.get_view("changesRequireBuild") {
+        .Some(v) => v.to_owned().as_bool() ?? true
+        .None => true
+    }
+    .Some(PrepareInfo { ns_config_hash, release, changes_require_build })
+}
+
+/// Config keys that cannot affect the native project (upstream `#6281` `NON_NATIVE_CONFIG_KEYS`).
+pub fn is_non_native_config_key(key: str) -> bool {
+    match key {
+        "main"
+        | "shared"
+        | "previewAppSchema"
+        | "webpackConfigPath"
+        | "webpackPackageName"
+        | "bundlerConfigPath"
+        | "bundler"
+        | "cli"
+        | "hooks"
+        | "embed"
+        | "nativeDependencies"
+        | "runtimeOptions"
+        | "logScriptLoading"
+        | "cssParser"
+        | "discardUncaughtJsExceptions"
+        | "markingMode" => true
+        _ => false
+    }
+}
+
+/// Runtime-only option keys that only end up in the app's runtime `package.json`.
+pub fn is_runtime_option_key(key: str) -> bool {
+    match key {
+        "v8Flags"
+        | "codeCache"
+        | "forceLog"
+        | "maxLogcatObjectSize"
+        | "gcThrottleTime"
+        | "memoryCheckInterval"
+        | "freeMemoryRatio"
+        | "handleTimeZoneChanges"
+        | "enableLineBreakpoints"
+        | "enableMultithreadedJavascript"
+        | "suppressCallJSMethodExceptions"
+        | "discardUncaughtJsExceptions"
+        | "markingMode"
+        | "logScriptLoading"
+        | "cssParser"
+        | "profiling"
+        | "uncaughtErrorPolicy"
+        | "moduleFetchConcurrency"
+        | "security" => true
+        _ => false
+    }
+}
+
+priv fn is_platform_section_key(key: str) -> bool {
+    key == "android" || key == "ios" || key == "visionos" || key == "tvos"
+}
+
+priv fn affects_native_project_key(key: str) -> bool {
+    !is_non_native_config_key(key) && !is_runtime_option_key(key)
+}
+
+priv fn encode_canonical_json_value(val: std.json.Value, mut out: std.bytes.Bytes) {
+    match val {
+        .Object { keys, values } => {
+            let pairs: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() {
+                pairs.push((std.buf.get(keys, i).clone(), std.buf.get(values, i).clone()))
+            }
+            pairs.sort_by { a, b => a.0.cmp(b.0) }
+            out.push_byte('{')
+            for i in 0..pairs.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str(std.json.encode(pairs[i].0))
+                out.push_byte(':')
+                encode_canonical_json_value(pairs[i].1, mut out)
+            }
+            out.push_byte('}')
+        }
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                encode_canonical_json_value(std.buf.get(items, i), mut out)
+            }
+            out.push_byte(']')
+        }
+        _ => out.push_str(val.encode())
+    }
+}
+
+priv fn filter_native_section_json(raw_json: str) -> str {
+    let parsed = (try std.json.Value.parse(raw_json)).ok()
+    let .Some(val) = parsed else { return "{}" }
+    match val {
+        .Object { keys, values } => {
+            let pairs: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() {
+                let k = std.buf.get(keys, i).clone()
+                let v = std.buf.get(values, i).clone()
+                if k == "extra_raw_json" {
+                    if v.as_str() is .Some(extra_str) {
+                        if (try std.json.Value.parse(extra_str)).ok() is .Some(.Object { keys: ek, values: ev }) {
+                            for j in 0..ek.len() {
+                                let ek_j = std.buf.get(ek, j).clone()
+                                if affects_native_project_key(ek_j) {
+                                    pairs.push((ek_j, std.buf.get(ev, j).clone()))
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
+                if affects_native_project_key(k) {
+                    pairs.push((k, v))
+                }
+            }
+            pairs.sort_by { a, b => a.0.cmp(b.0) }
+            let out = std.bytes.Bytes.new()
+            out.push_byte('{')
+            for i in 0..pairs.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str(std.json.encode(pairs[i].0))
+                out.push_byte(':')
+                encode_canonical_json_value(pairs[i].1, mut out)
+            }
+            out.push_byte('}')
+            out.to_str() ?? "{}"
+        }
+        _ => "{}"
+    }
+}
+
+/// Computes a deterministic SHA-256 hash over the native-affecting portion of a resolved
+/// `NativeScriptConfig` for `platform`, so dynamic config callbacks that return different
+/// values for the same file trigger a native re-prepare / rebuild (upstream `#6281`).
+pub fn compute_ns_config_hash(
+    cfg: ns.core.config.NativeScriptConfig,
+    platform: ns.core.model.PlatformKind,
+) -> str {
+    let plat_name = platform.canonical_name()
+    let included_sections: Set<str> = Set.new()
+    if platform is .Android {
+        let _ = included_sections.insert("android")
+    } else if platform.is_apple() {
+        let _ = included_sections.insert("ios")
+        let _ = included_sections.insert(plat_name.clone())
+    } else {
+        let _ = included_sections.insert(plat_name.clone())
+    }
+
+    let entries: Vec<(str, str)> = []
+    entries.push(("id", std.json.encode(cfg.id)))
+    entries.push(("appPath", std.json.encode(cfg.app_path)))
+    entries.push(("appResourcesPath", std.json.encode(cfg.app_resources_path)))
+    entries.push(("buildPath", std.json.encode(cfg.build_path)))
+    entries.push(("projectName", std.json.encode(cfg.project_name)))
+    if cfg.override_pods is .Some(v) {
+        entries.push(("overridePods", if v { "true" } else { "false" }))
+    }
+    if !cfg.ignored_native_dependencies.is_empty() {
+        entries.push(("ignoredNativeDependencies", std.json.encode(cfg.ignored_native_dependencies)))
+    }
+
+    if included_sections.contains("android") {
+        entries.push(("android", filter_native_section_json(std.json.encode(cfg.android))))
+    }
+    if included_sections.contains("ios") {
+        entries.push(("ios", filter_native_section_json(std.json.encode(cfg.ios))))
+    }
+    if included_sections.contains("visionos") {
+        entries.push(("visionos", filter_native_section_json(std.json.encode(cfg.visionos))))
+    }
+    if included_sections.contains("tvos") {
+        entries.push(("tvos", filter_native_section_json(std.json.encode(cfg.tvos))))
+    }
+
+    cfg.custom_blocks_raw_json.for_each { k, raw_v =>
+        let keep = if is_platform_section_key(k) {
+            included_sections.contains(k)
+        } else {
+            affects_native_project_key(k)
+        }
+        if keep {
+            let canonical = match (try std.json.Value.parse(raw_v)).ok() {
+                .Some(v) => {
+                    let b = std.bytes.Bytes.new()
+                    encode_canonical_json_value(v, mut b)
+                    b.to_str() ?? raw_v.clone()
+                }
+                .None => raw_v.clone()
+            }
+            entries.push((k.clone(), canonical))
+        }
+    }
+
+    entries.sort_by { a, b => a.0.cmp(b.0) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..entries.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode(entries[i].0))
+        out.push_byte(':')
+        out.push_str(entries[i].1)
+    }
+    out.push_byte('}')
+    let canonical_json = out.to_str() ?? "{}"
+    sha256_hex(std.bytes.of_str(canonical_json))
+}

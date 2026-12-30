@@ -96,7 +96,7 @@ On cancellation or exit, `terminate_io_child` and `kill_io_child_tree` in `packa
 | `1` to `6` | Palette closed | Switch directly to views 1 through 6. |
 | `Tab` | Palette closed | Move to the next view. |
 | `Shift+Tab` | Palette closed | Move to the previous view. |
-| `Ctrl+K` or `Ctrl+P` | Global | Open or close the fuzzy command palette indexing all `110` commands. |
+| `Ctrl+K` or `Ctrl+P` | Global | Open or close the fuzzy command palette indexing all `111` commands. |
 | `l` or `L` | Palette closed | Toggle and persist the docked output drawer visibility. |
 | `t` | Palette closed | Cycle and persist the active theme (**Noir**, **Blue**, **Light**). |
 | `p` | **Overview** view | Run `ns prepare android`. |

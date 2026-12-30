@@ -1,14 +1,15 @@
 namespace ns.core.command
 
-test "default_registry_has_all_109_legacy_plus_tui_commands" {
+test "default_registry_has_all_110_legacy_plus_tui_commands" {
     let reg = default_registry()
-    assert reg.commands.len() == 110
+    assert reg.commands.len() == 111
     assert find_spec_by_id(reg, "build|android").is_some()
     assert find_spec_by_id(reg, "run|*all").is_some()
     assert find_spec_by_id(reg, "device|*list").is_some()
     assert find_spec_by_id(reg, "devices|*list").is_some()
     assert find_spec_by_id(reg, "native|add|kotlin").is_some()
     assert find_spec_by_id(reg, "resources|generate|icons").is_some()
+    assert find_spec_by_id(reg, "hooks|add").is_some()
     assert find_spec_by_id(reg, "hooks|verify").is_some()
     assert find_spec_by_id(reg, "doctor|*all").is_some()
     assert find_spec_by_id(reg, "tui").is_some()
@@ -139,7 +140,7 @@ test "route_args_supports_custom_build_and_run_platforms_without_breaking_regist
     let reg = default_registry()
     let non_tty = RouteContext { is_tty: false, no_tui: false }
 
-    assert reg.commands.len() == 110
+    assert reg.commands.len() == 111
     assert find_spec_by_id(reg, "build|custom").is_some()
     assert find_spec_by_id(reg, "run|custom").is_some()
 
@@ -203,7 +204,7 @@ test "route_args_supports_all_six_custom_platform_verbs_and_preserves_builtins" 
     let reg = default_registry()
     let non_tty = RouteContext { is_tty: false, no_tui: false }
 
-    assert reg.commands.len() == 110
+    assert reg.commands.len() == 111
     for cid in ["build|custom", "run|custom", "debug|custom", "open|custom", "doctor|custom", "test|custom"] {
         let sp = find_spec_by_id(reg, cid)
         assert sp.is_some()

@@ -169,6 +169,7 @@ priv fn is_core_config_import_line(trimmed: str) -> bool {
 
 priv fn config_text_may_declare_hooks(text: str) -> bool {
     if text.contains("hooks")
+        || text.contains("autoHooks")
         || text.contains("require")
         || text.contains("...")
         || text.contains("Object.assign")
@@ -204,8 +205,11 @@ priv fn should_load_config_for_hooks(
 priv fn scan_hook_type_dir(
     type_name: str,
     type_dir: str,
+    uses_hooks_folder: bool,
+    selected_plugins: Vec<SelectedPluginHooks>,
     mut seen_paths: Set<str>,
     mut hooks: Vec<ns.core.ports.DiscoveredHook>,
+    mut warnings: Vec<str>,
 ) needs { std.sys.Fs } fails { ns.core.error.CliError } {
     if !ns.fs.is_dir(type_dir) {
         return
@@ -216,6 +220,13 @@ priv fn scan_hook_type_dir(
             continue
         }
         let full_path = ns.fs.join_path(type_dir, fe.name)
+        let (keep, warn_opt) = should_include_folder_hook(full_path, uses_hooks_folder, selected_plugins)
+        if warn_opt is .Some(w) {
+            warnings.push(w)
+        }
+        if !keep {
+            continue
+        }
         let key = dedup_path_key(full_path)
         if seen_paths.contains(key) {
             continue
@@ -236,22 +247,37 @@ priv fn discover_hooks_scoped(
     project_dir: str,
     hook_filter: Option<str>,
     config_override: Option<str>,
-) -> (Vec<ns.core.ports.DiscoveredHook>, Option<ns.core.config.NativeScriptConfig>) needs {
+    enforce_ns_lock: bool,
+) -> (Vec<ns.core.ports.DiscoveredHook>, Option<ns.core.config.NativeScriptConfig>, Vec<str>) needs {
     std.sys.Fs,
     std.sys.Env,
     ns.core.ports.ConfigLoader,
 } fails { ns.core.error.CliError } {
     let hooks: Vec<ns.core.ports.DiscoveredHook> = []
+    let warnings: Vec<str> = []
     let seen_paths: Set<str> = Set.new()
 
-    // 1. Scan <projectDir>/hooks/<hookType>/* (only the requested hook_type when filtered!)
+    // 1. Load config first ONLY when a modern config may declare `hooks` or `cli.autoHooks`.
+    let loaded_cfg: Option<ns.core.config.NativeScriptConfig> = .None
+    let uses_hooks_folder = true
+    let selected_plugins: Vec<SelectedPluginHooks> = []
+    if should_load_config_for_hooks(project_dir, config_override) {
+        let env = ns.core.config.ConfigEnv { project_dir: project_dir.clone() }
+        if (try ns.core.ports.ConfigLoader.load_project_config(project_dir, env, config_override)).ok() is .Some(cfg) {
+            uses_hooks_folder = cfg.cli.auto_hooks != .Some(false)
+            selected_plugins = select_plugin_hooks(project_dir, cfg.hooks)?
+            loaded_cfg = .Some(cfg)
+        }
+    }
+
+    // 2. Scan <projectDir>/hooks/<hookType>/* (filtered by cli.autoHooks & { from } entries)
     let hooks_root = ns.fs.join_path(project_dir, "hooks")
     if ns.fs.is_dir(hooks_root) {
         match hook_filter {
             .Some(want_type) => {
                 if (try ns.fs.validate_single_segment(want_type, false)).ok() is .Some(safe_type) {
                     if (try ns.fs.resolve_contained_descendant(hooks_root, safe_type)).ok() is .Some(type_dir) {
-                        scan_hook_type_dir(want_type, type_dir, mut seen_paths, mut hooks)?
+                        scan_hook_type_dir(want_type, type_dir, uses_hooks_folder, selected_plugins, mut seen_paths, mut hooks, mut warnings)?
                     }
                 }
             }
@@ -262,44 +288,9 @@ priv fn discover_hooks_scoped(
                         continue
                     }
                     let type_dir = ns.fs.join_path(hooks_root, te.name)
-                    scan_hook_type_dir(te.name, type_dir, mut seen_paths, mut hooks)?
+                    scan_hook_type_dir(te.name, type_dir, uses_hooks_folder, selected_plugins, mut seen_paths, mut hooks, mut warnings)?
                 }
             }
-        }
-    }
-
-    // 2. Include inline hooks from nativescript.config.* ONLY when a modern config file may declare hooks
-    let loaded_cfg: Option<ns.core.config.NativeScriptConfig> = .None
-    if should_load_config_for_hooks(project_dir, config_override) {
-        let env = ns.core.config.ConfigEnv { project_dir: project_dir.clone() }
-        if (try ns.core.ports.ConfigLoader.load_project_config(project_dir, env, config_override)).ok() is .Some(cfg) {
-            let host_os = ns.core.model.HostOs.current()
-            let host_arch = current_host_arch()
-            for entry in cfg.hooks {
-                if hook_filter is .Some(want_type) {
-                    if entry.r#type != want_type { continue }
-                }
-                let .Some(resolved_script) = entry.resolve_for_host(host_os, host_arch) else {
-                    continue
-                }
-                let full_path = if std.path.is_abs_in(std.path.host_flavor(), resolved_script) {
-                    resolved_script.clone()
-                } else {
-                    ns.fs.join_path(project_dir, resolved_script)
-                }
-                let key = dedup_path_key(full_path)
-                if seen_paths.contains(key) { continue }
-                let _ = seen_paths.insert(key)
-                let digest = sha256_hook_file(full_path)?
-                hooks.push(ns.core.ports.DiscoveredHook {
-                    hook_type: entry.r#type.clone(),
-                    name: ns.fs.file_basename(full_path),
-                    full_path,
-                    source: .ConfigInline,
-                    sha256: digest,
-                })
-            }
-            loaded_cfg = .Some(cfg)
         }
     }
 
@@ -310,7 +301,21 @@ priv fn discover_hooks_scoped(
         if !(c2 is .Equal) { return c2 }
         a.full_path.cmp(b.full_path)
     }
-    (hooks, loaded_cfg)
+
+    // 3. Append config hooks (both script/runner and { from, types? } plugin entries) in declared order.
+    if loaded_cfg is .Some(cfg) {
+        collect_config_hooks_in_order(
+            project_dir,
+            cfg,
+            hook_filter,
+            enforce_ns_lock,
+            mut seen_paths,
+            mut hooks,
+            mut warnings,
+        )?
+    }
+
+    (hooks, loaded_cfg, warnings)
 }
 
 priv fn create_hook_result_file() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
@@ -529,128 +534,6 @@ priv fn decode_hooks_lock(path: str) -> Map<str, str> needs { std.sys.Fs } fails
     }
 }
 
-priv fn parse_str_list_field(
-    val: std.json.Value,
-    field_name: str,
-    mut out: Vec<str>,
-) fails { ns.core.error.CliError } {
-    match val {
-        .List { items } => {
-            for i in 0..items.len() {
-                match std.buf.get(items, i).as_str() {
-                    .Some(s) => {
-                        ns.core.ports.HookDirective.validate_no_nul(field_name, s)?
-                        out.push(move s)
-                    }
-                    .None => fail hook_err("NS_HOOK_INVALID_DIRECTIVE", "Hook directive '$field_name' entries must be strings")
-                }
-            }
-        }
-        _ => fail hook_err("NS_HOOK_INVALID_DIRECTIVE", "Hook directive '$field_name' must be a JSON array of strings")
-    }
-}
-
-priv fn parse_env_map_field(
-    val: std.json.Value,
-    mut out: Map<str, str>,
-) fails { ns.core.error.CliError } {
-    match val {
-        .Object { keys, values } => {
-            for i in 0..keys.len() {
-                let k = std.buf.get(keys, i)
-                let v = std.buf.get(values, i)
-                ns.core.ports.HookDirective.validate_env_key(k)?
-                match v.as_str() {
-                    .Some(s) => {
-                        ns.core.ports.HookDirective.validate_no_nul("extraEnv", s)?
-                        out.insert(k.clone(), move s)
-                    }
-                    .None => fail hook_err("NS_HOOK_INVALID_DIRECTIVE", "Hook directive 'extraEnv.$k' value must be a string")
-                }
-            }
-        }
-        _ => fail hook_err("NS_HOOK_INVALID_DIRECTIVE", "Hook directive 'extraEnv' must be a JSON object of string values")
-    }
-}
-
-/// Strictly parses and validates a single `__NS_HOOK_RESULT__:` JSON payload (<= 64 KiB).
-pub fn parse_hook_directive_json(raw_json: str) -> ns.core.ports.HookDirective fails { ns.core.error.CliError } {
-    let trimmed = raw_json.trim()
-    if trimmed.len() > MAX_HOOK_DIRECTIVE_BYTES {
-        fail hook_err("NS_HOOK_DIRECTIVE_TOO_LARGE", "Hook directive JSON payload exceeds $MAX_HOOK_DIRECTIVE_BYTES bytes")
-    }
-    let parsed = try {
-        std.json.Value.parse(trimmed)?
-    } catch {
-        std.json.Bad { .. } => fail hook_err("NS_HOOK_INVALID_DIRECTIVE", "Hook directive JSON payload is malformed")
-    }
-    let directive = ns.core.ports.HookDirective {}
-    match parsed {
-        .Object { keys, values } => {
-            for i in 0..keys.len() {
-                let k = std.buf.get(keys, i)
-                let v = std.buf.get(values, i)
-                match k {
-                    "extraWatchPatterns" | "extra_watch_patterns" => {
-                        parse_str_list_field(v, "extraWatchPatterns", mut directive.extra_watch_patterns)?
-                    }
-                    "extraEnv" | "extra_env" => parse_env_map_field(v, mut directive.extra_env)?
-                    "extraArgs" | "extra_args" => parse_str_list_field(v, "extraArgs", mut directive.extra_args)?
-                    "notes" => parse_str_list_field(v, "notes", mut directive.notes)?
-                    "skip" => match v.as_bool() {
-                        .Some(b) => directive.skip = directive.skip || b
-                        .None => fail hook_err("NS_HOOK_INVALID_DIRECTIVE", "Hook directive 'skip' must be a boolean")
-                    }
-                    _ => fail hook_err("NS_HOOK_INVALID_DIRECTIVE", "Unknown hook directive field '$k'")
-                }
-            }
-            directive
-        }
-        _ => fail hook_err("NS_HOOK_INVALID_DIRECTIVE", "Hook directive payload must be a JSON object")
-    }
-}
-
-/// Extracts and merges all column-0 `__NS_HOOK_RESULT__:<json>` sentinel lines from hook stdout.
-/// Indented lines (e.g. from grandchild logs) are ignored to prevent directive spoofing.
-pub fn parse_hook_directives_from_stdout(stdout: str) -> ns.core.ports.HookDirective fails { ns.core.error.CliError } {
-    let merged = ns.core.ports.HookDirective {}
-    for raw_line in stdout.lines() {
-        if raw_line.starts_with(HOOK_RESULT_PREFIX) {
-            let payload_v: view str = raw_line[HOOK_RESULT_PREFIX.len()..]
-            let parsed = parse_hook_directive_json(payload_v.to_owned())?
-            ns.core.ports.HookDirective.merge(mut merged, parsed)
-        }
-    }
-    merged
-}
-
-priv fn read_hook_result_file_directive(result_file: Option<str>) -> Option<ns.core.ports.HookDirective> needs {
-    std.sys.Fs,
-} fails { ns.core.error.CliError } {
-    let .Some(path) = result_file else {
-        return .None
-    }
-    if !ns.fs.is_file(path) {
-        return .None
-    }
-    let st = try {
-        std.sys.Fs.stat(path)?
-    } catch {
-        e => fail ns.fs.io_to_cli(path, e)
-    }
-    if st.len == 0u64 {
-        return .None
-    }
-    if st.len > MAX_HOOK_DIRECTIVE_BYTES {
-        fail hook_err("NS_HOOK_DIRECTIVE_TOO_LARGE", "Hook directive result file exceeds $MAX_HOOK_DIRECTIVE_BYTES bytes")
-    }
-    let raw_text = ns.fs.read_text_cli(path)?
-    if raw_text.trim().is_empty() {
-        return .None
-    }
-    .Some(parse_hook_directive_json(raw_text)?)
-}
-
 priv fn emit_hook_stream_output(
     hook_type: str,
     stdout: str,
@@ -720,7 +603,14 @@ priv fn execute_hooks_with_result(
         }
     }
 
-    let (matching, cfg_opt) = discover_hooks_scoped(project_dir, .Some(hook_name.clone()), config_override)?
+    let (matching, cfg_opt, discover_warnings) = discover_hooks_scoped(project_dir, .Some(hook_name.clone()), config_override, true)?
+    for w in discover_warnings {
+        ns.core.progress.ProgressSink.emit(.LogLine {
+            source: "hooks",
+            level: .Warn,
+            text: w.clone(),
+        })
+    }
     if matching.is_empty() {
         return ns.core.ports.HookDirective {}
     }
@@ -809,14 +699,17 @@ priv fn impl_list_hooks(
     std.sys.Env,
     ns.core.ports.ConfigLoader,
 } fails { ns.core.error.CliError } {
-    discover_hooks_scoped(project_dir, .None, config_override)?.0
+    discover_hooks_scoped(project_dir, .None, config_override, false)?.0
 }
 
 priv fn impl_install_plugin_hooks(
     no_hooks: bool,
     project_dir: str,
+    config_override: Option<str>,
 ) needs {
     std.sys.Fs,
+    std.sys.Env,
+    ns.core.ports.ConfigLoader,
     ns.core.progress.ProgressSink,
 } fails { ns.core.error.CliError } {
     if no_hooks {
@@ -827,9 +720,39 @@ priv fn impl_install_plugin_hooks(
         })
         return
     }
+    let selected_plugins: Vec<SelectedPluginHooks> = []
+    if should_load_config_for_hooks(project_dir, config_override) {
+        let env = ns.core.config.ConfigEnv { project_dir: project_dir.clone() }
+        if (try ns.core.ports.ConfigLoader.load_project_config(project_dir, env, config_override)).ok() is .Some(cfg) {
+            if cfg.cli.auto_hooks == .Some(false) {
+                ns.core.progress.ProgressSink.emit(.LogLine {
+                    source: "hooks",
+                    level: .Warn,
+                    text: "Nothing to install: cli.autoHooks is false in nativescript.config, so files in hooks/ don't run. Use `ns hooks add` to choose the hooks to run.",
+                })
+                return
+            }
+            selected_plugins = select_plugin_hooks(project_dir, cfg.hooks)?
+        }
+    }
+
+    // Install from <project>/node_modules/<pkg>/hooks/* (skipping plugins decided in config)
+    let seen_pkgs: Set<str> = Set.new()
     let nm_dir = ns.fs.join_path(project_dir, "node_modules")
     for pair in ns.infra.list_node_module_packages(nm_dir)? {
+        if has_entry_for_plugin(selected_plugins, pair.0) { continue }
+        let _ = seen_pkgs.insert(pair.0.clone())
         install_hooks_from_pkg_dir(project_dir, pair.0, pair.1)?
+    }
+
+    // Also install hoisted plugins publishing `nativescript.hooks` in package.json (upstream #6280)
+    for plugin in find_plugins_with_hooks(project_dir, [], true) {
+        if has_entry_for_plugin(selected_plugins, plugin.name) { continue }
+        if !seen_pkgs.contains(plugin.name) && ns.fs.is_dir(ns.fs.join_path(plugin.directory, "hooks")) {
+            install_hooks_from_pkg_dir(project_dir, plugin.name, plugin.directory)?
+        } else if !ns.fs.is_dir(ns.fs.join_path(plugin.directory, "hooks")) {
+            install_published_plugin_hooks(project_dir, plugin)?
+        }
     }
 }
 
@@ -858,7 +781,7 @@ priv fn collect_lockable_hook_hashes(
     std.sys.Env,
     ns.core.ports.ConfigLoader,
 } fails { ns.core.error.CliError } {
-    let (hooks, cfg_opt) = discover_hooks_scoped(project_dir, .None, config_override)?
+    let (hooks, cfg_opt, _) = discover_hooks_scoped(project_dir, .None, config_override, false)?
     let hashes: Map<str, str> = Map.new()
     for h in hooks {
         hashes.insert(relative_hook_key(project_dir, h.full_path), h.sha256.clone())
@@ -951,7 +874,7 @@ pub layer HookRunnerLive.WithConfig(
         execute_hooks_with_result(no_hooks, config_override, project_dir, hook_name, hook_args_json)?
     }
     fn install_plugin_hooks(project_dir: str) fails { ns.core.error.CliError } {
-        impl_install_plugin_hooks(no_hooks, project_dir)?
+        impl_install_plugin_hooks(no_hooks, project_dir, config_override)?
     }
     fn lock_hooks(project_dir: str) -> u64 fails { ns.core.error.CliError } {
         impl_lock_hooks(project_dir, config_override)?
@@ -974,7 +897,7 @@ pub layer HookRunnerLive(no_hooks: bool): ns.core.ports.HookRunner needs {
         execute_hooks_with_result(no_hooks, .None, project_dir, hook_name, hook_args_json)?
     }
     fn install_plugin_hooks(project_dir: str) fails { ns.core.error.CliError } {
-        impl_install_plugin_hooks(no_hooks, project_dir)?
+        impl_install_plugin_hooks(no_hooks, project_dir, .None)?
     }
     fn lock_hooks(project_dir: str) -> u64 fails { ns.core.error.CliError } {
         impl_lock_hooks(project_dir, .None)?

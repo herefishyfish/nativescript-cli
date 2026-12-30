@@ -23,14 +23,67 @@ priv fn has_dep(deps: Map<str, str>, dev_deps: Map<str, str>, pkg: str) -> bool 
     deps.contains(pkg) || dev_deps.contains(pkg)
 }
 
-priv fn is_ns_project_dir(dir: str) -> bool needs { std.sys.Fs } {
+priv fn extract_bare_config_name(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || std.text.ascii_lower_str(trimmed) == "false" {
+        return .None
+    }
+    if std.path.is_abs_in(std.path.host_flavor(), trimmed)
+        || trimmed.starts_with("/")
+        || trimmed.starts_with("\\")
+        || (trimmed.len() >= 2 && trimmed.byte(1) == ':')
+    {
+        return .None
+    }
+    let norm = ns.fs.normalize_slashes(trimmed)
+    let stripped = if norm.starts_with("./") {
+        let v: view str = norm[2..]
+        v.to_owned()
+    } else {
+        norm
+    }
+    if stripped.is_empty() || stripped == "." || stripped == ".." || stripped.contains("/") {
+        return .None
+    }
+    .Some(stripped)
+}
+
+priv fn has_config_file(dir: str, config_override: Option<str>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if ns.fs.is_file(ns.fs.join_path(dir, "nativescript.config.ts")) { return true }
+    if ns.fs.is_file(ns.fs.join_path(dir, "nativescript.config.js")) { return true }
+
+    let custom_raw: Option<str> = match std.sys.Env.var("NATIVESCRIPT_CONFIG_NAME") {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim())
+        _ => match config_override {
+            .Some(s) if !s.trim().is_empty() => .Some(s.trim())
+            _ => .None
+        }
+    }
+    if custom_raw is .Some(raw) {
+        if extract_bare_config_name(raw) is .Some(name) {
+            let low = std.text.ascii_lower_str(name)
+            if (low.ends_with(".ts") || low.ends_with(".js") || low.ends_with(".json"))
+                && ns.fs.is_file(ns.fs.join_path(dir, name))
+            {
+                return true
+            }
+            if ns.fs.is_file(ns.fs.join_path(dir, "$name.ts"))
+                || ns.fs.is_file(ns.fs.join_path(dir, "$name.js"))
+                || ns.fs.is_file(ns.fs.join_path(dir, "$name.json"))
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_ns_project_dir(dir: str, config_override: Option<str>) -> bool needs { std.sys.Fs, std.sys.Env } {
     let pkg_path = ns.fs.join_path(dir, "package.json")
     if !ns.fs.is_file(pkg_path) {
         return false
     }
-    if ns.fs.is_file(ns.fs.join_path(dir, "nativescript.config.ts")) { return true }
-    if ns.fs.is_file(ns.fs.join_path(dir, "nativescript.config.js")) { return true }
-    if ns.fs.is_file(ns.fs.join_path(dir, "nsconfig.json")) { return true }
+    if has_config_file(dir, config_override) { return true }
 
     let parsed = (try ns.fs.read_json_value(pkg_path)).ok()
     let .Some(val) = parsed else { return false }
@@ -319,32 +372,40 @@ priv fn inspect_plugin_package(pkg_name: str, pkg_dir: str) -> Option<ns.core.pl
     })
 }
 
-pub layer ProjectScannerLive: ns.core.ports.ProjectScanner needs {
+priv fn find_project_root_impl(
+    start_dir: str,
+    config_override: Option<str>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let cur = std.path.normalize_in(std.path.host_flavor(), start_dir.trim())
+    if cur.is_empty() {
+        return .None
+    }
+    let steps: u64 = 0
+    while steps < 64 {
+        if is_ns_project_dir(cur, config_override) {
+            return .Some(cur)
+        }
+        match (try std.path.parent_in(std.path.host_flavor(), cur)).ok() {
+            .Some(parent) => {
+                if parent == cur || parent.is_empty() {
+                    break
+                }
+                cur = parent
+            }
+            .None => break
+        }
+        steps += 1
+    }
+    .None
+}
+
+pub layer ProjectScannerLive.WithConfig(config_override: Option<str>): ns.core.ports.ProjectScanner needs {
     std.sys.Fs,
+    std.sys.Env,
     ns.core.ports.ConfigLoader,
 } {
     fn find_project_root(start_dir: str) -> Option<str> fails { ns.core.error.CliError } {
-        let cur = std.path.normalize_in(std.path.host_flavor(), start_dir.trim())
-        if cur.is_empty() {
-            return .None
-        }
-        let steps: u64 = 0
-        while steps < 64 {
-            if is_ns_project_dir(cur) {
-                return .Some(cur)
-            }
-            match (try std.path.parent_in(std.path.host_flavor(), cur)).ok() {
-                .Some(parent) => {
-                    if parent == cur || parent.is_empty() {
-                        break
-                    }
-                    cur = parent
-                }
-                .None => break
-            }
-            steps += 1
-        }
-        .None
+        find_project_root_impl(start_dir, config_override)
     }
 
     fn inspect_project(
@@ -578,5 +639,46 @@ pub layer ProjectScannerLive: ns.core.ports.ProjectScanner needs {
             }
         }
         out
+    }
+}
+
+pub layer ProjectScannerLive: ns.core.ports.ProjectScanner needs {
+    std.sys.Fs,
+    std.sys.Env,
+    ns.core.ports.ConfigLoader,
+} {
+    fn find_project_root(start_dir: str) -> Option<str> fails { ns.core.error.CliError } {
+        find_project_root_impl(start_dir, .None)
+    }
+
+    fn inspect_project(
+        project_dir: str,
+        config_override: Option<str>,
+    ) -> ns.core.ports.ProjectSnapshot fails { ns.core.error.CliError } {
+        provide { ProjectScannerLive.WithConfig(config_override) } {
+            ns.core.ports.ProjectScanner.inspect_project(project_dir, config_override)?
+        }
+    }
+
+    fn scan_fonts(project_dir: str, app_path: str) -> Vec<ns.core.ports.FontEntry> fails { ns.core.error.CliError } {
+        ns.infra.fonts.scan_fonts_dir(project_dir, app_path)?
+    }
+
+    fn scan_plugins(
+        project_dir: str,
+        cfg: ns.core.config.NativeScriptConfig,
+    ) -> ns.core.plugins.PluginScanReport fails { ns.core.error.CliError } {
+        provide { ProjectScannerLive.WithConfig(.None) } {
+            ns.core.ports.ProjectScanner.scan_plugins(project_dir, cfg)?
+        }
+    }
+
+    fn clean_targets(
+        project_dir: str,
+        cfg: ns.core.config.NativeScriptConfig,
+    ) -> Vec<str> fails { ns.core.error.CliError } {
+        provide { ProjectScannerLive.WithConfig(.None) } {
+            ns.core.ports.ProjectScanner.clean_targets(project_dir, cfg)?
+        }
     }
 }

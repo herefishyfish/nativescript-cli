@@ -312,3 +312,81 @@ test "ProjectScannerLive detects devDependencies bundler configs, vite mjs, and 
         assert rep.excluded_by_config[0].name == "dev-ignored"
     }
 }
+
+test "ProjectScannerLive finds projects by nativescript config and custom config name (#6279)" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.scanner.ProjectScannerLive,
+    } {
+        // Monorepo root depends on @nativescript/core, child app has only package.json + config
+        std.sys.Fs.make_dir_all("/repo/apps/mobile/src")?
+        std.sys.write_text("/repo/package.json", "{\"dependencies\":{\"@nativescript/core\":\"9.0.0\"}}")?
+        std.sys.write_text("/repo/apps/mobile/package.json", "{}")?
+        std.sys.write_text("/repo/apps/mobile/nativescript.config.ts", "export default { id: 'org.app' };")?
+
+        let found_child = ns.core.ports.ProjectScanner.find_project_root("/repo/apps/mobile/src")?
+        assert found_child.is_some()
+        if found_child is .Some(r) {
+            assert ns.fs.normalize_slashes(r).ends_with("/repo/apps/mobile")
+        }
+
+        // nsconfig.json alone without core dep or nativescript key does NOT mark a project root
+        std.sys.Fs.make_dir_all("/nsc/app")?
+        std.sys.write_text("/nsc/app/package.json", "{}")?
+        std.sys.write_text("/nsc/app/nsconfig.json", "{}")?
+        assert ns.core.ports.ProjectScanner.find_project_root("/nsc/app")? == .None
+
+        // Config without package.json is NOT a project root
+        std.sys.Fs.make_dir_all("/nopkg")?
+        std.sys.write_text("/nopkg/nativescript.config.ts", "export default {};")?
+        assert ns.core.ports.ProjectScanner.find_project_root("/nopkg")? == .None
+
+        // Custom config name (.ts and .json) via WithConfig and NATIVESCRIPT_CONFIG_NAME
+        std.sys.Fs.make_dir_all("/custom/apps/mobile")?
+        std.sys.write_text("/custom/package.json", "{}")?
+        std.sys.write_text("/custom/apps/mobile/package.json", "{}")?
+        std.sys.write_text("/custom/apps/mobile/staging.config.json", "{\"id\":\"org.staging\"}")?
+
+        provide { ns.infra.scanner.ProjectScannerLive.WithConfig(.Some("staging.config")) } {
+            let f1 = ns.core.ports.ProjectScanner.find_project_root("/custom/apps/mobile")?
+            assert f1.is_some()
+            if f1 is .Some(r) {
+                assert ns.fs.normalize_slashes(r).ends_with("/custom/apps/mobile")
+            }
+        }
+        provide { ns.infra.scanner.ProjectScannerLive.WithConfig(.Some("./staging.config.json")) } {
+            let f2 = ns.core.ports.ProjectScanner.find_project_root("/custom/apps/mobile")?
+            assert f2.is_some()
+        }
+        // Paths with directory separators must NOT match a project root
+        provide { ns.infra.scanner.ProjectScannerLive.WithConfig(.Some("apps/mobile/staging.config")) } {
+            assert ns.core.ports.ProjectScanner.find_project_root("/custom/apps/mobile")? == .None
+            assert ns.core.ports.ProjectScanner.find_project_root("/custom")? == .None
+        }
+        provide { ns.infra.scanner.ProjectScannerLive.WithConfig(.Some("../mobile/staging.config")) } {
+            assert ns.core.ports.ProjectScanner.find_project_root("/custom/apps/mobile")? == .None
+        }
+
+        // NATIVESCRIPT_CONFIG_NAME wins over --config
+        std.sys.Env.Test.set("NATIVESCRIPT_CONFIG_NAME", "staging.config")
+        provide { ns.infra.scanner.ProjectScannerLive.WithConfig(.Some("other.config")) } {
+            let f3 = ns.core.ports.ProjectScanner.find_project_root("/custom/apps/mobile")?
+            assert f3.is_some()
+        }
+
+        // NATIVESCRIPT_CONFIG_NAME=false disables custom config discovery even if false.ts exists
+        std.sys.Fs.make_dir_all("/falsecfg")?
+        std.sys.write_text("/falsecfg/package.json", "{}")?
+        std.sys.write_text("/falsecfg/false.ts", "")?
+        std.sys.Env.Test.set("NATIVESCRIPT_CONFIG_NAME", "false")
+        assert ns.core.ports.ProjectScanner.find_project_root("/falsecfg")? == .None
+    }
+}

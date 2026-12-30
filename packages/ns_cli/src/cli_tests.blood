@@ -491,7 +491,7 @@ test "cli_noir_curated_help_all_help_info_and_doctor_plain_vs_colored" {
         assert help_curated.contains("INSPECT")
         assert help_curated.contains("MANAGE")
         assert help_curated.contains("OPTIONS")
-        assert help_curated.contains("ns help --all for all 110 commands")
+        assert help_curated.contains("ns help --all for all 111 commands")
         assert help_curated.contains("ns tui")
         assert !help_curated.contains("\x1b[")
 
@@ -501,12 +501,12 @@ test "cli_noir_curated_help_all_help_info_and_doctor_plain_vs_colored" {
         assert help_colored.contains("\x1b[90m")
         assert help_colored.contains("DEVELOP")
 
-        // Full help --all lists every one of the 110 registered commands
+        // Full help --all lists every one of the 111 registered commands
         let help_all = ns.cli.cmd_env_misc.render_help(.All, false)
-        assert help_all.contains("110 registered")
+        assert help_all.contains("111 registered")
         assert !help_all.contains("\x1b[")
         let reg = ns.core.command.default_registry()
-        assert reg.commands.len() == 110
+        assert reg.commands.len() == 111
         for c in reg.commands {
             assert help_all.contains(c.display)
         }

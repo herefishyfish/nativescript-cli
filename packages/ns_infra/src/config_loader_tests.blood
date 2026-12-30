@@ -497,3 +497,40 @@ test "HookRunnerLive skips NodeDynamicEval on dynamic configs with no hooks and 
         assert calls_withhooks == 1
     }
 }
+
+test "ConfigLoaderLive resolves custom JSON config and NATIVESCRIPT_CONFIG_NAME precedence (#6279)" {
+    let fake_state = ns.infra.process.FakeProcessState.new()
+    let shared_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(move fake_state)
+    defer std.sync.Shared.release_mutex(move shared_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(shared_proc),
+        ns.infra.config_loader.ConfigLoaderLive,
+    } {
+        std.sys.Fs.make_dir_all("/jcfg")?
+        std.sys.write_text("/jcfg/package.json", "{\"name\":\"json-app\"}")?
+        std.sys.write_text("/jcfg/staging.config.json", "{\"id\":\"org.staging.json\",\"appPath\":\"src\"}")?
+        std.sys.write_text("/jcfg/other.config.ts", "export default { id: 'org.other' };")?
+
+        let cfg_json = ns.core.ports.ConfigLoader.load_project_config(
+            "/jcfg",
+            ns.core.config.ConfigEnv { project_dir: "/jcfg" },
+            .Some("staging.config"),
+        )?
+        assert cfg_json.id == "org.staging.json"
+        assert cfg_json.app_path == "src"
+        assert cfg_json.project_name == "json-app"
+
+        // NATIVESCRIPT_CONFIG_NAME wins over --config
+        std.sys.Env.Test.set("NATIVESCRIPT_CONFIG_NAME", "staging.config")
+        let cfg_env = ns.core.ports.ConfigLoader.load_project_config(
+            "/jcfg",
+            ns.core.config.ConfigEnv { project_dir: "/jcfg" },
+            .Some("other.config"),
+        )?
+        assert cfg_env.id == "org.staging.json"
+    }
+}

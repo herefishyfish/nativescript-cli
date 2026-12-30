@@ -362,3 +362,110 @@ test "apple_plist_doctype_prolog_only_and_podfile_single_line_post_install" {
     let after_idx = (try out.find("pod 'AfterSingle', '~> 1.0'")).ok() ?? 0
     assert after_idx > target_idx
 }
+
+test "apple_configure_removes_stale_native_sources_and_keeps_shared_search_paths" {
+    provide { std.sys.MemFs() } {
+        let plat_dir = "/app/platforms/ios"
+        let pbx_path = "$plat_dir/DemoApp.xcodeproj/project.pbxproj"
+        std.sys.Fs.make_dir_all("$plat_dir/DemoApp.xcodeproj")?
+        std.sys.Fs.make_dir_all("$plat_dir/DemoApp")?
+        let base_pbx = std.text.join([
+            "// !$*UTF8*$!",
+            "{",
+            "\tobjects = {",
+            "/* Begin PBXBuildFile section */",
+            "/* End PBXBuildFile section */",
+            "/* Begin PBXFileReference section */",
+            "/* End PBXFileReference section */",
+            "/* Begin PBXGroup section */",
+            "\t\t111111111111111111111111 = {",
+            "\t\t\tisa = PBXGroup;",
+            "\t\t\tchildren = (",
+            "\t\t\t);",
+            "\t\t\tsourceTree = \"<group>\";",
+            "\t\t};",
+            "/* End PBXGroup section */",
+            "/* Begin PBXNativeTarget section */",
+            "\t\t222222222222222222222222 /* DemoApp */ = {",
+            "\t\t\tisa = PBXNativeTarget;",
+            "\t\t\tbuildConfigurationList = 333333333333333333333333;",
+            "\t\t\tbuildPhases = (",
+            "\t\t\t\t444444444444444444444444 /* Sources */,",
+            "\t\t\t);",
+            "\t\t\tname = DemoApp;",
+            "\t\t\tproductType = \"com.apple.product-type.application\";",
+            "\t\t};",
+            "/* End PBXNativeTarget section */",
+            "/* Begin PBXProject section */",
+            "\t\t555555555555555555555555 = {",
+            "\t\t\tisa = PBXProject;",
+            "\t\t\tmainGroup = 111111111111111111111111;",
+            "\t\t\ttargets = (",
+            "\t\t\t\t222222222222222222222222 /* DemoApp */,",
+            "\t\t\t);",
+            "\t\t};",
+            "/* End PBXProject section */",
+            "/* Begin PBXSourcesBuildPhase section */",
+            "\t\t444444444444444444444444 /* Sources */ = {",
+            "\t\t\tisa = PBXSourcesBuildPhase;",
+            "\t\t\tfiles = (",
+            "\t\t\t);",
+            "\t\t};",
+            "/* End PBXSourcesBuildPhase section */",
+            "/* Begin XCBuildConfiguration section */",
+            "\t\t666666666666666666666666 /* Debug */ = {",
+            "\t\t\tisa = XCBuildConfiguration;",
+            "\t\t\tbuildSettings = {",
+            "\t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = org.acme.v1;",
+            "\t\t\t};",
+            "\t\t\tname = Debug;",
+            "\t\t};",
+            "/* End XCBuildConfiguration section */",
+            "/* Begin XCConfigurationList section */",
+            "\t\t333333333333333333333333 = {",
+            "\t\t\tisa = XCConfigurationList;",
+            "\t\t\tbuildConfigurations = (",
+            "\t\t\t\t666666666666666666666666 /* Debug */,",
+            "\t\t\t);",
+            "\t\t};",
+            "/* End XCConfigurationList section */",
+            "\t};",
+            "}",
+            "",
+        ], "\n")
+        std.sys.write_text(pbx_path, base_pbx)?
+
+        let spec = target_spec(.Ios)?
+        let cfg1 = ns.core.config.NativeScriptConfig {
+            id: "org.acme.v1",
+            ios: ns.core.config.ApplePlatformConfig {
+                native_source: [
+                    ns.core.config.NativeSourceSpec { name: "OldSrc", path: "shared/Old.swift" },
+                    ns.core.config.NativeSourceSpec { name: "KeepSrc", path: "shared/Keep.swift" },
+                ],
+            },
+        }
+        configure_apple_native_project(plat_dir, "DemoApp", spec, cfg1, "/app/App_Resources/iOS", [])?
+        let after1 = ns.fs.read_text_cli(pbx_path)?
+        assert after1.contains("Old.swift")
+        assert after1.contains("Keep.swift")
+        assert after1.contains("$(SRCROOT)/shared")
+
+        // Second prepare removes OldSrc while keeping KeepSrc in the SAME folder `shared/`
+        let cfg2 = ns.core.config.NativeScriptConfig {
+            id: "org.acme.v2",
+            ios: ns.core.config.ApplePlatformConfig {
+                native_source: [
+                    ns.core.config.NativeSourceSpec { name: "KeepSrc", path: "shared/Keep.swift" },
+                ],
+            },
+        }
+        configure_apple_native_project(plat_dir, "DemoApp", spec, cfg2, "/app/App_Resources/iOS", [])?
+        let after2 = ns.fs.read_text_cli(pbx_path)?
+        assert !after2.contains("Old.swift")
+        assert after2.contains("Keep.swift")
+        // Shared search path must survive because KeepSrc is re-added after removing OldSrc!
+        assert after2.contains("$(SRCROOT)/shared")
+        assert after2.contains("PRODUCT_BUNDLE_IDENTIFIER = org.acme.v2;")
+    }
+}

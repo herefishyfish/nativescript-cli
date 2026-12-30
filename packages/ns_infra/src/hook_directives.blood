@@ -1,0 +1,123 @@
+namespace ns.infra.hooks
+
+priv fn parse_str_list_field(
+    val: std.json.Value,
+    field_name: str,
+    mut out: Vec<str>,
+) fails { ns.core.error.CliError } {
+    match val {
+        .List { items } => {
+            for i in 0..items.len() {
+                match std.buf.get(items, i).as_str() {
+                    .Some(s) => {
+                        ns.core.ports.HookDirective.validate_no_nul(field_name, s)?
+                        out.push(move s)
+                    }
+                    .None => fail hook_err("NS_HOOK_INVALID_DIRECTIVE", "Hook directive '$field_name' entries must be strings")
+                }
+            }
+        }
+        _ => fail hook_err("NS_HOOK_INVALID_DIRECTIVE", "Hook directive '$field_name' must be a JSON array of strings")
+    }
+}
+
+priv fn parse_env_map_field(
+    val: std.json.Value,
+    mut out: Map<str, str>,
+) fails { ns.core.error.CliError } {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = std.buf.get(keys, i)
+                let v = std.buf.get(values, i)
+                ns.core.ports.HookDirective.validate_env_key(k)?
+                match v.as_str() {
+                    .Some(s) => {
+                        ns.core.ports.HookDirective.validate_no_nul("extraEnv", s)?
+                        out.insert(k.clone(), move s)
+                    }
+                    .None => fail hook_err("NS_HOOK_INVALID_DIRECTIVE", "Hook directive 'extraEnv.$k' value must be a string")
+                }
+            }
+        }
+        _ => fail hook_err("NS_HOOK_INVALID_DIRECTIVE", "Hook directive 'extraEnv' must be a JSON object of string values")
+    }
+}
+
+/// Strictly parses and validates a single `__NS_HOOK_RESULT__:` JSON payload (<= 64 KiB).
+pub fn parse_hook_directive_json(raw_json: str) -> ns.core.ports.HookDirective fails { ns.core.error.CliError } {
+    let trimmed = raw_json.trim()
+    if trimmed.len() > MAX_HOOK_DIRECTIVE_BYTES {
+        fail hook_err("NS_HOOK_DIRECTIVE_TOO_LARGE", "Hook directive JSON payload exceeds $MAX_HOOK_DIRECTIVE_BYTES bytes")
+    }
+    let parsed = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => fail hook_err("NS_HOOK_INVALID_DIRECTIVE", "Hook directive JSON payload is malformed")
+    }
+    let directive = ns.core.ports.HookDirective {}
+    match parsed {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = std.buf.get(keys, i)
+                let v = std.buf.get(values, i)
+                match k {
+                    "extraWatchPatterns" | "extra_watch_patterns" => {
+                        parse_str_list_field(v, "extraWatchPatterns", mut directive.extra_watch_patterns)?
+                    }
+                    "extraEnv" | "extra_env" => parse_env_map_field(v, mut directive.extra_env)?
+                    "extraArgs" | "extra_args" => parse_str_list_field(v, "extraArgs", mut directive.extra_args)?
+                    "notes" => parse_str_list_field(v, "notes", mut directive.notes)?
+                    "skip" => match v.as_bool() {
+                        .Some(b) => directive.skip = directive.skip || b
+                        .None => fail hook_err("NS_HOOK_INVALID_DIRECTIVE", "Hook directive 'skip' must be a boolean")
+                    }
+                    _ => fail hook_err("NS_HOOK_INVALID_DIRECTIVE", "Unknown hook directive field '$k'")
+                }
+            }
+            directive
+        }
+        _ => fail hook_err("NS_HOOK_INVALID_DIRECTIVE", "Hook directive payload must be a JSON object")
+    }
+}
+
+/// Extracts and merges all column-0 `__NS_HOOK_RESULT__:<json>` sentinel lines from hook stdout.
+/// Indented lines (e.g. from grandchild logs) are ignored to prevent directive spoofing.
+pub fn parse_hook_directives_from_stdout(stdout: str) -> ns.core.ports.HookDirective fails { ns.core.error.CliError } {
+    let merged = ns.core.ports.HookDirective {}
+    for raw_line in stdout.lines() {
+        if raw_line.starts_with(HOOK_RESULT_PREFIX) {
+            let payload_v: view str = raw_line[HOOK_RESULT_PREFIX.len()..]
+            let parsed = parse_hook_directive_json(payload_v.to_owned())?
+            ns.core.ports.HookDirective.merge(mut merged, parsed)
+        }
+    }
+    merged
+}
+
+priv fn read_hook_result_file_directive(result_file: Option<str>) -> Option<ns.core.ports.HookDirective> needs {
+    std.sys.Fs,
+} fails { ns.core.error.CliError } {
+    let .Some(path) = result_file else {
+        return .None
+    }
+    if !ns.fs.is_file(path) {
+        return .None
+    }
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail ns.fs.io_to_cli(path, e)
+    }
+    if st.len == 0u64 {
+        return .None
+    }
+    if st.len > MAX_HOOK_DIRECTIVE_BYTES {
+        fail hook_err("NS_HOOK_DIRECTIVE_TOO_LARGE", "Hook directive result file exceeds $MAX_HOOK_DIRECTIVE_BYTES bytes")
+    }
+    let raw_text = ns.fs.read_text_cli(path)?
+    if raw_text.trim().is_empty() {
+        return .None
+    }
+    .Some(parse_hook_directive_json(raw_text)?)
+}

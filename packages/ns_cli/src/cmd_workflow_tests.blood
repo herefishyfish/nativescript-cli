@@ -272,3 +272,88 @@ test "clean emits live per-path progress for deleted and skipped targets" {
         assert ns.cli.output.format_elapsed(1450u64) == "1.4s"
     }
 }
+
+test "ns hooks add patches nativescript.config and ns hooks list reports plugin hook status (#6280)" {
+    let wf = std.sync.Shared.new_mutex<WorkflowTestState>(WorkflowTestState {})
+    defer std.sync.Shared.release_mutex(move wf)
+    let fake_proc = std.sync.Shared.new_mutex<ns.infra.process.FakeProcessState>(ns.infra.process.FakeProcessState.new())
+    defer std.sync.Shared.release_mutex(move fake_proc)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Random.Live,
+        CapturingProgress(wf),
+        ns.infra.process.ProcessRunnerFake(fake_proc),
+        ns.infra.settings.SettingsStoreLive(.Some("/prof-hooks")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+        ns.infra.hooks.HookRunnerLive(false),
+        ns.infra.extensions.ExtensionHostLive,
+        ns.infra.scanner.ProjectScannerLive,
+        RecordingBundlerWf(wf),
+        RecordingPlatformWf(wf),
+        ns.platforms.devices.DeviceBridge.Live,
+        ns.platforms.doctor.DoctorService.Live,
+        ns.platforms.scaffold.ScaffoldService.Live,
+        ns.platforms.appstore.AppStoreService.Live,
+        ns.cli.dispatch.CommandExecutor.Live,
+    } {
+        std.sys.Fs.make_dir_all("/hproj/node_modules/@acme/my-plugin/hooks-src")?
+        std.sys.write_text(
+            "/hproj/package.json",
+            "{\"name\":\"hproj\",\"dependencies\":{\"@nativescript/core\":\"9.2.2\",\"@acme/my-plugin\":\"1.0.0\"}}",
+        )?
+        std.sys.write_text(
+            "/hproj/nativescript.config.ts",
+            "export default {\n  id: 'org.hproj',\n};\n",
+        )?
+        std.sys.write_text(
+            "/hproj/node_modules/@acme/my-plugin/package.json",
+            "{\"name\":\"@acme/my-plugin\",\"nativescript\":{\"hooks\":[{\"type\":\"before-prepare\",\"script\":\"hooks-src/prep.js\"}]}}",
+        )?
+        std.sys.write_text(
+            "/hproj/node_modules/@acme/my-plugin/hooks-src/prep.js",
+            "module.exports = () => {};",
+        )?
+
+        let g = ns.core.model.GlobalOptions { project_path: .Some("/hproj"), profile_dir: .Some("/prof-hooks") }
+
+        // Before adding: hooks list shows plugin hook as undecided
+        let before_list = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "hooks|*list",
+            global: g.clone(),
+        })?
+        assert before_list.exit_code == 0
+        assert before_list.summary.contains("@acme/my-plugin")
+        assert before_list.summary.contains("undecided")
+
+        // `ns hooks add @acme/my-plugin` edits nativescript.config.ts
+        let add_res = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "hooks|add",
+            args: ["@acme/my-plugin"],
+            global: g.clone(),
+        })?
+        assert add_res.exit_code == 0
+        assert add_res.summary.contains("Added to hooks in nativescript.config:")
+        assert add_res.summary.contains("@acme/my-plugin")
+
+        // After adding: hooks list shows enabled, and re-adding fails clearly
+        let after_list = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "hooks|*list",
+            global: g.clone(),
+        })?
+        assert after_list.summary.contains("enabled")
+
+        let dup_res = try ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "hooks|add",
+            args: ["@acme/my-plugin"],
+            global: g,
+        })
+        assert dup_res.is_err()
+    }
+}

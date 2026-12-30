@@ -649,6 +649,60 @@ test "parse_static_config_unicode_escapes_and_bom" {
     assert cfg2.app_path == "src"
 }
 
+test "parse_and_patch_plugin_hooks_auto_hooks_and_quoted_keys (#6280)" {
+    let src = "export default {\n  id: 'org.hooks.app',\n  'cli': {\n    'autoHooks': false,\n  },\n  \"hooks\": [\n    { type: 'before-prepare', script: './tools/gen.js' },\n    { from: '@scope/plugin', types: ['before-prepare'] },\n    { from: 'disabled-plugin', types: [] },\n  ],\n};\n"
+    let .Resolved(cfg) = parse_static_config(src, "nativescript.config.ts")? else {
+        assert false
+        return
+    }
+    assert cfg.cli.auto_hooks == .Some(false)
+    assert cfg.hooks.len() == 3
+    assert !cfg.hooks[0].is_plugin_entry()
+    assert cfg.hooks[1].from == .Some("@scope/plugin")
+    assert cfg.hooks[1].types == .Some(["before-prepare"])
+    assert cfg.hooks[2].from == .Some("disabled-plugin")
+    assert cfg.hooks[2].types == .Some([])
+
+    // Patching a quoted key updates it in place rather than duplicating the property
+    let .Patched(patched_cli) = set_static_config_value(src, "cli.autoHooks", "true", false)? else {
+        assert false
+        return
+    }
+    let .Resolved(cfg_after_cli) = parse_static_config(patched_cli, "nativescript.config.ts")? else {
+        assert false
+        return
+    }
+    assert cfg_after_cli.cli.auto_hooks == .Some(true)
+
+    // Appending to quoted "hooks" array adds the entry cleanly without duplicating "hooks"
+    let .Patched(patched_arr) = add_to_static_config_array(
+        src,
+        "hooks",
+        ["{ from: 'extra-plugin' }"],
+        ["{\"from\":\"extra-plugin\"}"],
+        false,
+    )? else {
+        assert false
+        return
+    }
+    let .Resolved(cfg_after_arr) = parse_static_config(patched_arr, "nativescript.config.ts")? else {
+        assert false
+        return
+    }
+    assert cfg_after_arr.hooks.len() == 4
+    assert cfg_after_arr.hooks[3].from == .Some("extra-plugin")
+
+    // Refuses to edit when a spread could replace the hooks array
+    let spread_src = "export default {\n  hooks: [],\n  ...other,\n};\n"
+    assert add_to_static_config_array(
+        spread_src,
+        "hooks",
+        ["{ from: 'p' }"],
+        ["{\"from\":\"p\"}"],
+        false,
+    )? is .NeedsDynamicEval(_)
+}
+
 test "host_runner_platform_map_resolves_os_arch_and_hook_entries" {
     let src = "export default {\n  id: 'org.multi.os',\n  hooks: [\n    {\n      type: 'before-prepare',\n      runner: {\n        'macos-arm64': './hooks/prep-mac-arm64',\n        macos: './hooks/prep-mac',\n        linux: './hooks/prep-linux',\n        windows: './hooks/prep-win.exe',\n        default: './hooks/prep.js'\n      }\n    },\n    {\n      type: 'after-prepare',\n      script: './hooks/after.js'\n    }\n  ]\n};"
     let .Resolved(cfg) = parse_static_config(src, "nativescript.config.ts")? else {

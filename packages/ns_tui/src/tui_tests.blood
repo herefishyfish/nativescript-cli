@@ -254,9 +254,9 @@ test "tui renders all 6 views with rail and drawer at 120x36 and 80x24" {
     assert app_sm.contains("Doctor")
 }
 
-test "Ctrl+K and Ctrl+P toggle command palette, fuzzy filter 110 commands, and auto-open drawer" {
+test "Ctrl+K and Ctrl+P toggle command palette, fuzzy filter 111 commands, and auto-open drawer" {
     let state = sample_state()
-    assert state.palette_specs.len() == 110
+    assert state.palette_specs.len() == 111
 
     // Toggle open & closed with Ctrl+K
     let act_k = ns.tui.update.handle_event(mut state, .Key { code: 'k', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")

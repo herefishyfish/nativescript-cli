@@ -23,10 +23,20 @@ pub enum ConfigSourceKind {
 
 @derive(Eq, Show, std.Json)
 pub struct HookConfigEntry {
-    pub r#type: str
+    @std.Json(omit_empty)
+    pub r#type: str = ""
+    @std.Json(omit_empty)
     pub script: str = ""
     @std.Json(omit_empty)
     pub runners: Map<str, str> = Map.new()
+    @std.Json(omit_empty)
+    pub from: Option<str> = .None
+    @std.Json(omit_empty)
+    pub types: Option<Vec<str>> = .None
+}
+
+pub fn HookConfigEntry.is_plugin_entry(entry: HookConfigEntry) -> bool {
+    entry.from.is_some()
 }
 
 pub fn HookConfigEntry.resolve_for_host(
@@ -51,6 +61,8 @@ pub struct CliConfigSection {
     pub paths_to_clean: Option<Vec<str>> = .None
     @std.Json(rename: "additionalPathsToClean", omit_empty)
     pub additional_paths_to_clean: Option<Vec<str>> = .None
+    @std.Json(rename: "autoHooks", omit_empty)
+    pub auto_hooks: Option<bool> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -423,10 +435,14 @@ priv fn extract_hooks(val: std.json.Value) -> Vec<HookConfigEntry> {
                         let htype: str = ""
                         let script: str = ""
                         let runners: Map<str, str> = Map.new()
+                        let from_opt: Option<str> = .None
+                        let types_opt: Option<Vec<str>> = .None
                         for j in 0..keys.len() {
                             let k = std.buf.get(keys, j)
                             let v = std.buf.get(values, j)
                             match k {
+                                "from" => from_opt = .Some(v.as_str() ?? "")
+                                "types" => types_opt = .Some(extract_str_vec(v))
                                 "type" => htype = v.as_str() ?? ""
                                 "script" | "runner" | "runners" => match v {
                                     .Str { value } => {
@@ -444,7 +460,9 @@ priv fn extract_hooks(val: std.json.Value) -> Vec<HookConfigEntry> {
                                 _ => {}
                             }
                         }
-                        if !htype.is_empty() && (!script.is_empty() || !runners.is_empty()) {
+                        if from_opt.is_some() {
+                            out.push(HookConfigEntry { from: from_opt, types: types_opt })
+                        } else if !htype.is_empty() && (!script.is_empty() || !runners.is_empty()) {
                             out.push(HookConfigEntry { r#type: htype, script, runners })
                         }
                     }
@@ -468,6 +486,7 @@ priv fn extract_cli_section(val: std.json.Value) -> CliConfigSection {
                     "packageManager" => sec.package_manager = v.as_str()
                     "pathsToClean" => sec.paths_to_clean = .Some(extract_str_vec(v))
                     "additionalPathsToClean" => sec.additional_paths_to_clean = .Some(extract_str_vec(v))
+                    "autoHooks" => sec.auto_hooks = v.as_bool()
                     _ => {}
                 }
             }

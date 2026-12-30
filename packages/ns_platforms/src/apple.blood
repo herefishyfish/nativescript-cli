@@ -446,6 +446,19 @@ pub fn prepare(
         }
     }
 
+    if !req.skip_native {
+        let ns_cfg_hash = ns.core.hashes.compute_ns_config_hash(cfg, req.platform)
+        let prep_info = ns.core.hashes.PrepareInfo {
+            ns_config_hash: .Some(ns_cfg_hash),
+            release: req.release,
+            changes_require_build: true,
+        }
+        ns.fs.write_text_atomic(
+            ns.fs.join_path(plat_dir, ".nsprepareinfo"),
+            ns.core.hashes.encode_prepare_info(prep_info),
+        )?
+    }
+
     let elapsed = ns.fs.now_ms() - start_ms
     ns.core.progress.ProgressSink.emit(.StageDone {
         stage: "prepare-${spec.platform_dir_name}",

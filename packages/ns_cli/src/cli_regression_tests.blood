@@ -911,7 +911,7 @@ test "R3 config propagation, env into ConfigEnv, before-shouldPrepare skip, live
         assert curated.contains("visionOS") && curated.contains("tvOS") && curated.contains("custom")
 
         let dgh = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest { command_id: "dev-generate-help", global: g.clone() })?
-        assert (dgh.data_json ?? "").contains("\"manPagesFound\"") && (dgh.data_json ?? "").contains("\"commandCount\":110")
+        assert (dgh.data_json ?? "").contains("\"manPagesFound\"") && (dgh.data_json ?? "").contains("\"commandCount\":111")
 
         let dgm = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest { command_id: "dev-generate-messages", global: g })?
         assert (dgm.data_json ?? "").contains("\"errorKindCount\":23") && (dgm.data_json ?? "").contains("NS_HOOK_VERIFY_FAILED")

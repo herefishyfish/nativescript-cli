@@ -135,10 +135,10 @@ $j = Assert-JsonOk "ns --version --json" $r
 if ($j) { Assert-Check "version json engine == blood" ($j.data.engine -eq "blood") "engine=$($j.data.engine)" }
 
 $r = Invoke-Ns @("--help")
-Assert-Check "ns --help shows curated monochrome help referencing 110 commands" ($r.ExitCode -eq 0 -and $r.Stdout -match "DEVELOP" -and $r.Stdout -match "INSPECT" -and $r.Stdout -match "MANAGE" -and $r.Stdout -match "110" -and ($r.Stdout -notmatch "\x1b\[")) "exit=$($r.ExitCode)"
+Assert-Check "ns --help shows curated monochrome help referencing 111 commands" ($r.ExitCode -eq 0 -and $r.Stdout -match "DEVELOP" -and $r.Stdout -match "INSPECT" -and $r.Stdout -match "MANAGE" -and $r.Stdout -match "111" -and ($r.Stdout -notmatch "\x1b\[")) "exit=$($r.ExitCode)"
 
 $r = Invoke-Ns @("help", "--all")
-Assert-Check "ns help --all lists 110 registered commands" ($r.ExitCode -eq 0 -and $r.Stdout -match "110 registered" -and ($r.Stdout -notmatch "\x1b\[")) "exit=$($r.ExitCode)"
+Assert-Check "ns help --all lists 111 registered commands" ($r.ExitCode -eq 0 -and $r.Stdout -match "111 registered" -and ($r.Stdout -notmatch "\x1b\[")) "exit=$($r.ExitCode)"
 
 $r = Invoke-Ns @("help", "build", "android")
 Assert-Check "ns help build android" ($r.ExitCode -eq 0 -and $r.Stdout -match "ns build android") "exit=$($r.ExitCode)"
@@ -463,7 +463,7 @@ module.exports = function($logger, $projectData, hookArgs) {
     Assert-Check "scripts/install.ps1 parses with 0 PowerShell errors" ((Test-Path $installerPath) -and ($parseErrors.Count -eq 0)) "errors=$($parseErrors.Count)"
 
     $rHelpAllFlag = Invoke-Ns @("--help", "--all")
-    Assert-Check "ns --help --all lists all 110 registered commands" ($rHelpAllFlag.ExitCode -eq 0 -and $rHelpAllFlag.Stdout -match "110 registered") "exit=$($rHelpAllFlag.ExitCode)"
+    Assert-Check "ns --help --all lists all 111 registered commands" ($rHelpAllFlag.ExitCode -eq 0 -and $rHelpAllFlag.Stdout -match "111 registered") "exit=$($rHelpAllFlag.ExitCode)"
 } finally {
     if (Test-Path $e2eRoot) { Remove-Item -Recurse -Force $e2eRoot -ErrorAction SilentlyContinue }
 }

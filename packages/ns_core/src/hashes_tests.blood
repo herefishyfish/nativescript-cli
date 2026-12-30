@@ -34,3 +34,49 @@ test "nshashes_roundtrip_and_diff" {
     assert d.modified.len() == 1 && d.modified[0] == "b.xml"
     assert d.removed.len() == 1 && d.removed[0] == "old.xml"
 }
+
+test "compute_ns_config_hash_detects_native_changes_and_ignores_non_native_keys" {
+    let base = ns.core.config.NativeScriptConfig {
+        id: "org.acme.app",
+        app_path: "src",
+        bundler: .Some("webpack"),
+        android: ns.core.config.AndroidPlatformConfig {
+            v8_flags: .Some("--expose_gc"),
+            marking_mode: .Some("none"),
+        },
+        ios: ns.core.config.ApplePlatformConfig {
+            id: .Some("org.acme.ios"),
+            native_source: [ns.core.config.NativeSourceSpec { name: "Foo", path: "native/Foo.swift" }],
+        },
+    }
+    let h_android_1 = compute_ns_config_hash(base, .Android)
+    let h_ios_1 = compute_ns_config_hash(base, .Ios)
+    let h_vision_1 = compute_ns_config_hash(base, .VisionOs)
+
+    // Non-native and runtime-only changes must NOT change the native config hash
+    let non_native = base.clone()
+    non_native.bundler = .Some("vite")
+    non_native.android.v8_flags = .Some("--max-old-space-size=512")
+    non_native.android.marking_mode = .Some("full")
+    non_native.cli.package_manager = .Some("pnpm")
+    assert compute_ns_config_hash(non_native, .Android) == h_android_1
+    assert compute_ns_config_hash(non_native, .Ios) == h_ios_1
+
+    // Changing iOS NativeSource changes iOS & visionOS hash, NOT Android hash
+    let ios_changed = base.clone()
+    ios_changed.ios.native_source = [ns.core.config.NativeSourceSpec { name: "Bar", path: "native/Bar.swift" }]
+    assert compute_ns_config_hash(ios_changed, .Ios) != h_ios_1
+    assert compute_ns_config_hash(ios_changed, .VisionOs) != h_vision_1
+    assert compute_ns_config_hash(ios_changed, .Android) == h_android_1
+
+    // Changing top-level id changes both Android and iOS hashes
+    let id_changed = base.clone()
+    id_changed.id = "org.acme.app.beta"
+    assert compute_ns_config_hash(id_changed, .Android) != h_android_1
+    assert compute_ns_config_hash(id_changed, .Ios) != h_ios_1
+
+    // PrepareInfo roundtrip
+    let pinfo = PrepareInfo { ns_config_hash: .Some(h_android_1.clone()), release: true, changes_require_build: false }
+    let decoded = decode_prepare_info(encode_prepare_info(pinfo))
+    assert decoded == .Some(pinfo)
+}

@@ -199,6 +199,51 @@ pub fn rename_apple_template_project(
     safe_name
 }
 
+priv const ADDED_NATIVE_SOURCES_FILE_NAME: str = ".ns-native-sources.json"
+
+priv fn read_added_native_sources(path: str) -> Vec<ns.core.config.NativeSourceSpec> needs { std.sys.Fs } {
+    let out: Vec<ns.core.config.NativeSourceSpec> = []
+    let .Some(txt) = ns.fs.read_text_opt(path) else { return out }
+    let .Some(val) = (try std.json.Value.parse(txt)).ok() else { return out }
+    match val {
+        .List { items } => {
+            for i in 0..items.len() {
+                match std.buf.get(items, i) {
+                    .Object { keys, values } => {
+                        let name: str = ""
+                        let src_path: str = ""
+                        for j in 0..keys.len() {
+                            let k = std.buf.get(keys, j)
+                            let v = std.buf.get(values, j)
+                            if k == "name" { name = v.as_str() ?? "" }
+                            else if k == "path" { src_path = v.as_str() ?? "" }
+                        }
+                        if !src_path.is_empty() {
+                            out.push(ns.core.config.NativeSourceSpec { name, path: src_path })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn native_source_parent_dir(raw_path: str) -> str {
+    let norm = ns.fs.normalize_slashes(raw_path.trim())
+    let i = norm.len()
+    while i > 0 {
+        i -= 1
+        if norm.byte(i) == '/' {
+            let v: view str = norm[0..i]
+            return v.to_owned()
+        }
+    }
+    ""
+}
+
 priv fn collect_entitlements_in_dir(dir: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     if !ns.fs.is_dir(dir) {
@@ -330,8 +375,32 @@ pub fn configure_apple_native_project(
         }
     }
 
-    // 5. Idempotently wire SwiftPM packages (remote & local, target-scoped, embed), NativeSource files, and CODE_SIGN_ENTITLEMENTS.
+    // 5. Remove stale NativeSource entries from earlier prepares BEFORE re-adding current ones
+    // so shared HEADER_SEARCH_PATHS are preserved (upstream #6281), sync bundle IDs (including
+    // extensions/watch apps), and wire SwiftPM packages, current NativeSource files, and entitlements.
     let acfg = cfg.apple_config(spec.platform)
+    let added_sources_path = ns.fs.join_path(plat_dir, ADDED_NATIVE_SOURCES_FILE_NAME)
+    let prev_sources = read_added_native_sources(added_sources_path)
+    for old_src in prev_sources {
+        let still_present = for cur_src in acfg.native_source {
+            if cur_src.name == old_src.name && cur_src.path == old_src.path {
+                break true
+            }
+        } else {
+            false
+        }
+        if !still_present {
+            if !old_src.name.trim().is_empty() {
+                pbx_text = ns.core.pbxproj.remove_pbx_group_with_files(pbx_text, old_src.name, old_src.path)
+            }
+            pbx_text = ns.core.pbxproj.remove_source_file(pbx_text, old_src.path)
+        }
+    }
+
+    if !app_id.trim().is_empty() {
+        pbx_text = ns.core.pbxproj.sync_bundle_identifiers(pbx_text, app_id)
+    }
+
     let native_src_paths: Vec<str> = []
     for src in acfg.native_source {
         if !src.path.trim().is_empty() {
@@ -344,8 +413,23 @@ pub fn configure_apple_native_project(
         native_src_paths,
         ent_rel_opt,
     )
+    for src in acfg.native_source {
+        let parent_dir = native_source_parent_dir(src.path)
+        if !parent_dir.is_empty() {
+            pbx_text = ns.core.pbxproj.append_search_path(pbx_text, "HEADER_SEARCH_PATHS", "$(SRCROOT)/$parent_dir")
+        }
+    }
 
     if pbx_opt is .Some(orig) && pbx_text != orig {
         ns.fs.write_text_atomic(pbx_path, pbx_text)?
+    }
+
+    // Persist tracked NativeSource list ONLY after pbxproj save succeeds so retries work cleanly.
+    if prev_sources != acfg.native_source {
+        let raw_sources = std.json.encode(acfg.native_source)
+        ns.fs.write_text_atomic(
+            added_sources_path,
+            (try std.json.format_pretty(raw_sources)).ok() ?? raw_sources,
+        )?
     }
 }
