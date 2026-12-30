@@ -485,7 +485,7 @@ test "cli_noir_curated_help_all_help_info_and_doctor_plain_vs_colored" {
 
         // Curated help (plain)
         let help_curated = ns.cli.cmd_env_misc.render_help(.Curated, false)
-        assert help_curated.contains("██▄  ██")
+        assert help_curated.contains("████ ▀█▄ ████")
         assert help_curated.contains("NativeScript CLI")
         assert help_curated.contains("DEVELOP")
         assert help_curated.contains("INSPECT")
