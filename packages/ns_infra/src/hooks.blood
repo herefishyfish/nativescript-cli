@@ -371,13 +371,15 @@ pub fn build_hook_spec_for_os(
     cfg_opt: Option<ns.core.config.NativeScriptConfig>,
     is_windows: bool,
 ) -> ns.core.ports.ProcessSpec needs { std.sys.Fs, std.sys.Env } fails { ns.core.error.CliError } {
+    let abs_project_dir = ns.fs.resolve_abs_dir(project_dir)
+    let abs_hook_path = ns.fs.resolve_abs_dir(hook.full_path)
     let args_payload = if hook_args_json.trim().is_empty() { "{}" } else { hook_args_json.clone() }
     let env_map: Map<str, str> = Map.new()
     env_map.insert("TNS-COMMANDLINE", "ns")
-    env_map.insert("TNS-HOOK_FULL_PATH", hook.full_path.clone())
+    env_map.insert("TNS-HOOK_FULL_PATH", abs_hook_path.clone())
     env_map.insert("TNS-VERSION", ns.core.model.COMPAT_CLI_VERSION.clone())
     env_map.insert("NS_HOOK_ARGS", args_payload)
-    env_map.insert("NS_PROJECT_DIR", project_dir.clone())
+    env_map.insert("NS_PROJECT_DIR", abs_project_dir.clone())
     env_map.insert("NS_HOOK_DEPTH", "$next_depth")
     if result_file is .Some(rf) {
         env_map.insert("NS_HOOK_RESULT_FILE", rf.clone())
@@ -387,25 +389,25 @@ pub fn build_hook_spec_for_os(
         if !cfg.app_path.trim().is_empty() { env_map.insert("NS_APP_PATH", cfg.app_path.trim()) }
     }
 
-    let low = std.text.ascii_lower_str(trim_trailing_spaces_and_dots(hook.full_path))
+    let low = std.text.ascii_lower_str(trim_trailing_spaces_and_dots(abs_hook_path))
     if low.ends_with(".js") || low.ends_with(".cjs") || low.ends_with(".mjs") {
         let hook_shim = ns.fs.resolve_embedded_asset_text(HOOK_SHIM_ASSET)?
-        return hook_proc_spec(project_dir, hook.hook_type, env_map, "node", ["-e", hook_shim, "--", hook.full_path.clone()])
+        return hook_proc_spec(abs_project_dir, hook.hook_type, env_map, "node", ["-e", hook_shim, "--", abs_hook_path.clone()])
     }
     if low.ends_with(".sh") {
-        return hook_proc_spec(project_dir, hook.hook_type, env_map, "sh", [hook.full_path.clone()])
+        return hook_proc_spec(abs_project_dir, hook.hook_type, env_map, "sh", [abs_hook_path.clone()])
     }
     if low.ends_with(".ps1") {
         if is_windows {
             return hook_proc_spec(
-                project_dir,
+                abs_project_dir,
                 hook.hook_type,
                 env_map,
                 "powershell",
-                ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", hook.full_path.clone()],
+                ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", abs_hook_path.clone()],
             )
         }
-        return hook_proc_spec(project_dir, hook.hook_type, env_map, "pwsh", ["-NoProfile", "-File", hook.full_path.clone()])
+        return hook_proc_spec(abs_project_dir, hook.hook_type, env_map, "pwsh", ["-NoProfile", "-File", abs_hook_path.clone()])
     }
     if low.ends_with(".bat") || low.ends_with(".cmd") {
         if !is_windows {
@@ -414,8 +416,8 @@ pub fn build_hook_spec_for_os(
                 "Cannot execute Windows batch hook '${hook.name}' on this OS",
             ).with_hint("Ship a .js, .sh, or extensionless macOS/Linux executable alongside it.")
         }
-        let safe_path = validate_batch_hook_path(hook.full_path)?
-        return hook_proc_spec(project_dir, hook.hook_type, env_map, "cmd", ["/d", "/c", safe_path])
+        let safe_path = validate_batch_hook_path(abs_hook_path)?
+        return hook_proc_spec(abs_project_dir, hook.hook_type, env_map, "cmd", ["/d", "/c", safe_path])
     }
     if low.ends_with(".exe") && !is_windows {
         fail hook_err(
@@ -423,7 +425,7 @@ pub fn build_hook_spec_for_os(
             "Cannot execute Windows executable hook '${hook.name}' on this OS",
         ).with_hint("Ship a .js, .sh, or extensionless macOS/Linux executable alongside it.")
     }
-    hook_proc_spec(project_dir, hook.hook_type, env_map, hook.full_path, [])
+    hook_proc_spec(abs_project_dir, hook.hook_type, env_map, abs_hook_path, [])
 }
 
 priv fn build_hook_spec(

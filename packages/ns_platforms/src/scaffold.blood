@@ -22,7 +22,7 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
             detail: "Creating NativeScript project '$safe_name' from $template_pkg",
         })
 
-        let base_dir = if req.target_dir.trim().is_empty() { "." } else { req.target_dir.trim() }
+        let base_dir = ns.fs.resolve_abs_dir(req.target_dir)
         let project_dir = ns.fs.resolve_contained_descendant(base_dir, safe_name)?
         if ns.fs.path_exists(project_dir) && !req.force {
             fail ns.core.error.CliError.new(
@@ -96,7 +96,7 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
             .Some(t) => validate_template_spec(t)?
             .None => ""
         }
-        let base_dir = if target_dir.trim().is_empty() { "." } else { target_dir.trim() }
+        let base_dir = ns.fs.resolve_abs_dir(target_dir)
         let plugin_dir = ns.fs.resolve_contained_descendant(base_dir, safe_name)?
         ns.fs.ensure_dir(plugin_dir)?
 

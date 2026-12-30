@@ -868,3 +868,35 @@ test "Config-listed plugin hooks, autoHooks:false, generated dedup, lock check, 
         assert miss_res.is_err()
     }
 }
+
+test "build_hook_spec_for_os resolves relative project_dir and hook script paths to absolute paths" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+    } {
+        let hook = ns.core.ports.DiscoveredHook {
+            hook_type: "after-createProject",
+            name: "after-createProject.js",
+            full_path: "live-demo/hooks/after-createProject/after-createProject.js",
+            source: .ProjectDir,
+            sha256: "deadbeef",
+        }
+        let spec = ns.infra.hooks.build_hook_spec_for_os(
+            "live-demo",
+            hook,
+            "{}",
+            1u64,
+            .None,
+            .None,
+            std.os.target() is .Windows,
+        )?
+        assert spec.program == "node"
+        let .Some(cwd) = spec.cwd else { assert false; return }
+        assert std.path.is_abs_in(std.path.host_flavor(), cwd)
+        assert ns.fs.normalize_slashes(cwd).ends_with("/live-demo")
+        let .Some(script_arg) = spec.args.get_cloned(3) else { assert false; return }
+        assert std.path.is_abs_in(std.path.host_flavor(), script_arg)
+        assert ns.fs.normalize_slashes(script_arg).ends_with("/live-demo/hooks/after-createProject/after-createProject.js")
+        assert !ns.fs.normalize_slashes(script_arg).contains("/live-demo/live-demo/")
+    }
+}
