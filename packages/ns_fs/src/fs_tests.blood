@@ -321,3 +321,24 @@ test "join_path_normalizes_windows_multi_segment_children_and_preserves_memfs_po
     assert join_path_for_target(true, "", "src/app.ts") == "src/app.ts"
     assert join_path_for_target(true, "D:\\Code\\app", "") == "D:\\Code\\app"
 }
+
+test "resolve_abs_dir_resolves_relative_paths_on_live_fs_and_preserves_memfs_paths" {
+    // 1. MemFs virtual absolute paths remain untouched
+    provide { std.sys.MemFs() } {
+        assert resolve_abs_dir("/ws/myapp") == "/ws/myapp"
+        assert resolve_abs_dir("  /ws/myapp  ") == "/ws/myapp"
+    }
+
+    // 2. Real OS filesystem resolves "." and relative non-existent children to absolute paths without `\\?\`
+    provide { std.sys.SystemFs } {
+        let abs_cwd = resolve_abs_dir(".")
+        assert std.path.is_abs_in(std.path.host_flavor(), abs_cwd)
+        assert !abs_cwd.starts_with("\\\\?\\")
+        assert resolve_abs_dir("") == abs_cwd
+
+        let abs_rel = resolve_abs_dir("nonexistent-demo-subdir")
+        assert std.path.is_abs_in(std.path.host_flavor(), abs_rel)
+        assert !abs_rel.starts_with("\\\\?\\")
+        assert normalize_slashes(abs_rel).ends_with("/nonexistent-demo-subdir")
+    }
+}

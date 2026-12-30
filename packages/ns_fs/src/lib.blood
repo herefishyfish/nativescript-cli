@@ -61,6 +61,43 @@ pub fn parent_dir(p: str) -> Option<str> {
     }
 }
 
+priv fn strip_win_verbatim_prefix(p: str) -> str {
+    if std.os.target() is .Windows && p.starts_with("\\\\?\\") {
+        let v: view str = p[4..]
+        return v.to_owned()
+    }
+    p.clone()
+}
+
+/// Resolves a relative path against the OS current working directory, stripping any
+/// Windows `\\?\` verbatim prefix while leaving POSIX/Windows absolute paths
+/// (including virtual MemFs `/...` paths) unchanged.
+pub fn resolve_abs_dir(dir: str) -> str needs { std.sys.Fs } {
+    let raw = dir.trim()
+    let target = if raw.is_empty() { "." } else { raw }
+    if std.path.is_abs_in(std.path.host_flavor(), target)
+        || target.starts_with("/")
+        || target.starts_with("\\")
+    {
+        return target
+    }
+    match (try std.sys.Fs.resolve(target)).ok() {
+        .Some(abs) if !abs.is_empty() => strip_win_verbatim_prefix(abs)
+        _ => {
+            if target != "." {
+                if (try std.sys.Fs.resolve(".")).ok() is .Some(cwd) && !cwd.is_empty() {
+                    let clean_cwd = strip_win_verbatim_prefix(cwd)
+                    return std.path.normalize_in(
+                        std.path.host_flavor(),
+                        join_path(clean_cwd, target),
+                    )
+                }
+            }
+            target
+        }
+    }
+}
+
 priv fn is_ascii_alpha(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }

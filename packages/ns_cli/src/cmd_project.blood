@@ -22,12 +22,12 @@ priv fn resolve_template_flag(parsed: ns.core.model.ParsedArgs) -> str {
 priv fn handle_create(
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
-) -> ns.core.ports.CommandOutcome needs { ns.core.ports.ScaffoldService } fails { ns.core.error.CliError } {
+) -> ns.core.ports.CommandOutcome needs { std.sys.Fs, ns.core.ports.ScaffoldService } fails { ns.core.error.CliError } {
     let name = match parsed.positional(0) {
         .Some(n) if !n.trim().is_empty() => n
         _ => fail ns.core.error.usage("Usage: ns create <projectName> [--template <name>] [--appid <id>]")
     }
-    let base_dir = global.project_path.clone() ?? "."
+    let base_dir = ns.fs.resolve_abs_dir(global.project_path.clone() ?? ".")
     let template = resolve_template_flag(parsed)
     let created = ns.core.ports.ScaffoldService.create_project(ns.core.ports.CreateProjectRequest {
         name: name.clone(),
