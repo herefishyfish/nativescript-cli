@@ -180,9 +180,92 @@ priv fn check_blood_toolchain() -> ns.core.ports.DoctorCheckResult needs { ns.co
     }
 }
 
-priv fn check_java() -> ns.core.ports.DoctorCheckResult needs { std.sys.Env, ns.core.ports.ProcessRunner } {
-    let java_home = std.sys.Env.var("JAVA_HOME") ?? ""
-    match run_version_cmd("javac", ["-version"]) {
+priv fn platform_exe_name(base: str) -> str {
+    if std.os.target() is .Windows { "$base.exe" } else { base.clone() }
+}
+
+priv fn pick_version_line(raw: str) -> str {
+    let first_non_empty: Option<str> = .None
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if first_non_empty.is_none() {
+            first_non_empty = .Some(trimmed.clone())
+        }
+        if std.text.ascii_lower_str(trimmed).contains("version") {
+            return trimmed
+        }
+    }
+    first_non_empty ?? raw.trim()
+}
+
+priv fn default_android_sdk_candidates(host: ns.core.model.HostOs) -> Vec<str> needs { std.sys.Env } {
+    let cands: Vec<str> = []
+    match host {
+        .Windows => {
+            if ns.fs.non_empty_env_any(["LOCALAPPDATA"]) is .Some(local_app) {
+                cands.push(ns.fs.join_path3(local_app, "Android", "Sdk"))
+            } else if ns.fs.non_empty_env_any(["USERPROFILE"]) is .Some(profile) {
+                cands.push(ns.fs.join_path(ns.fs.join_path3(profile, "AppData", "Local"), "Android/Sdk"))
+            }
+        }
+        .MacOs => {
+            if ns.fs.non_empty_env_any(["HOME"]) is .Some(home) {
+                cands.push(ns.fs.join_path3(home, "Library", "Android/sdk"))
+            }
+        }
+        .Linux | .Other => {
+            if ns.fs.non_empty_env_any(["HOME"]) is .Some(home) {
+                cands.push(ns.fs.join_path3(home, "Android", "Sdk"))
+            }
+        }
+    }
+    cands
+}
+
+/// Resolves the Android SDK root from case-insensitive `ANDROID_HOME` / `ANDROID_SDK_ROOT`
+/// or OS-standard default install locations (`%LOCALAPPDATA%\Android\Sdk`, `~/Library/Android/sdk`, `~/Android/Sdk`).
+pub fn resolve_android_sdk_root_for_os(host: ns.core.model.HostOs) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    for env_name in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if ns.fs.env_var_ci(env_name) is .Some(raw) {
+            let trimmed = raw.trim()
+            if !trimmed.is_empty() && ns.fs.is_dir(trimmed) {
+                return .Some(trimmed)
+            }
+        }
+    }
+    for cand in default_android_sdk_candidates(host) {
+        if ns.fs.is_dir(cand) {
+            return .Some(cand.clone())
+        }
+    }
+    .None
+}
+
+pub fn resolve_android_sdk_root() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    resolve_android_sdk_root_for_os(ns.core.model.HostOs.current())
+}
+
+priv fn check_java() -> ns.core.ports.DoctorCheckResult needs { std.sys.Fs, std.sys.Env, ns.core.ports.ProcessRunner } {
+    let java_home = ns.fs.non_empty_env_any(["JAVA_HOME"]) ?? ""
+    let javac_out: Option<str> = match run_version_cmd("javac", ["-version"]) {
+        .Some(v) => .Some(v)
+        .None => {
+            if !java_home.is_empty() {
+                let candidate = ns.fs.join_path3(java_home, "bin", platform_exe_name("javac"))
+                if ns.fs.is_file(candidate) {
+                    run_version_cmd(candidate, ["-version"])
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    match javac_out {
         .Some(out) => {
             let ver_ok = match extract_semver_token(out) {
                 .Some(v) => v.major >= 17
@@ -213,7 +296,7 @@ priv fn check_java() -> ns.core.ports.DoctorCheckResult needs { std.sys.Env, ns.
             category: "android",
             title: "Java JDK (javac)",
             status: .Fail,
-            detail: "javac not found on PATH.",
+            detail: "javac not found on PATH or under JAVA_HOME/bin.",
             remediation: .Some("Install JDK 17+ and configure JAVA_HOME and PATH."),
         }
     }
@@ -223,52 +306,64 @@ priv fn check_android_sdk() -> Vec<ns.core.ports.DoctorCheckResult>
     needs { std.sys.Fs, std.sys.Env, ns.core.ports.ProcessRunner }
 {
     let out: Vec<ns.core.ports.DoctorCheckResult> = []
-    let sdk_root = std.sys.Env.var("ANDROID_HOME") ?? std.sys.Env.var("ANDROID_SDK_ROOT") ?? ""
-    if sdk_root.trim().is_empty() || !ns.fs.is_dir(sdk_root.trim()) {
-        out.push(ns.core.ports.DoctorCheckResult {
-            id: "android-sdk",
-            category: "android",
-            title: "Android SDK",
-            status: .Fail,
-            detail: "ANDROID_HOME / ANDROID_SDK_ROOT is not set to an existing directory.",
-            remediation: .Some("Install Android Studio / Android SDK and set ANDROID_HOME."),
-        })
-    } else {
-        let root = sdk_root.trim()
-        let has_build_tools = ns.fs.is_dir(ns.fs.join_path(root, "build-tools"))
-        let has_platforms = ns.fs.is_dir(ns.fs.join_path(root, "platforms"))
-        if has_build_tools && has_platforms {
+    let sdk_root_opt = resolve_android_sdk_root()
+    match sdk_root_opt {
+        .None => {
             out.push(ns.core.ports.DoctorCheckResult {
                 id: "android-sdk",
                 category: "android",
                 title: "Android SDK",
-                status: .Pass,
-                detail: "$root (build-tools & platforms)",
+                status: .Fail,
+                detail: "ANDROID_HOME / ANDROID_SDK_ROOT is not set to an existing directory and no default SDK path was found.",
+                remediation: .Some("Install Android Studio / Android SDK and set ANDROID_HOME."),
             })
-        } else {
-            out.push(ns.core.ports.DoctorCheckResult {
-                id: "android-sdk",
-                category: "android",
-                title: "Android SDK",
-                status: .Warn,
-                detail: "Android SDK at $root is missing build-tools or platforms subdirectories.",
-                remediation: .Some("Install Android SDK Platform and Build-Tools via sdkmanager or Android Studio."),
-            })
+        }
+        .Some(root) => {
+            let has_build_tools = ns.fs.is_dir(ns.fs.join_path(root, "build-tools"))
+            let has_platforms = ns.fs.is_dir(ns.fs.join_path(root, "platforms"))
+            if has_build_tools && has_platforms {
+                out.push(ns.core.ports.DoctorCheckResult {
+                    id: "android-sdk",
+                    category: "android",
+                    title: "Android SDK",
+                    status: .Pass,
+                    detail: "$root (build-tools & platforms)",
+                })
+            } else {
+                out.push(ns.core.ports.DoctorCheckResult {
+                    id: "android-sdk",
+                    category: "android",
+                    title: "Android SDK",
+                    status: .Warn,
+                    detail: "Android SDK at $root is missing build-tools or platforms subdirectories.",
+                    remediation: .Some("Install Android SDK Platform and Build-Tools via sdkmanager or Android Studio."),
+                })
+            }
         }
     }
 
-    match run_version_cmd("adb", ["version"]) {
-        .Some(ver) => {
-            let first_line = match ver.lines().get_cloned(0) {
-                .Some(l) => l.trim()
-                .None => ver
+    let adb_out: Option<str> = match sdk_root_opt {
+        .Some(root) => {
+            let sdk_adb = ns.fs.join_path3(root, "platform-tools", platform_exe_name("adb"))
+            if ns.fs.is_file(sdk_adb) {
+                match run_version_cmd(sdk_adb, ["version"]) {
+                    .Some(v) => .Some(v)
+                    .None => run_version_cmd("adb", ["version"])
+                }
+            } else {
+                run_version_cmd("adb", ["version"])
             }
+        }
+        .None => run_version_cmd("adb", ["version"])
+    }
+    match adb_out {
+        .Some(ver) => {
             out.push(ns.core.ports.DoctorCheckResult {
                 id: "adb",
                 category: "android",
                 title: "Android Debug Bridge (adb)",
                 status: .Pass,
-                detail: first_line,
+                detail: pick_version_line(ver),
             })
         }
         .None => out.push(ns.core.ports.DoctorCheckResult {
@@ -276,8 +371,52 @@ priv fn check_android_sdk() -> Vec<ns.core.ports.DoctorCheckResult>
             category: "android",
             title: "Android Debug Bridge (adb)",
             status: .Fail,
-            detail: "adb not found on PATH.",
-            remediation: .Some("Add $$ANDROID_HOME/platform-tools to PATH."),
+            detail: "adb not found in Android SDK platform-tools or on PATH.",
+            remediation: .Some("Install Android SDK Platform-Tools or add $$ANDROID_HOME/platform-tools to PATH."),
+        })
+    }
+
+    let emu_candidates: Vec<str> = []
+    if sdk_root_opt is .Some(root) {
+        let emu_bin = platform_exe_name("emulator")
+        let primary = ns.fs.join_path3(root, "emulator", emu_bin)
+        if ns.fs.is_file(primary) {
+            emu_candidates.push(primary)
+        }
+        let legacy = ns.fs.join_path3(root, "tools", emu_bin)
+        if ns.fs.is_file(legacy) {
+            emu_candidates.push(legacy)
+        }
+    }
+    if ns.core.ports.ProcessRunner.which("emulator") is .Some(on_path) {
+        if !emu_candidates.contains(on_path) {
+            emu_candidates.push(on_path)
+        }
+    } else if emu_candidates.is_empty() {
+        emu_candidates.push("emulator")
+    }
+    let emu_out: Option<str> = .None
+    for prog in emu_candidates {
+        if run_version_cmd(prog, ["-version"]) is .Some(ver) {
+            emu_out = .Some(ver)
+            break
+        }
+    }
+    match emu_out {
+        .Some(ver) => out.push(ns.core.ports.DoctorCheckResult {
+            id: "android-emulator",
+            category: "android",
+            title: "Android Emulator",
+            status: .Pass,
+            detail: pick_version_line(ver),
+        })
+        .None => out.push(ns.core.ports.DoctorCheckResult {
+            id: "android-emulator",
+            category: "android",
+            title: "Android Emulator",
+            status: .Warn,
+            detail: "Android emulator not found in Android SDK or on PATH.",
+            remediation: .Some("Install Android Emulator via Android Studio SDK Manager (`sdkmanager \"emulator\"`)."),
         })
     }
 
@@ -354,9 +493,11 @@ pub layer DoctorService.Live: ns.core.ports.DoctorService
         bypass_cache: bool,
     ) -> ns.core.ports.DoctorReport fails { ns.core.error.CliError } {
         let host = ns.core.model.HostOs.current()
-        let java_home = std.sys.Env.var("JAVA_HOME") ?? ""
-        let android_home = std.sys.Env.var("ANDROID_HOME") ?? std.sys.Env.var("ANDROID_SDK_ROOT") ?? ""
-        let path_env = std.sys.Env.var("PATH") ?? std.sys.Env.var("Path") ?? ""
+        let java_home = ns.fs.non_empty_env_any(["JAVA_HOME"]) ?? ""
+        let android_home = resolve_android_sdk_root()
+            ?? ns.fs.non_empty_env_any(["ANDROID_HOME", "ANDROID_SDK_ROOT"])
+            ?? ""
+        let path_env = ns.fs.env_var_ci("PATH") ?? ""
         let cache_key = compute_doctor_cache_key(
             host,
             project_dir,

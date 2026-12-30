@@ -314,12 +314,26 @@ priv fn resolve_pm_override(parsed: ns.core.model.ParsedArgs) -> Option<ns.core.
     .None
 }
 
+priv fn should_install_platform_on_host(
+    host: ns.core.model.HostOs,
+    plat: ns.core.model.PlatformKind,
+) -> bool {
+    if plat.is_apple() {
+        return host is .MacOs
+    }
+    true
+}
+
 priv fn handle_install(
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
 ) -> ns.core.ports.CommandOutcome needs {
+    std.sys.Fs,
+    ns.core.progress.ProgressSink,
     ns.core.ports.ProjectScanner,
     ns.core.ports.PackageManager,
+    ns.core.ports.PlatformDriver,
+    ns.core.ports.HookRunner,
 } fails { ns.core.error.CliError } {
     let project_dir = ns.cli.output.resolve_project_dir(global)?
     let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), resolve_pm_override(parsed))?
@@ -339,10 +353,98 @@ priv fn handle_install(
     if !parsed.flag_bool("disable-npm-install", false) {
         ns.core.ports.PackageManager.install_all(project_dir, pm, opts)?
     }
+
+    let added_platforms: Vec<str> = []
+    let warnings: Vec<str> = []
+
+    if !opts.dry_run {
+        match try ns.core.ports.HookRunner.install_plugin_hooks(project_dir) {
+            .Ok(_) => {}
+            .Err(err) => {
+                let msg = "Failed installing plugin hooks: ${err.message}"
+                warnings.push(msg.clone())
+                ns.core.progress.ProgressSink.emit(.LogLine {
+                    source: "install",
+                    level: .Warn,
+                    text: msg,
+                })
+            }
+        }
+
+        let fw_path = parsed.flag_str("framework-path")
+        let host = ns.core.model.HostOs.current()
+        match try ns.core.ports.ProjectScanner.inspect_project(project_dir, global.config_name) {
+            .Ok(snap) => {
+                for p in snap.platforms {
+                    let has_runtime = snap.dependencies.contains(p.runtime_package)
+                        || snap.dev_dependencies.contains(p.runtime_package)
+                    if !has_runtime || ns.fs.is_dir(p.platform_dir) {
+                        continue
+                    }
+                    let plat_name = p.platform.canonical_name()
+                    if !should_install_platform_on_host(host, p.platform) {
+                        ns.core.progress.ProgressSink.emit(.LogLine {
+                            source: "install",
+                            level: .Info,
+                            text: "Skipping platform $plat_name on ${host.label()}.",
+                        })
+                        continue
+                    }
+                    let installed_dir = ns.fs.join_path3(project_dir, "node_modules", p.runtime_package)
+                    let ver_arg: Option<str> = if ns.fs.is_dir(installed_dir) {
+                        .None
+                    } else {
+                        p.runtime_version.clone()
+                    }
+                    match try ns.core.ports.PlatformDriver.add_platform(
+                        project_dir,
+                        p.platform,
+                        ver_arg,
+                        fw_path,
+                    ) {
+                        .Ok(_) => {
+                            added_platforms.push(plat_name.clone())
+                            ns.core.progress.ProgressSink.emit(.LogLine {
+                                source: "install",
+                                level: .Success,
+                                text: "Added platform $plat_name.",
+                            })
+                        }
+                        .Err(err) => {
+                            let msg = "Failed adding platform $plat_name: ${err.message}"
+                            warnings.push(msg.clone())
+                            ns.core.progress.ProgressSink.emit(.LogLine {
+                                source: "install",
+                                level: .Warn,
+                                text: msg,
+                            })
+                        }
+                    }
+                }
+            }
+            .Err(err) => {
+                let msg = "Skipped platform check after install: ${err.message}"
+                warnings.push(msg.clone())
+                ns.core.progress.ProgressSink.emit(.LogLine {
+                    source: "install",
+                    level: .Warn,
+                    text: msg,
+                })
+            }
+        }
+    }
+
+    let summary = if added_platforms.is_empty() {
+        "Installed project dependencies using ${pm.canonical_name()}."
+    } else {
+        let joined = std.text.join(added_platforms, ", ")
+        "Installed project dependencies using ${pm.canonical_name()} and added platform(s): $joined."
+    }
+    let data = "{\"packageManager\":${std.json.encode(pm.canonical_name())},\"addedPlatforms\":${std.json.encode(added_platforms)},\"warnings\":${std.json.encode(warnings)}}"
     ns.core.ports.CommandOutcome {
         exit_code: 0,
-        summary: "Installed project dependencies using ${pm.canonical_name()}.",
-        data_json: .Some("{\"packageManager\":${std.json.encode(pm.canonical_name())}}"),
+        summary,
+        data_json: .Some(data),
     }
 }
 
@@ -682,6 +784,7 @@ pub fn dispatch(
     ns.core.ports.ConfigLoader,
     ns.core.ports.PackageManager,
     ns.core.ports.PlatformDriver,
+    ns.core.ports.HookRunner,
     ns.core.ports.ScaffoldService,
     ns.core.ports.ProcessRunner,
 } fails { ns.core.error.CliError } {
