@@ -727,3 +727,67 @@ test "android_build_plugin_aar_fails_when_output_missing_and_always_cleans_stage
         assert !std.sys.Fs.exists("/out/.ns-aar-build")?
     }
 }
+
+priv layer RecordingPackageManager(
+    calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): ns.core.ports.PackageManager {
+    fn resolve_kind(
+        _project_dir: Option<str>,
+        cli_override: Option<ns.core.model.PackageManagerKind>,
+    ) -> ns.core.model.PackageManagerKind fails { ns.core.error.CliError } {
+        cli_override ?? .Npm
+    }
+    fn install_all(_project_dir: str, _pm: ns.core.model.PackageManagerKind, _opts: ns.core.ports.InstallOptions) fails { ns.core.error.CliError } {}
+    fn add_packages(
+        _project_dir: str,
+        _pm: ns.core.model.PackageManagerKind,
+        packages: Vec<str>,
+        _opts: ns.core.ports.InstallOptions,
+    ) fails { ns.core.error.CliError } {
+        let joined = std.text.join(packages, ",")
+        calls.with_mutex { mut list => list.push(joined) }
+    }
+    fn remove_packages(_project_dir: str, _pm: ns.core.model.PackageManagerKind, _packages: Vec<str>) fails { ns.core.error.CliError } {}
+    fn view_latest_version(_pm: ns.core.model.PackageManagerKind, _pkg_name: str) -> Option<str> fails { ns.core.error.CliError } { .Some("9.0.5") }
+}
+
+test "shared_add_platform skips package manager install when runtime package is already installed or hoisted" {
+    let pm_calls = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move pm_calls)
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        RecordingPackageManager(pm_calls),
+    } {
+        // Hoisted @nativescript/android in monorepo root with framework template
+        std.sys.Fs.make_dir_all("/mono/node_modules/@nativescript/android/framework")?
+        std.sys.write_text("/mono/node_modules/@nativescript/android/package.json", "{\"name\":\"@nativescript/android\",\"version\":\"9.0.5\"}")?
+        std.sys.write_text("/mono/node_modules/@nativescript/android/framework/settings.gradle", "// __PACKAGE__")?
+        std.sys.Fs.make_dir_all("/mono/apps/demo")?
+
+        let cfg = ns.core.config.NativeScriptConfig { id: "org.demo.app" }
+        let plat_dir = ns.platforms.driver.shared_add_platform(
+            "/mono/apps/demo",
+            "android",
+            "@nativescript/android",
+            .None,
+            .None,
+            cfg,
+        )?
+        assert ns.fs.is_file(ns.fs.join_path(plat_dir, "settings.gradle"))
+        let count_after_existing = pm_calls.with_mutex { list => list.len() }
+        assert count_after_existing == 0
+
+        // Explicit version DOES invoke PackageManager.add_packages
+        let _ = ns.platforms.driver.shared_add_platform(
+            "/mono/apps/demo",
+            "android",
+            "@nativescript/android",
+            .Some("9.0.6"),
+            .None,
+            cfg,
+        )?
+        let calls_after_ver = pm_calls.with_mutex { list => list.clone() }
+        assert calls_after_ver == ["@nativescript/android@9.0.6"]
+    }
+}

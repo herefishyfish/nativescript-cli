@@ -12,8 +12,31 @@ pub fn resolve_platform_dir(
     ns.fs.resolve_contained_descendant(build_root, safe_plat)?
 }
 
+priv fn find_installed_runtime_pkg_dir(
+    project_dir: str,
+    runtime_pkg: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let cur = std.path.normalize_in(std.path.host_flavor(), project_dir)
+    let depth: u64 = 0
+    while depth < 16 {
+        let cand = ns.fs.join_path3(cur, "node_modules", runtime_pkg)
+        if ns.fs.is_file(ns.fs.join_path(cand, "package.json")) {
+            return .Some(cand)
+        }
+        match ns.fs.parent_dir(cur) {
+            .Some(parent) if parent != cur && !parent.is_empty() => {
+                cur = parent
+                depth += 1
+            }
+            _ => break
+        }
+    }
+    .None
+}
+
 /// Shared platform installation lifecycle across Android, Apple (iOS/visionOS/tvOS), and Custom platforms.
-/// Installs the runtime package, creates the contained platform directory, and copies `framework/` if present.
+/// Reuses an already-installed (or hoisted) runtime package unless an explicit version or frameworkPath
+/// is requested, creates the contained platform directory, and copies `framework/` if present.
 pub fn shared_add_platform(
     project_dir: str,
     platform_dir_name: str,
@@ -25,26 +48,39 @@ pub fn shared_add_platform(
     std.sys.Fs,
     ns.core.ports.PackageManager,
 } fails { ns.core.error.CliError } {
-    let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), .None)?
-    let pkg_spec = match framework_path {
-        .Some(fp) if !fp.trim().is_empty() => fp.trim()
-        _ => match version {
-            .Some(v) if !v.trim().is_empty() => "$runtime_pkg@${v.trim()}"
-            _ => runtime_pkg.clone()
-        }
+    let explicit_fp: Option<str> = match framework_path {
+        .Some(fp) if !fp.trim().is_empty() => .Some(fp.trim())
+        _ => .None
+    }
+    let explicit_ver: Option<str> = match version {
+        .Some(v) if !v.trim().is_empty() => .Some(v.trim())
+        _ => .None
     }
 
-    ns.core.ports.PackageManager.add_packages(
-        project_dir,
-        pm,
-        [pkg_spec],
-        ns.core.ports.InstallOptions { save_dev: true },
-    )?
+    let existing_dir = find_installed_runtime_pkg_dir(project_dir, runtime_pkg)
+    if explicit_fp.is_some() || explicit_ver.is_some() || existing_dir.is_none() {
+        let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), .None)?
+        let pkg_spec = match explicit_fp {
+            .Some(fp) => fp
+            .None => match explicit_ver {
+                .Some(v) => "$runtime_pkg@$v"
+                .None => runtime_pkg.clone()
+            }
+        }
+        ns.core.ports.PackageManager.add_packages(
+            project_dir,
+            pm,
+            [pkg_spec],
+            ns.core.ports.InstallOptions { save_dev: true },
+        )?
+    }
 
     let platform_dir = resolve_platform_dir(project_dir, cfg.build_path, platform_dir_name)?
     ns.fs.ensure_dir(platform_dir)?
 
-    let framework_src = ns.fs.join_path3(project_dir, "node_modules/$runtime_pkg", "framework")
+    let resolved_pkg_dir = find_installed_runtime_pkg_dir(project_dir, runtime_pkg)
+        ?? ns.fs.join_path3(project_dir, "node_modules", runtime_pkg)
+    let framework_src = ns.fs.join_path(resolved_pkg_dir, "framework")
     if ns.fs.is_dir(framework_src) {
         let _ = ns.fs.copy_dir_recursive(framework_src, platform_dir)?
     }
