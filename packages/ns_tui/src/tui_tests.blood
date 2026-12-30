@@ -187,7 +187,7 @@ test "tui renders all 6 views with rail and drawer at 120x36 and 80x24" {
 
     // 1. Overview (Rail + Header + Quick Actions + Cards + Output Drawer + Status Bar)
     let _ = app_lg.draw { v => ns.tui.views.render_root(state, mut v) }
-    assert app_lg.contains("██▙  ██")
+    assert app_lg.contains(ns.core.model.BRAND_LOGO_L2)
     assert app_lg.contains("WORKSPACE")
     assert app_lg.contains("demo-app")
     assert app_lg.contains("org.nativescript.demo")

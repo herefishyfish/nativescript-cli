@@ -286,7 +286,7 @@ priv fn render_sidebar_rail(
         height: .Fill,
         background: pal.rail_bg,
     }) { v =>
-        // Brand block: seamless 4x7 Unicode block-art NativeScript "N" + metadata
+        // Brand block: shared 4x9 Unicode curly-brace NativeScript `{N}` + metadata
         v.row(tui.Box {
             width: .Fill,
             background: pal.rail_bg,
@@ -294,14 +294,14 @@ priv fn render_sidebar_rail(
             gap: 2,
         }) { v =>
             v.col(tui.Box { background: pal.rail_bg }) { v =>
-                v.text("██▙  ██", tui.TextOptions { foreground: pal.accent, background: pal.rail_bg })
-                v.text("██▜▙ ██", tui.TextOptions { foreground: pal.accent, background: pal.rail_bg })
-                v.text("██ ▜▙██", tui.TextOptions { foreground: pal.accent, background: pal.rail_bg })
-                v.text("██  ▜██", tui.TextOptions { foreground: pal.accent, background: pal.rail_bg })
+                v.text(ns.core.model.BRAND_LOGO_L1, tui.TextOptions { foreground: pal.accent, background: pal.rail_bg })
+                v.text(ns.core.model.BRAND_LOGO_L2, tui.TextOptions { foreground: pal.accent, background: pal.rail_bg })
+                v.text(ns.core.model.BRAND_LOGO_L3, tui.TextOptions { foreground: pal.accent, background: pal.rail_bg })
+                v.text(ns.core.model.BRAND_LOGO_L4, tui.TextOptions { foreground: pal.accent, background: pal.rail_bg })
             }
             v.col(tui.Box { background: pal.rail_bg, padding: tui.Insets { top: 1 } }) { v =>
                 v.text("ns", tui.TextOptions { foreground: pal.title, background: pal.rail_bg, bold: true })
-                v.text(ns.core.model.CLI_VERSION, tui.TextOptions { foreground: pal.muted, background: pal.rail_bg })
+                v.text(ns.core.model.COMPAT_CLI_VERSION, tui.TextOptions { foreground: pal.muted, background: pal.rail_bg })
                 v.text("blood", tui.TextOptions { foreground: pal.faint, background: pal.rail_bg })
             }
         }

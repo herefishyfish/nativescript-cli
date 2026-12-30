@@ -440,16 +440,14 @@ priv fn find_help_spec(reg: ns.core.command.CommandRegistry, query: str) -> Opti
 }
 
 priv fn push_help_header(mut b: std.bytes.Bytes, subtitle: str, use_color: bool) {
-    let n1 = ns.cli.output.bold_white(" ▄███    ██▄ ", use_color)
-    let n2 = ns.cli.output.bold_white(" ███▀█▄  ███ ", use_color)
-    let n3 = ns.cli.output.bold_white("████ ▀█▄ ████", use_color)
-    let n4 = ns.cli.output.bold_white(" ███  ▀█▄███ ", use_color)
-    let n5 = ns.cli.output.bold_white(" ▀██    ███▀ ", use_color)
-    b.push_str("$n1\n")
-    b.push_str("$n2   ${ns.cli.output.bold_white("NativeScript CLI", use_color)}  ${ns.cli.output.zinc(ns.core.model.CLI_VERSION, use_color)}\n")
-    b.push_str("$n3   ${ns.cli.output.zinc(subtitle, use_color)}\n")
+    let n1 = ns.cli.output.bold_white(ns.core.model.BRAND_LOGO_L1, use_color)
+    let n2 = ns.cli.output.bold_white(ns.core.model.BRAND_LOGO_L2, use_color)
+    let n3 = ns.cli.output.bold_white(ns.core.model.BRAND_LOGO_L3, use_color)
+    let n4 = ns.cli.output.bold_white(ns.core.model.BRAND_LOGO_L4, use_color)
+    b.push_str("$n1   ${ns.cli.output.bold_white("NativeScript CLI", use_color)}  ${ns.cli.output.zinc(ns.core.model.CLI_VERSION, use_color)}\n")
+    b.push_str("$n2   ${ns.cli.output.zinc(subtitle, use_color)}\n")
+    b.push_str("$n3\n")
     b.push_str("$n4   ${ns.cli.output.zinc("Usage:", use_color)} ${ns.cli.output.bold_white("ns <command> [options]", use_color)}\n")
-    b.push_str("$n5\n")
     b.push_str("${ns.cli.output.divider(use_color)}\n")
 }
 

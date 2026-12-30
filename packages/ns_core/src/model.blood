@@ -3,6 +3,12 @@ namespace ns.core.model
 pub const CLI_VERSION: str = "9.2.2-blood"
 pub const COMPAT_CLI_VERSION: str = "9.2.2"
 
+/// Shared 4x9 Unicode block-art NativeScript curly-brace `{N}` brand mark.
+pub const BRAND_LOGO_L1: str = " ▟█▙  █▙ "
+pub const BRAND_LOGO_L2: str = "▗██▜▙ ██▖"
+pub const BRAND_LOGO_L3: str = "▝██ ▜▙██▘"
+pub const BRAND_LOGO_L4: str = " ▜█  ▜█▛ "
+
 /// Open-closed platform identifier: built-in targets plus extensible custom platforms (e.g. "windows").
 @derive(Eq, Hash, Show, std.Json)
 pub enum PlatformKind {
