@@ -630,3 +630,231 @@ test "scaffold_hardening_cmd_metachars_unique_pack_dir_static_id_and_native_cont
         assert created.is_empty()
     }
 }
+
+priv struct SdkFallbackProcState {
+    pub programs_called: Vec<str> = []
+}
+
+priv layer SdkFallbackProcMock(
+    state: std.sync.Shared<std.sync.Mutex<SdkFallbackProcState>>,
+): ns.core.ports.ProcessRunner {
+    fn run(_spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "", stderr: "" }
+    }
+
+    fn run_status(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.programs_called.push(spec.program.clone()) }
+        let norm = ns.fs.normalize_slashes(spec.program)
+        if norm == "javac" || norm == "adb" || norm == "emulator" {
+            // Simulate missing from PATH so SDK/JAVA_HOME paths must be used
+            return ns.core.ports.ProcessOutput { exit_code: 1, stdout: "", stderr: "not found" }
+        }
+        if norm.ends_with("/bin/javac") || norm.ends_with("/bin/javac.exe") {
+            return ns.core.ports.ProcessOutput { exit_code: 0, stdout: "javac 21.0.6", stderr: "" }
+        }
+        if norm.ends_with("/platform-tools/adb") || norm.ends_with("/platform-tools/adb.exe") {
+            return ns.core.ports.ProcessOutput {
+                exit_code: 0,
+                stdout: "Android Debug Bridge version 1.0.41\nVersion 35.0.2",
+                stderr: "",
+            }
+        }
+        if norm.ends_with("/emulator/emulator") || norm.ends_with("/emulator/emulator.exe") {
+            return ns.core.ports.ProcessOutput {
+                exit_code: 0,
+                stdout: "INFO | Storing crashdata\nAndroid emulator version 35.1.4.0 (build_id 12345)",
+                stderr: "",
+            }
+        }
+        match spec.program {
+            "node" => ns.core.ports.ProcessOutput { exit_code: 0, stdout: "v22.12.0", stderr: "" }
+            "npm" => ns.core.ports.ProcessOutput { exit_code: 0, stdout: "10.9.0", stderr: "" }
+            "blood" => ns.core.ports.ProcessOutput { exit_code: 0, stdout: "blood 0.0.23", stderr: "" }
+            _ => ns.core.ports.ProcessOutput { exit_code: 1, stdout: "", stderr: "" }
+        }
+    }
+
+    fn run_streaming(_spec: ns.core.ports.ProcessSpec) -> i32 fails { ns.core.error.CliError } { 0 }
+
+    fn which(_program: str) -> Option<str> { .None }
+}
+
+test "doctor_resolves_ci_android_sdk_defaults_sdk_adb_emulator_and_java_home_javac" {
+    // 1. OS default SDK fallbacks (Windows LOCALAPPDATA, macOS HOME, Linux HOME) & CI env vars
+    let win_env = std.sys.EnvMap.empty()
+        .set("LocalAppData", "/winlocal")?
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move win_env),
+    } {
+        std.sys.Fs.make_dir_all("/winlocal/Android/Sdk")?
+        let found = ns.platforms.doctor.resolve_android_sdk_root_for_os(.Windows)
+        assert found is .Some(p) && ns.fs.normalize_slashes(p) == "/winlocal/Android/Sdk"
+    }
+
+    let mac_env = std.sys.EnvMap.empty()
+        .set("HOME", "/Users/dev")?
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move mac_env),
+    } {
+        std.sys.Fs.make_dir_all("/Users/dev/Library/Android/sdk")?
+        let found = ns.platforms.doctor.resolve_android_sdk_root_for_os(.MacOs)
+        assert found is .Some(p) && ns.fs.normalize_slashes(p) == "/Users/dev/Library/Android/sdk"
+    }
+
+    let linux_env = std.sys.EnvMap.empty()
+        .set("HOME", "/home/dev")?
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move linux_env),
+    } {
+        std.sys.Fs.make_dir_all("/home/dev/Android/Sdk")?
+        let found = ns.platforms.doctor.resolve_android_sdk_root_for_os(.Linux)
+        assert found is .Some(p) && ns.fs.normalize_slashes(p) == "/home/dev/Android/Sdk"
+    }
+
+    // 2. Full doctor check with lowercase env vars, SDK-resolved adb/emulator, and JAVA_HOME/bin/javac fallback
+    let proc_state = std.sync.Shared.new_mutex(SdkFallbackProcState {})
+    defer std.sync.Shared.release_mutex(move proc_state)
+    let pm_state = std.sync.Shared.new_mutex(RecordedPkgs {})
+    defer std.sync.Shared.release_mutex(move pm_state)
+
+    let ci_env = std.sys.EnvMap.empty()
+        .set("android_sdk_root", "/ci-sdk")?
+        .set("java_home", "/ci-jdk")?
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Fixed(move ci_env),
+        std.sys.Clock.Fixed,
+        SdkFallbackProcMock(proc_state),
+        MockSettings("/prof-ci"),
+        RecordingPm(pm_state),
+        ns.platforms.doctor.DoctorService.Live,
+    } {
+        let exe_ext = if std.os.target() is .Windows { ".exe" } else { "" }
+        std.sys.Fs.make_dir_all("/ci-sdk/build-tools")?
+        std.sys.Fs.make_dir_all("/ci-sdk/platforms")?
+        std.sys.Fs.make_dir_all("/ci-sdk/platform-tools")?
+        std.sys.Fs.make_dir_all("/ci-sdk/emulator")?
+        std.sys.Fs.make_dir_all("/ci-jdk/bin")?
+        std.sys.write_text("/ci-sdk/platform-tools/adb$exe_ext", "bin")?
+        std.sys.write_text("/ci-sdk/emulator/emulator$exe_ext", "bin")?
+        std.sys.write_text("/ci-jdk/bin/javac$exe_ext", "bin")?
+
+        let rep = ns.core.ports.DoctorService.run_checks(.None, .Some(.Android), true)?
+        let found_java = false
+        let found_sdk = false
+        let found_adb = false
+        let found_emu = false
+        for c in rep.checks {
+            if c.id == "java" {
+                assert c.status is .Pass
+                assert c.detail.contains("javac 21.0.6")
+                found_java = true
+            } else if c.id == "android-sdk" {
+                assert c.status is .Pass
+                assert c.detail.contains("/ci-sdk")
+                found_sdk = true
+            } else if c.id == "adb" {
+                assert c.status is .Pass
+                assert c.detail.contains("Android Debug Bridge version 1.0.41")
+                found_adb = true
+            } else if c.id == "android-emulator" {
+                assert c.status is .Pass
+                assert c.detail.contains("Android emulator version 35.1.4.0")
+                found_emu = true
+            }
+        }
+        assert found_java && found_sdk && found_adb && found_emu
+    }
+}
+
+priv struct PackMockState {
+    pub pack_calls: u64 = 0
+    pub last_args: Vec<str> = []
+    pub tgz_bytes: Vec<u8> = []
+}
+
+priv layer NpmPackMock(
+    state: std.sync.Shared<std.sync.Mutex<PackMockState>>,
+): ns.core.ports.ProcessRunner needs { std.sys.Fs } {
+    fn run(_spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "", stderr: "" }
+    }
+
+    fn run_status(spec: ns.core.ports.ProcessSpec) -> ns.core.ports.ProcessOutput fails { ns.core.error.CliError } {
+        if spec.program == "npm" && spec.args.get_cloned(0) == .Some("pack") {
+            let bytes = state.with_mutex { mut s =>
+                s.pack_calls += 1u64
+                s.last_args = spec.args.clone()
+                s.tgz_bytes.clone()
+            }
+            if spec.cwd is .Some(dir) && !bytes.is_empty() {
+                let _ = (try ns.fs.write_bytes_atomic(ns.fs.join_path(dir, "template.tgz"), bytes)).ok()
+            }
+            return ns.core.ports.ProcessOutput { exit_code: 0, stdout: "template.tgz\n", stderr: "" }
+        }
+        ns.core.ports.ProcessOutput { exit_code: 0, stdout: "", stderr: "" }
+    }
+
+    fn run_streaming(_spec: ns.core.ports.ProcessSpec) -> i32 fails { ns.core.error.CliError } { 0 }
+    fn which(program: str) -> Option<str> { .Some(program.clone()) }
+}
+
+test "scaffold_ignore_scripts_still_fetches_npm_template_and_offline_fallback_includes_webpack_config" {
+    let cfg = ns.core.config.NativeScriptConfig {
+        id: "com.acme.demo",
+        app_path: "src",
+        app_resources_path: "App_Resources",
+    }
+    let sample_tgz = build_sample_template_tgz()?
+    let pack_state = std.sync.Shared.new_mutex(PackMockState { tgz_bytes: sample_tgz })
+    defer std.sync.Shared.release_mutex(move pack_state)
+    let pm_state = std.sync.Shared.new_mutex(RecordedPkgs {})
+    defer std.sync.Shared.release_mutex(move pm_state)
+
+    provide {
+        std.sys.Fs = std.sys.MemFs,
+        std.sys.Env.Empty,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        ns.core.progress.ProgressSink.Null,
+        StaticScaffoldConfig(cfg),
+        RecordingPm(pm_state),
+        NpmPackMock(pack_state),
+        ScaffoldService.Live,
+    } {
+        // 1. With ignore_scripts: true, npm pack MUST still run and extract the real npm template
+        let packed_dir = ns.core.ports.ScaffoldService.create_project(ns.core.ports.CreateProjectRequest {
+            name: "realpackapp",
+            target_dir: "/work",
+            template: "ts",
+            app_id: .Some("com.acme.realpack"),
+            ignore_scripts: true,
+            init_git: false,
+        })?
+        assert pack_state.with_mutex { mut s => s.pack_calls } == 1u64
+        assert pack_state.with_mutex { mut s => s.last_args.contains("--ignore-scripts") }
+        assert pm_state.with_mutex { mut s => s.last_ignore_scripts }
+        let pkg_text = std.sys.Fs.read_text("$packed_dir/package.json")?
+        assert pkg_text.contains("\"name\": \"realpackapp\"")
+        let ns_cfg = std.sys.Fs.read_text("$packed_dir/nativescript.config.ts")?
+        assert ns_cfg.contains("id: 'com.acme.realpack'")
+
+        // 2. When npm pack produces no tarball (offline fallback), scaffold writes a valid webpack.config.js
+        pack_state.with_mutex { mut s => s.tgz_bytes = [] }
+        let offline_dir = ns.core.ports.ScaffoldService.create_project(ns.core.ports.CreateProjectRequest {
+            name: "offlineapp",
+            target_dir: "/work",
+            template: "ts",
+            ignore_scripts: true,
+            init_git: false,
+        })?
+        assert std.sys.Fs.exists("$offline_dir/webpack.config.js")?
+        let wp_cfg = std.sys.Fs.read_text("$offline_dir/webpack.config.js")?
+        assert wp_cfg.contains("require('@nativescript/webpack')")
+        assert wp_cfg.contains("webpack.init(env)")
+        assert wp_cfg.contains("webpack.resolveConfig()")
+    }
+}

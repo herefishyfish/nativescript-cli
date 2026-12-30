@@ -239,6 +239,7 @@ priv struct TarballFetchSpec {
     pub base_dir: str
     pub tag: str
     pub stamp_ms: u64
+    pub ignore_scripts: bool = false
 }
 
 priv fn try_fetch_and_extract_npm_tarball(
@@ -258,9 +259,13 @@ priv fn try_fetch_and_extract_npm_tarball(
     if (try ns.fs.ensure_dir(tmp_dir)).is_err() {
         return false
     }
+    let pack_args: Vec<str> = ["pack", pkg.clone(), "--pack-destination", tmp_dir.clone()]
+    if spec.ignore_scripts {
+        pack_args.push("--ignore-scripts")
+    }
     let packed_res = try ns.core.ports.ProcessRunner.run_status(ns.core.ports.ProcessSpec {
         program: npm_exe,
-        args: ["pack", pkg.clone(), "--pack-destination", tmp_dir.clone()],
+        args: pack_args,
         cwd: .Some(tmp_dir.clone()),
         timeout_ms: .Some(60_000u64),
     })
@@ -328,6 +333,8 @@ priv fn write_framework_scaffold(
 
     let ns_cfg = "import { NativeScriptConfig } from '@nativescript/core';\n\nexport default {\n  id: '$escaped_app_id',\n  appPath: 'src',\n  appResourcesPath: 'App_Resources',\n  android: {\n    v8Flags: '--expose_gc',\n    markingMode: 'none',\n  },$vision_cfg\n} as NativeScriptConfig;\n"
     ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "nativescript.config.ts"), ns_cfg)?
+    let webpack_cfg = "const webpack = require('@nativescript/webpack');\n\nmodule.exports = (env) => {\n  webpack.init(env);\n\n  return webpack.resolveConfig();\n};\n"
+    ns.fs.write_text_atomic(ns.fs.join_path(project_dir, "webpack.config.js"), webpack_cfg)?
     ns.fs.write_text_atomic(
         ns.fs.join_path(project_dir, "src/app.css"),
         ".page {\n  background-color: #ffffff;\n}\n",

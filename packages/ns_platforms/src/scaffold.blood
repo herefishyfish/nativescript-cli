@@ -44,17 +44,14 @@ pub layer ScaffoldService.Live: ns.core.ports.ScaffoldService
             let _ = ns.platforms.archive.extract_tgz_strip_literal(raw_tgz.view_of(), project_dir, "package")?
             substitute_project_identity(project_dir, safe_name, app_id, true)?
         } else {
-            let fetched = if !req.ignore_scripts {
-                try_fetch_and_extract_npm_tarball(TarballFetchSpec {
-                    pkg_spec: template_pkg.clone(),
-                    dest_dir: project_dir.clone(),
-                    base_dir: base_dir.clone(),
-                    tag: safe_name.clone(),
-                    stamp_ms: start_ms,
-                })
-            } else {
-                false
-            }
+            let fetched = try_fetch_and_extract_npm_tarball(TarballFetchSpec {
+                pkg_spec: template_pkg.clone(),
+                dest_dir: project_dir.clone(),
+                base_dir: base_dir.clone(),
+                tag: safe_name.clone(),
+                stamp_ms: start_ms,
+                ignore_scripts: req.ignore_scripts,
+            })
             if fetched {
                 substitute_project_identity(project_dir, safe_name, app_id, true)?
             } else {

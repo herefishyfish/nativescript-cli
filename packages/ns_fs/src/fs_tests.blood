@@ -277,3 +277,47 @@ test "env_var_ci_and_non_empty_env_any_handle_mixed_case_and_priority" {
         assert normalize_slashes(cache).ends_with("AppData/Local/nativescript-cli/assets")
     }
 }
+
+test "join_path_normalizes_windows_multi_segment_children_and_preserves_memfs_posix_paths" {
+    // Windows real paths with multi-segment forward-slash children must not produce mixed slashes
+    let win_apk = join_path_for_target(
+        true,
+        "D:\\Code\\myapp\\platforms\\android",
+        "app/build/outputs/apk/debug/app-debug.apk",
+    )
+    assert win_apk == "D:\\Code\\myapp\\platforms\\android\\app\\build\\outputs\\apk\\debug\\app-debug.apk"
+    assert !win_apk.contains("/")
+
+    let win_fwd_base = join_path_for_target(true, "C:/Users/Dev/app", "platforms/android/build.gradle")
+    assert win_fwd_base == "C:\\Users\\Dev\\app\\platforms\\android\\build.gradle"
+    assert !win_fwd_base.contains("/")
+
+    let win_rel = join_path_for_target(true, "platforms/android", "app/build.gradle")
+    assert win_rel == "platforms\\android\\app\\build.gradle"
+    assert !win_rel.contains("/")
+
+    // POSIX virtual MemFs paths on Windows stay pure POSIX forward-slash paths
+    let memfs_apk = join_path_for_target(
+        true,
+        "/ws/myapp/platforms/android",
+        "app/build/outputs/apk/debug/app-debug.apk",
+    )
+    assert memfs_apk == "/ws/myapp/platforms/android/app/build/outputs/apk/debug/app-debug.apk"
+    assert !memfs_apk.contains("\\")
+
+    let memfs_bs = join_path_for_target(true, "/ws/myapp", "a\\b\\c.txt")
+    assert memfs_bs == "/ws/myapp/a/b/c.txt"
+    assert !memfs_bs.contains("\\")
+
+    // POSIX host target preserves POSIX joins
+    let posix_apk = join_path_for_target(
+        false,
+        "/home/dev/myapp/platforms/android",
+        "app/build/outputs/apk/debug/app-debug.apk",
+    )
+    assert posix_apk == "/home/dev/myapp/platforms/android/app/build/outputs/apk/debug/app-debug.apk"
+
+    // Empty edge cases
+    assert join_path_for_target(true, "", "src/app.ts") == "src/app.ts"
+    assert join_path_for_target(true, "D:\\Code\\app", "") == "D:\\Code\\app"
+}

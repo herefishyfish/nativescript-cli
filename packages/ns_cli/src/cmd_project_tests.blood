@@ -1,0 +1,220 @@
+namespace ns.cli.cmd_project_tests
+
+priv struct InstallTestState {
+    pub events: Vec<str> = []
+    pub fail_hooks: bool = false
+    pub fail_android_add: bool = false
+}
+
+priv layer InstallPlatformMock(
+    state: view std.sync.Shared<std.sync.Mutex<InstallTestState>>,
+): ns.core.ports.PlatformDriver needs { std.sys.Fs } {
+    fn list_platforms(_p: str) -> Vec<ns.core.ports.InstalledPlatformSummary> fails { ns.core.error.CliError } { [] }
+    fn add_platform(
+        project_dir: str,
+        platform: ns.core.model.PlatformKind,
+        version: Option<str>,
+        _fp: Option<str>,
+    ) fails { ns.core.error.CliError } {
+        let should_fail = state.with_mutex { mut s =>
+            let ver_s = version.clone() ?? "none"
+            s.events.push("add_platform:${platform.canonical_name()}:$ver_s")
+            s.fail_android_add && (platform is .Android)
+        }
+        if should_fail {
+            fail ns.core.error.io_err(project_dir, "simulated android add failure")
+        }
+        let _ = (try std.sys.Fs.make_dir_all("$project_dir/platforms/${platform.canonical_name()}")).ok()
+    }
+    fn remove_platform(_p: str, _pl: ns.core.model.PlatformKind) fails { ns.core.error.CliError } {}
+    fn update_platform(_p: str, _pl: ns.core.model.PlatformKind, _v: Option<str>, _fp: Option<str>) fails { ns.core.error.CliError } {}
+    fn clean_platform(_p: str, _pl: ns.core.model.PlatformKind, _fp: Option<str>) fails { ns.core.error.CliError } {}
+    fn prepare(req: ns.core.ports.PrepareRequest) -> str fails { ns.core.error.CliError } {
+        "${req.project_dir}/platforms/${req.platform.canonical_name()}"
+    }
+    fn build(req: ns.core.ports.BuildRequest) -> ns.core.ports.BuildResult fails { ns.core.error.CliError } {
+        ns.core.ports.BuildResult { platform: req.platform.clone(), artifact_path: "${req.project_dir}/app.apk", build_mode: .Debug }
+    }
+    fn open_ide(_p: str, _pl: ns.core.model.PlatformKind) fails { ns.core.error.CliError } {}
+    fn build_plugin_aar(_p: str, _g: Option<str>, _ga: Option<str>) -> str fails { ns.core.error.CliError } { "" }
+    fn generate_typings(_p: str, _pl: ns.core.model.PlatformKind, _f: ns.core.ports.TypingsFormat, _j: Vec<str>, _a: Vec<str>, _c: Option<str>, _fi: Option<str>) -> str fails { ns.core.error.CliError } { "" }
+    fn embed(_p: str, _pl: ns.core.model.PlatformKind, _h: str, _m: str) fails { ns.core.error.CliError } {}
+}
+
+priv layer InstallHooksMock(
+    state: view std.sync.Shared<std.sync.Mutex<InstallTestState>>,
+): ns.core.ports.HookRunner {
+    fn list_hooks(_p: str) -> Vec<ns.core.ports.DiscoveredHook> fails { ns.core.error.CliError } { [] }
+    fn run_hook(_p: str, _h: str, _a: str) fails { ns.core.error.CliError } {}
+    fn run_hook_with_result(_p: str, _h: str, _a: str) -> ns.core.ports.HookDirective fails { ns.core.error.CliError } {
+        ns.core.ports.HookDirective {}
+    }
+    fn install_plugin_hooks(_p: str) fails { ns.core.error.CliError } {
+        let should_fail = state.with_mutex { mut s =>
+            s.events.push("install_plugin_hooks")
+            s.fail_hooks
+        }
+        if should_fail {
+            fail ns.core.error.io_err("hooks", "simulated hook install failure")
+        }
+    }
+    fn lock_hooks(_p: str) -> u64 fails { ns.core.error.CliError } { 0u64 }
+    fn verify_hooks(_p: str) -> ns.core.ports.HookVerifyResult fails { ns.core.error.CliError } {
+        ns.core.ports.HookVerifyResult { ok: true, matched: 0u64 }
+    }
+}
+
+priv layer InstallPmMock(
+    state: view std.sync.Shared<std.sync.Mutex<InstallTestState>>,
+): ns.core.ports.PackageManager {
+    fn resolve_kind(
+        _project_dir: Option<str>,
+        cli_override: Option<ns.core.model.PackageManagerKind>,
+    ) -> ns.core.model.PackageManagerKind fails { ns.core.error.CliError } {
+        cli_override ?? .Npm
+    }
+    fn install_all(
+        _project_dir: str,
+        _pm: ns.core.model.PackageManagerKind,
+        _opts: ns.core.ports.InstallOptions,
+    ) fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("install_all") }
+    }
+    fn add_packages(
+        _project_dir: str,
+        _pm: ns.core.model.PackageManagerKind,
+        packages: Vec<str>,
+        _opts: ns.core.ports.InstallOptions,
+    ) fails { ns.core.error.CliError } {
+        let joined = std.text.join(packages, ",")
+        state.with_mutex { mut s => s.events.push("add_packages:$joined") }
+    }
+    fn remove_packages(_p: str, _pm: ns.core.model.PackageManagerKind, _pkgs: Vec<str>) fails { ns.core.error.CliError } {}
+    fn view_latest_version(_pm: ns.core.model.PackageManagerKind, _pkg: str) -> Option<str> fails { ns.core.error.CliError } { .None }
+}
+
+test "ns install installs plugin hooks and adds missing runtime platforms gracefully" {
+    let fake = std.sync.Shared.new_mutex(ns.cli.tests.make_test_fake())
+    defer ns.cli.tests.release_fake(move fake)
+    let st = std.sync.Shared.new_mutex(InstallTestState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Random.Live,
+        ns.core.progress.ProgressSink.Null,
+        ns.infra.process.ProcessRunnerFake(fake),
+        ns.infra.settings.SettingsStoreLive(.Some("/prof-inst")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        InstallPmMock(st),
+        InstallHooksMock(st),
+        ns.infra.extensions.ExtensionHostLive,
+        ns.infra.scanner.ProjectScannerLive,
+        ns.platforms.bundler.Bundler.Live,
+        InstallPlatformMock(st),
+        ns.platforms.devices.DeviceBridge.Live,
+        ns.platforms.doctor.DoctorService.Live,
+        ns.platforms.scaffold.ScaffoldService.Live,
+        ns.platforms.appstore.AppStoreService.Live,
+        ns.cli.dispatch.CommandExecutor.Live,
+    } {
+        std.sys.Fs.make_dir_all("/proj/src")?
+        std.sys.write_text(
+            "/proj/package.json",
+            "{\"name\":\"inst-app\",\"version\":\"1.0.0\",\"dependencies\":{\"@nativescript/core\":\"~9.0.0\"},\"devDependencies\":{\"@nativescript/android\":\"~9.0.0\",\"@nativescript/ios\":\"~9.0.0\"}}",
+        )?
+        std.sys.write_text("/proj/nativescript.config.ts", "export default { id: 'org.inst.app', appPath: 'src' };\n")?
+
+        let g = ns.core.model.GlobalOptions { project_path: .Some("/proj"), profile_dir: .Some("/prof-inst") }
+
+        // 1. Fresh `ns install`: installs deps, installs plugin hooks, adds missing android platform (and ios only on macOS)
+        let out1 = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "install",
+            args: [],
+            global: g.clone(),
+        })?
+        assert out1.exit_code == 0
+        assert out1.summary.contains("android")
+        assert ns.fs.is_dir("/proj/platforms/android")
+        let ev1 = st.with_mutex { mut s =>
+            let cp = s.events.clone()
+            s.events.clear()
+            cp
+        }
+        assert ev1[0] == "install_all"
+        assert ev1[1] == "install_plugin_hooks"
+        assert ev1.contains("add_platform:android:~9.0.0")
+        if std.os.target() is .MacOs {
+            assert ev1.contains("add_platform:ios:~9.0.0")
+        } else {
+            assert !ev1.contains("add_platform:ios:~9.0.0")
+        }
+
+        // 2. Second `ns install` when platforms/android already exists does NOT re-add android
+        let out2 = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "install",
+            args: [],
+            global: g.clone(),
+        })?
+        assert out2.exit_code == 0
+        let ev2 = st.with_mutex { mut s =>
+            let cp = s.events.clone()
+            s.events.clear()
+            cp
+        }
+        assert ev2[0] == "install_all"
+        assert ev2[1] == "install_plugin_hooks"
+        assert !ev2.contains("add_platform:android:~9.0.0")
+
+        // 3. Dry run skips hooks and platform addition
+        ns.fs.remove_tree_if_exists("/proj/platforms/android")?
+        let out_dry = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "install",
+            args: ["--dry-run"],
+            global: g.clone(),
+        })?
+        assert out_dry.exit_code == 0
+        let ev_dry = st.with_mutex { mut s =>
+            let cp = s.events.clone()
+            s.events.clear()
+            cp
+        }
+        assert ev_dry == ["install_all"]
+        assert !ns.fs.is_dir("/proj/platforms/android")
+
+        // 4. Graceful failure handling when hooks or add_platform fail (still exits 0 and reports warnings)
+        st.with_mutex { mut s =>
+            s.fail_hooks = true
+            s.fail_android_add = true
+        }
+        let out_warn = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "install",
+            args: [],
+            global: g.clone(),
+        })?
+        assert out_warn.exit_code == 0
+        let warn_json = out_warn.data_json ?? ""
+        assert warn_json.contains("simulated hook install failure")
+        assert warn_json.contains("simulated android add failure")
+
+        // 5. Explicit moduleName installs only that module
+        st.with_mutex { mut s =>
+            s.events.clear()
+            s.fail_hooks = false
+            s.fail_android_add = false
+        }
+        let out_mod = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "install",
+            args: ["@nativescript/camera"],
+            global: g,
+        })?
+        assert out_mod.exit_code == 0
+        let ev_mod = st.with_mutex { mut s => s.events.clone() }
+        assert ev_mod == ["add_packages:@nativescript/camera"]
+    }
+}

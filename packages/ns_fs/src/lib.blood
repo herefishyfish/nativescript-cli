@@ -4,14 +4,24 @@ namespace ns.fs
 // 1. Canonical Host-Flavor Path & Containment Helpers
 // =========================================================================
 
-pub fn join_path(base: str, child: str) -> str {
+priv fn join_path_for_target(is_windows: bool, base: str, child: str) -> str {
     if base.is_empty() {
         return child.clone()
     }
     if child.is_empty() {
         return base.clone()
     }
-    std.path.join_in(std.path.host_flavor(), base, child)
+    if is_windows {
+        if base.starts_with("/") {
+            return std.path.join_in(.Posix, base, child.replace("\\", "/"))
+        }
+        return std.path.join_in(.Windows, base.replace("/", "\\"), child.replace("/", "\\"))
+    }
+    std.path.join_in(.Posix, base, child)
+}
+
+pub fn join_path(base: str, child: str) -> str {
+    join_path_for_target(std.os.target() is .Windows, base, child)
 }
 
 pub fn join_path3(a: str, b: str, c: str) -> str {
