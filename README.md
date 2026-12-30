@@ -49,10 +49,10 @@ If you prefer installing through npm, `packaging/npm` provides `@nativescript/cl
 
 ## Quick start
 
-Use the PowerShell workspace scripts in `scripts/` to run checks, build `target/ns.exe`, and verify real NativeScript projects. The workspace includes `226` native Blood tests across `39` test modules (`56` pure VM tests in `ns_core`, `8` in `ns_fs`, `43` in `ns_infra`, `79` in `ns_platforms`, `23` in `ns_tui`, and `17` in `ns_cli`).
+Use the PowerShell workspace scripts in `scripts/` to run checks, build `target/ns.exe`, and verify real NativeScript projects. The workspace includes `229` native Blood tests across `40` test modules (`56` pure VM tests in `ns_core`, `8` in `ns_fs`, `43` in `ns_infra`, `79` in `ns_platforms`, `23` in `ns_tui`, and `20` in `ns_cli`).
 
 ```powershell
-# Run workspace check, lint (0 warnings), and all 226 native Blood tests
+# Run workspace check, lint (0 warnings), and all 229 native Blood tests
 .\scripts\test.ps1
 
 # Run all 56 pure VM tests in ns_core (zero host capabilities)

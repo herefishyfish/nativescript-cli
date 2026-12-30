@@ -1,0 +1,267 @@
+namespace ns.cli.cmd_workflow_tests
+
+priv struct WorkflowTestState {
+    pub events: Vec<str> = []
+    pub progress_lines: Vec<str> = []
+}
+
+priv layer CapturingProgress(
+    state: view std.sync.Shared<std.sync.Mutex<WorkflowTestState>>,
+): ns.core.progress.ProgressSink {
+    fn emit(ev: ns.core.progress.ProgressEvent) {
+        let line_opt = ns.cli.output.format_progress_human(ev, ns.cli.output.ProgressFormatOptions {})
+        if line_opt is .Some(line) {
+            state.with_mutex { mut s => s.progress_lines.push(line) }
+        }
+    }
+}
+
+priv layer RecordingBundlerWf(
+    state: view std.sync.Shared<std.sync.Mutex<WorkflowTestState>>,
+): ns.core.ports.Bundler {
+    fn detect_bundler(_p: str, _c: ns.core.config.NativeScriptConfig) -> ns.core.model.BundlerKind fails { ns.core.error.CliError } {
+        .Webpack
+    }
+    fn compile(req: ns.core.ports.BundleRequest) -> ns.core.ports.BundleResult fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("compile:${req.platform.canonical_name()}") }
+        ns.core.ports.BundleResult { bundler: .Webpack, output_dir: "${req.project_dir}/platforms/${req.platform.canonical_name()}" }
+    }
+    fn start_watch_session(_req: ns.core.ports.WatchSessionRequest) -> ns.core.ports.WatchSessionReport fails { ns.core.error.CliError } {
+        ns.core.ports.WatchSessionReport {}
+    }
+}
+
+priv layer RecordingPlatformWf(
+    state: view std.sync.Shared<std.sync.Mutex<WorkflowTestState>>,
+): ns.core.ports.PlatformDriver needs { std.sys.Fs } {
+    fn list_platforms(_p: str) -> Vec<ns.core.ports.InstalledPlatformSummary> fails { ns.core.error.CliError } { [] }
+    fn add_platform(project_dir: str, platform: ns.core.model.PlatformKind, _v: Option<str>, _fp: Option<str>) fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("add_platform:${platform.canonical_name()}") }
+        let _ = (try std.sys.Fs.make_dir_all("$project_dir/platforms/${platform.canonical_name()}")).ok()
+    }
+    fn remove_platform(_p: str, _pl: ns.core.model.PlatformKind) fails { ns.core.error.CliError } {}
+    fn update_platform(_p: str, _pl: ns.core.model.PlatformKind, _v: Option<str>, _fp: Option<str>) fails { ns.core.error.CliError } {}
+    fn clean_platform(_p: str, _pl: ns.core.model.PlatformKind, _fp: Option<str>) fails { ns.core.error.CliError } {}
+    fn prepare(req: ns.core.ports.PrepareRequest) -> str fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("prepare:${req.platform.canonical_name()}") }
+        "${req.project_dir}/platforms/${req.platform.canonical_name()}"
+    }
+    fn build(req: ns.core.ports.BuildRequest) -> ns.core.ports.BuildResult fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("build:${req.platform.canonical_name()}") }
+        ns.core.ports.BuildResult { platform: req.platform.clone(), artifact_path: "${req.project_dir}/app.apk", build_mode: .Debug }
+    }
+    fn open_ide(_p: str, _pl: ns.core.model.PlatformKind) fails { ns.core.error.CliError } {}
+    fn build_plugin_aar(_p: str, _g: Option<str>, _ga: Option<str>) -> str fails { ns.core.error.CliError } { "" }
+    fn generate_typings(_p: str, _pl: ns.core.model.PlatformKind, _f: ns.core.ports.TypingsFormat, _j: Vec<str>, _a: Vec<str>, _c: Option<str>, _fi: Option<str>) -> str fails { ns.core.error.CliError } { "" }
+    fn embed(_p: str, _pl: ns.core.model.PlatformKind, _h: str, _m: str) fails { ns.core.error.CliError } {}
+}
+
+priv layer RecordingHooksWf(
+    state: view std.sync.Shared<std.sync.Mutex<WorkflowTestState>>,
+): ns.core.ports.HookRunner {
+    fn list_hooks(_p: str) -> Vec<ns.core.ports.DiscoveredHook> fails { ns.core.error.CliError } { [] }
+    fn run_hook(_p: str, _h: str, _a: str) fails { ns.core.error.CliError } {}
+    fn run_hook_with_result(_p: str, _h: str, _a: str) -> ns.core.ports.HookDirective fails { ns.core.error.CliError } {
+        ns.core.ports.HookDirective {}
+    }
+    fn install_plugin_hooks(_p: str) fails { ns.core.error.CliError } {
+        state.with_mutex { mut s => s.events.push("install_plugin_hooks") }
+    }
+    fn lock_hooks(_p: str) -> u64 fails { ns.core.error.CliError } { 0u64 }
+    fn verify_hooks(_p: str) -> ns.core.ports.HookVerifyResult fails { ns.core.error.CliError } {
+        ns.core.ports.HookVerifyResult { ok: true, matched: 0u64 }
+    }
+}
+
+test "find_missing_dependencies detects missing packages and honors workspace hoisting" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/ws/node_modules/@nativescript/core")?
+        std.sys.write_text("/ws/node_modules/@nativescript/core/package.json", "{\"name\":\"@nativescript/core\"}")?
+        std.sys.Fs.make_dir_all("/ws/apps/mobile/node_modules/vue")?
+        std.sys.write_text("/ws/apps/mobile/node_modules/vue/package.json", "{\"name\":\"vue\"}")?
+        std.sys.write_text(
+            "/ws/apps/mobile/package.json",
+            "{\"name\":\"mobile\",\"dependencies\":{\"@nativescript/core\":\"^9.0.0\",\"vue\":\"^3.5.0\",\"missing-pkg\":\"^1.0.0\"},\"devDependencies\":{\"@nativescript/webpack\":\"^5.0.0\"}}",
+        )?
+
+        let missing = ns.cli.cmd_build_run.find_missing_dependencies("/ws/apps/mobile")
+        assert missing.len() == 2
+        assert missing.contains("missing-pkg")
+        assert missing.contains("@nativescript/webpack")
+        assert !missing.contains("@nativescript/core")
+        assert !missing.contains("vue")
+
+        std.sys.Fs.make_dir_all("/ws/apps/mobile/node_modules/missing-pkg")?
+        std.sys.Fs.make_dir_all("/ws/node_modules/@nativescript/webpack")?
+        assert ns.cli.cmd_build_run.find_missing_dependencies("/ws/apps/mobile").is_empty()
+    }
+}
+
+test "prepare and build auto-install missing deps and auto-add missing platform while respecting flags" {
+    let fake = std.sync.Shared.new_mutex(ns.cli.tests.make_test_fake())
+    defer ns.cli.tests.release_fake(move fake)
+    let wf = std.sync.Shared.new_mutex(WorkflowTestState {})
+    defer std.sync.Shared.release_mutex(move wf)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Random.Live,
+        CapturingProgress(wf),
+        ns.infra.process.ProcessRunnerFake(fake),
+        ns.infra.settings.SettingsStoreLive(.Some("/prof-wf")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+        RecordingHooksWf(wf),
+        ns.infra.extensions.ExtensionHostLive,
+        ns.infra.scanner.ProjectScannerLive,
+        RecordingBundlerWf(wf),
+        RecordingPlatformWf(wf),
+        ns.platforms.devices.DeviceBridge.Live,
+        ns.platforms.doctor.DoctorService.Live,
+        ns.platforms.scaffold.ScaffoldService.Live,
+        ns.platforms.appstore.AppStoreService.Live,
+        ns.cli.dispatch.CommandExecutor.Live,
+    } {
+        std.sys.Fs.make_dir_all("/fresh/app")?
+        std.sys.write_text(
+            "/fresh/package.json",
+            "{\"name\":\"fresh-app\",\"version\":\"1.0.0\",\"dependencies\":{\"@nativescript/core\":\"^9.2.0\"}}",
+        )?
+        std.sys.write_text("/fresh/nativescript.config.ts", "export default { id: 'org.fresh.app', appPath: 'app' };\n")?
+
+        let g = ns.core.model.GlobalOptions { project_path: .Some("/fresh"), profile_dir: .Some("/prof-wf") }
+
+        // 1. Fresh project (no node_modules, no platforms/android): auto-installs deps, installs plugin hooks, and auto-adds android BEFORE compile+prepare
+        let out1 = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "prepare",
+            args: ["android"],
+            global: g.clone(),
+        })?
+        assert out1.exit_code == 0
+        let npm_calls_1 = fake.with_mutex { mut s => s.calls.len() }
+        assert npm_calls_1 == 1
+        wf.with_mutex { mut s =>
+            assert s.events == ["install_plugin_hooks", "add_platform:android", "compile:android", "prepare:android"]
+            s.events.clear()
+        }
+
+        // 2. With --disable-npm-install and --skip-native, skips BOTH dep install and platform auto-add
+        let out2 = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "prepare",
+            args: ["ios", "--disable-npm-install", "--skip-native"],
+            global: g.clone(),
+        })?
+        assert out2.exit_code == 0
+        let npm_calls_2 = fake.with_mutex { mut s => s.calls.len() }
+        assert npm_calls_2 == 1
+        wf.with_mutex { mut s =>
+            assert s.events == ["compile:ios", "prepare:ios"]
+            s.events.clear()
+        }
+
+        // 3. Once dependencies and platforms/android exist, normal prepare triggers ZERO npm install and ZERO add_platform
+        std.sys.Fs.make_dir_all("/fresh/node_modules/@nativescript/core")?
+        std.sys.write_text("/fresh/node_modules/@nativescript/core/package.json", "{\"name\":\"@nativescript/core\"}")?
+        let out3 = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "prepare",
+            args: ["android"],
+            global: g.clone(),
+        })?
+        assert out3.exit_code == 0
+        let npm_calls_3 = fake.with_mutex { mut s => s.calls.len() }
+        assert npm_calls_3 == 1
+        wf.with_mutex { mut s =>
+            assert s.events == ["compile:android", "prepare:android"]
+            s.events.clear()
+        }
+
+        // 4. --force re-runs package manager install even when all dependencies are present
+        let out4 = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "prepare",
+            args: ["android", "--force"],
+            global: g,
+        })?
+        assert out4.exit_code == 0
+        let npm_calls_4 = fake.with_mutex { mut s => s.calls.len() }
+        assert npm_calls_4 == 2
+    }
+}
+
+test "clean emits live per-path progress for deleted and skipped targets" {
+    let fake = std.sync.Shared.new_mutex(ns.cli.tests.make_test_fake())
+    defer ns.cli.tests.release_fake(move fake)
+    let wf = std.sync.Shared.new_mutex(WorkflowTestState {})
+    defer std.sync.Shared.release_mutex(move wf)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Random.Live,
+        CapturingProgress(wf),
+        ns.infra.process.ProcessRunnerFake(fake),
+        ns.infra.settings.SettingsStoreLive(.Some("/prof-clean")),
+        ns.infra.config_loader.ConfigLoaderLive,
+        ns.infra.package_manager.PackageManagerLive,
+        RecordingHooksWf(wf),
+        ns.infra.extensions.ExtensionHostLive,
+        ns.infra.scanner.ProjectScannerLive,
+        RecordingBundlerWf(wf),
+        RecordingPlatformWf(wf),
+        ns.platforms.devices.DeviceBridge.Live,
+        ns.platforms.doctor.DoctorService.Live,
+        ns.platforms.scaffold.ScaffoldService.Live,
+        ns.platforms.appstore.AppStoreService.Live,
+        ns.cli.dispatch.CommandExecutor.Live,
+    } {
+        std.sys.Fs.make_dir_all("/cleanproj/platforms/android")?
+        std.sys.Fs.make_dir_all("/cleanproj/node_modules/pkg")?
+        std.sys.write_text("/cleanproj/package.json", "{\"name\":\"cleanproj\",\"version\":\"1.0.0\"}")?
+        std.sys.write_text("/cleanproj/nativescript.config.ts", "export default { id: 'org.clean.proj' };\n")?
+
+        let g = ns.core.model.GlobalOptions { project_path: .Some("/cleanproj"), profile_dir: .Some("/prof-clean") }
+
+        // Dry run keeps directories intact and emits live per-path progress
+        let dry = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "clean",
+            args: ["--dry-run"],
+            global: g.clone(),
+        })?
+        assert dry.exit_code == 0
+        assert dry.summary.contains("Dry run")
+        assert ns.fs.is_dir("/cleanproj/platforms")
+        assert (dry.data_json ?? "").contains("\"skipped\":[\"hooks\"]")
+        let dry_prog = wf.with_mutex { mut s =>
+            let joined = std.text.join(s.progress_lines, "\n")
+            s.progress_lines.clear()
+            joined
+        }
+        assert dry_prog.contains("(dry run) Skipping hooks (not found)")
+        assert dry_prog.contains("(dry run) Would clean directory platforms")
+        assert dry_prog.contains("(dry run) Would clean directory node_modules")
+
+        // Real clean deletes targets and streams live Cleaning + Cleaned lines
+        let real = ns.core.ports.CommandExecutor.execute(ns.core.ports.CommandRequest {
+            command_id: "clean",
+            args: [],
+            global: g,
+        })?
+        assert real.exit_code == 0
+        assert !ns.fs.path_exists("/cleanproj/platforms")
+        assert !ns.fs.path_exists("/cleanproj/node_modules")
+        let real_prog = wf.with_mutex { mut s => std.text.join(s.progress_lines, "\n") }
+        assert real_prog.contains("Skipping hooks (not found)")
+        assert real_prog.contains("Cleaning directory platforms...")
+        assert real_prog.contains("Cleaned directory platforms")
+        assert real_prog.contains("Cleaning directory node_modules...")
+        assert real_prog.contains("Cleaned directory node_modules")
+    }
+}

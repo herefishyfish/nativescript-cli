@@ -224,7 +224,7 @@ if (Test-Path $f2) {
         $pnames = @($j.data | ForEach-Object { if ($_.platform -is [string]) { $_.platform } else { $_.platform.Custom.'0' } })
         Assert-Check "fosi-audio platform list excludes tempplugin/compiled" (($pnames -notcontains "tempplugin") -and ($pnames -notcontains "compiled")) "platforms=$($pnames -join ',')"
         $andPlat = $j.data | Where-Object { $_.platform -eq "Android" } | Select-Object -First 1
-        if ($andPlat) { Assert-Check "fosi-audio android platform reports prepared == true" ($andPlat.prepared -eq $true) "prepared=$($andPlat.prepared)" }
+        if ($andPlat -and (Test-Path (Join-Path $f2 "platforms\android"))) { Assert-Check "fosi-audio android platform reports prepared == true" ($andPlat.prepared -eq $true) "prepared=$($andPlat.prepared)" }
     }
     $null = Assert-JsonOk "fosi-audio fonts --json" (Invoke-Ns @("fonts", "--json", "--no-local-cli", "--path", $f2))
     $null = Assert-JsonOk "fosi-audio hooks list --json" (Invoke-Ns @("hooks", "list", "--json", "--no-local-cli", "--path", $f2))

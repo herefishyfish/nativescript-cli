@@ -155,6 +155,123 @@ pub fn resolve_livesync_port(parsed: ns.core.model.ParsedArgs) -> u16 needs { st
     18181u16
 }
 
+priv fn resolve_pm_override(parsed: ns.core.model.ParsedArgs) -> Option<ns.core.model.PackageManagerKind> {
+    if parsed.flag_str("package-manager") is .Some(raw) {
+        return ns.core.model.PackageManagerKind.parse(raw)
+    }
+    .None
+}
+
+priv fn is_dep_installed(project_dir: str, pkg_name: str) -> bool needs { std.sys.Fs } {
+    let cur = project_dir.clone()
+    let depth: u64 = 0
+    while depth < 16 {
+        let pkg_dir = ns.fs.join_path3(cur, "node_modules", pkg_name)
+        if ns.fs.is_file(ns.fs.join_path(pkg_dir, "package.json")) || ns.fs.is_dir(pkg_dir) {
+            return true
+        }
+        match ns.fs.parent_dir(cur) {
+            .Some(next) if next != cur => {
+                cur = next
+                depth += 1
+            }
+            _ => break
+        }
+    }
+    false
+}
+
+priv fn collect_pkg_dep_names(pkg_val: std.json.Value, section: str, mut out: Vec<str>) {
+    if pkg_val.get_view(section) is .Some(sec_v) {
+        match sec_v.to_owned() {
+            .Object { keys, .. } => {
+                for i in 0..keys.len() {
+                    let k = std.buf.get(keys, i)
+                    if !k.is_empty() {
+                        out.push(k.clone())
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Checks `package.json` `dependencies` and `devDependencies` against `node_modules`
+/// (walking ancestor directories for hoisted workspaces) and returns any missing package names.
+pub fn find_missing_dependencies(project_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let pkg_path = ns.fs.join_path(project_dir, "package.json")
+    if !ns.fs.is_file(pkg_path) {
+        return []
+    }
+    let .Some(pkg_val) = (try ns.fs.read_json_value(pkg_path)).ok() else {
+        return []
+    }
+    let all_deps: Vec<str> = []
+    collect_pkg_dep_names(pkg_val, "dependencies", mut all_deps)
+    collect_pkg_dep_names(pkg_val, "devDependencies", mut all_deps)
+
+    let missing: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for dep in all_deps {
+        if seen.contains(dep) {
+            continue
+        }
+        let _ = seen.insert(dep.clone())
+        if !is_dep_installed(project_dir, dep) {
+            missing.push(dep.clone())
+        }
+    }
+    missing
+}
+
+priv fn ensure_project_dependencies(
+    project_dir: str,
+    parsed: ns.core.model.ParsedArgs,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    ns.core.progress.ProgressSink,
+    ns.core.ports.PackageManager,
+    ns.core.ports.HookRunner,
+} fails { ns.core.error.CliError } {
+    if parsed.flag_bool("disable-npm-install", false) {
+        return
+    }
+    let force = parsed.flag_bool("force", false)
+    let missing = find_missing_dependencies(project_dir)
+    if !force && missing.is_empty() {
+        return
+    }
+
+    let pm = ns.core.ports.PackageManager.resolve_kind(.Some(project_dir.clone()), resolve_pm_override(parsed))?
+    let start_ms = ns.fs.now_ms()
+    let detail = if !missing.is_empty() {
+        "Installing ${missing.len()} missing package(s) via ${pm.canonical_name()}"
+    } else {
+        "Installing dependencies (--force) via ${pm.canonical_name()}"
+    }
+    ns.core.progress.ProgressSink.emit(.StageStart { stage: "install-deps", detail })
+    if !missing.is_empty() && missing.len() <= 6 {
+        let joined = std.text.join(missing, ", ")
+        ns.core.progress.ProgressSink.emit(.LogLine {
+            source: "deps",
+            level: .Info,
+            text: "Missing packages: $joined",
+        })
+    }
+    let opts = ns.core.ports.InstallOptions {
+        ignore_scripts: parsed.flag_bool("ignore-scripts", false),
+    }
+    ns.core.ports.PackageManager.install_all(project_dir, pm, opts)?
+    ns.core.ports.HookRunner.install_plugin_hooks(project_dir)?
+    ns.core.progress.ProgressSink.emit(.StageDone {
+        stage: "install-deps",
+        elapsed_ms: ns.fs.now_ms() - start_ms,
+        ok: true,
+    })
+}
+
 /// Shared bundle + native prepare pipeline used by `prepare`, `build`, `deploy`, `run`, and `debug`.
 /// Reuses `existing_cfg` when already loaded so callers avoid redundant config loads.
 priv fn bundle_and_prepare(
@@ -165,13 +282,19 @@ priv fn bundle_and_prepare(
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
 ) -> (ns.core.config.NativeScriptConfig, ns.core.ports.BundleResult, str) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    ns.core.progress.ProgressSink,
     ns.core.ports.ConfigLoader,
+    ns.core.ports.PackageManager,
     ns.core.ports.Bundler,
     ns.core.ports.PlatformDriver,
     ns.core.ports.HookRunner,
 } fails { ns.core.error.CliError } {
     let wf = resolve_watch_flags(parsed)
     let skip_native = parsed.flag_bool("skip-native", false)
+
+    ensure_project_dependencies(project_dir, parsed)?
 
     let cfg = match existing_cfg {
         .Some(c) => c.clone()
@@ -228,6 +351,27 @@ priv fn bundle_and_prepare(
         )
     }
 
+    if !skip_native {
+        let plat_dir = ns.platforms.driver.resolve_platform_dir(
+            project_dir,
+            cfg.build_path,
+            platform.canonical_name(),
+        )?
+        if !ns.fs.is_dir(plat_dir) {
+            ns.core.progress.ProgressSink.emit(.LogLine {
+                source: "platform",
+                level: .Info,
+                text: "Platform '${platform.canonical_name()}' is not installed at $plat_dir; adding platform...",
+            })
+            ns.core.ports.PlatformDriver.add_platform(
+                project_dir,
+                platform,
+                .None,
+                parsed.flag_str("framework-path"),
+            )?
+        }
+    }
+
     let bundle_res = ns.core.ports.Bundler.compile(ns.core.ports.BundleRequest {
         project_dir: project_dir.clone(),
         platform: platform.clone(),
@@ -255,8 +399,12 @@ priv fn handle_prepare(
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
 ) -> ns.core.ports.CommandOutcome needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    ns.core.progress.ProgressSink,
     ns.core.ports.ProjectScanner,
     ns.core.ports.ConfigLoader,
+    ns.core.ports.PackageManager,
     ns.core.ports.Bundler,
     ns.core.ports.PlatformDriver,
     ns.core.ports.HookRunner,
@@ -286,8 +434,12 @@ priv fn handle_build(
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
 ) -> ns.core.ports.CommandOutcome needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    ns.core.progress.ProgressSink,
     ns.core.ports.ProjectScanner,
     ns.core.ports.ConfigLoader,
+    ns.core.ports.PackageManager,
     ns.core.ports.Bundler,
     ns.core.ports.PlatformDriver,
     ns.core.ports.HookRunner,
@@ -307,8 +459,12 @@ priv fn handle_deploy(
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
 ) -> ns.core.ports.CommandOutcome needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    ns.core.progress.ProgressSink,
     ns.core.ports.ProjectScanner,
     ns.core.ports.ConfigLoader,
+    ns.core.ports.PackageManager,
     ns.core.ports.Bundler,
     ns.core.ports.PlatformDriver,
     ns.core.ports.HookRunner,
@@ -344,8 +500,12 @@ priv fn run_single_platform(
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
 ) -> ns.core.ports.CommandOutcome needs {
+    std.sys.Fs,
     std.sys.Env,
+    std.sys.Clock,
+    ns.core.progress.ProgressSink,
     ns.core.ports.ConfigLoader,
+    ns.core.ports.PackageManager,
     ns.core.ports.Bundler,
     ns.core.ports.PlatformDriver,
     ns.core.ports.HookRunner,
@@ -428,9 +588,13 @@ priv fn handle_run(
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
 ) -> ns.core.ports.CommandOutcome needs {
+    std.sys.Fs,
     std.sys.Env,
+    std.sys.Clock,
+    ns.core.progress.ProgressSink,
     ns.core.ports.ProjectScanner,
     ns.core.ports.ConfigLoader,
+    ns.core.ports.PackageManager,
     ns.core.ports.Bundler,
     ns.core.ports.PlatformDriver,
     ns.core.ports.HookRunner,
@@ -477,8 +641,12 @@ priv fn handle_debug(
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
 ) -> ns.core.ports.CommandOutcome needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    ns.core.progress.ProgressSink,
     ns.core.ports.ProjectScanner,
     ns.core.ports.ConfigLoader,
+    ns.core.ports.PackageManager,
     ns.core.ports.Bundler,
     ns.core.ports.PlatformDriver,
     ns.core.ports.HookRunner,
@@ -762,8 +930,11 @@ pub fn dispatch(
 ) -> ns.core.ports.CommandOutcome needs {
     std.sys.Fs,
     std.sys.Env,
+    std.sys.Clock,
+    ns.core.progress.ProgressSink,
     ns.core.ports.ProjectScanner,
     ns.core.ports.ConfigLoader,
+    ns.core.ports.PackageManager,
     ns.core.ports.Bundler,
     ns.core.ports.PlatformDriver,
     ns.core.ports.HookRunner,

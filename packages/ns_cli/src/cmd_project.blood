@@ -46,11 +46,25 @@ priv fn handle_create(
     }
 }
 
+priv fn display_clean_target(project_dir: str, full_path: str) -> str {
+    let rel = ns.fs.normalize_slashes(std.path.relative_in(std.path.host_flavor(), project_dir, full_path))
+    if rel.is_empty() || rel == "." {
+        return ns.fs.normalize_slashes(full_path)
+    }
+    if rel.starts_with("./") {
+        let v: view str = rel[2..]
+        return v.to_owned()
+    }
+    rel
+}
+
 priv fn handle_clean(
     parsed: ns.core.model.ParsedArgs,
     global: ns.core.model.GlobalOptions,
 ) -> ns.core.ports.CommandOutcome needs {
     std.sys.Fs,
+    std.sys.Clock,
+    ns.core.progress.ProgressSink,
     ns.core.ports.ProjectScanner,
     ns.core.ports.ConfigLoader,
 } fails { ns.core.error.CliError } {
@@ -62,39 +76,86 @@ priv fn handle_clean(
         global.config_name,
     )?
     let targets = ns.core.ports.ProjectScanner.clean_targets(project_dir, cfg)?
+    let start_ms = ns.fs.now_ms()
+    let prefix = if dry_run { "(dry run) " } else { "" }
+    ns.core.progress.ProgressSink.emit(.StageStart {
+        stage: "clean",
+        detail: if dry_run { "Inspecting clean targets (dry run)" } else { "Cleaning project" },
+    })
+
     let existing: Vec<str> = []
+    let existing_rel: Vec<str> = []
     let removed: Vec<str> = []
+    let removed_rel: Vec<str> = []
+    let skipped: Vec<str> = []
+
     for t in targets {
-        if ns.fs.path_exists(t) {
-            existing.push(t.clone())
-            if !dry_run {
-                if ns.fs.is_dir(t) {
-                    ns.fs.remove_tree_if_exists(t)?
-                } else {
-                    ns.fs.remove_file_if_exists(t)?
-                }
-                removed.push(t.clone())
+        let rel = display_clean_target(project_dir, t)
+        if !ns.fs.path_exists(t) {
+            skipped.push(rel.clone())
+            ns.core.progress.ProgressSink.emit(.LogLine {
+                source: "clean",
+                level: .Info,
+                text: "${prefix}Skipping $rel (not found)",
+            })
+            continue
+        }
+
+        let kind = if ns.fs.is_dir(t) { "directory" } else { "file" }
+        existing.push(t.clone())
+        existing_rel.push(rel.clone())
+        if dry_run {
+            ns.core.progress.ProgressSink.emit(.LogLine {
+                source: "clean",
+                level: .Success,
+                text: "(dry run) Would clean $kind $rel",
+            })
+        } else {
+            ns.core.progress.ProgressSink.emit(.LogLine {
+                source: "clean",
+                level: .Info,
+                text: "Cleaning $kind $rel...",
+            })
+            let item_start = ns.fs.now_ms()
+            if ns.fs.is_dir(t) {
+                ns.fs.remove_tree_if_exists(t)?
+            } else {
+                ns.fs.remove_file_if_exists(t)?
             }
+            let item_ms = ns.fs.now_ms() - item_start
+            removed.push(t.clone())
+            removed_rel.push(rel.clone())
+            ns.core.progress.ProgressSink.emit(.LogLine {
+                source: "clean",
+                level: .Success,
+                text: "Cleaned $kind $rel (${item_ms}ms)",
+            })
         }
     }
 
+    ns.core.progress.ProgressSink.emit(.StageDone {
+        stage: "clean",
+        elapsed_ms: ns.fs.now_ms() - start_ms,
+        ok: true,
+    })
+
     let lines = std.bytes.Bytes.new()
     if dry_run {
-        lines.push_str("Dry run — clean targets (${existing.len()}):")
-        for p in existing {
+        lines.push_str("Dry run — clean targets (${existing_rel.len()}):")
+        for p in existing_rel {
             lines.push_str("\n  - $p")
         }
-    } else if removed.is_empty() {
+    } else if removed_rel.is_empty() {
         lines.push_str("Project is already clean (no matching build/cache paths found).")
     } else {
-        lines.push_str("Cleaned ${removed.len()} path(s):")
-        for p in removed {
+        lines.push_str("Project cleaned (${removed_rel.len()} path(s) removed):")
+        for p in removed_rel {
             lines.push_str("\n  - $p")
         }
     }
 
     let dry_s = if dry_run { "true" } else { "false" }
-    let data = "{\"projectDir\":${std.json.encode(project_dir)},\"dryRun\":$dry_s,\"targets\":${std.json.encode(existing)},\"removed\":${std.json.encode(removed)}}"
+    let data = "{\"projectDir\":${std.json.encode(project_dir)},\"dryRun\":$dry_s,\"targets\":${std.json.encode(existing)},\"removed\":${std.json.encode(removed)},\"skipped\":${std.json.encode(skipped)}}"
     ns.core.ports.CommandOutcome {
         exit_code: 0,
         summary: lines.to_str() ?? "",
@@ -556,6 +617,8 @@ pub fn dispatch(
     use_color: bool,
 ) -> ns.core.ports.CommandOutcome needs {
     std.sys.Fs,
+    std.sys.Clock,
+    ns.core.progress.ProgressSink,
     ns.core.ports.ProjectScanner,
     ns.core.ports.ConfigLoader,
     ns.core.ports.PackageManager,
