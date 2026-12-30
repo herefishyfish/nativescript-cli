@@ -266,10 +266,22 @@ pub fn prepare(
         .None => false
     }
 
+    let runtime_pkg = cfg.runtime_package(.Android)
+    let runtime_pkg_json = ns.fs.join_path3(req.project_dir, "node_modules/$runtime_pkg", "package.json")
+    let runtime_ver = ns.fs.read_package_version(runtime_pkg_json) ?? "9.0.0"
+
     let facts_plugins: Vec<ns.core.gradle_facts.GradleFactsPlugin> = []
     for p in android_plugins {
         let native_dir = ns.fs.join_path(p.package_dir, "platforms/android")
-        let (aar_name, aar_abs_opt) = stage_plugin_aar(p, android_dir, build_in_platforms)?
+        let (aar_name, aar_abs_opt) = if req.skip_native {
+            let nm = sanitize_aar_name(p.name)
+            let out_dir = if build_in_platforms { ns.fs.join_path3(android_dir, "plugins", nm) } else { native_dir.clone() }
+            let existing = ns.fs.join_path(out_dir, "$nm.aar")
+            let found_opt: Option<str> = if ns.fs.is_file(existing) { .Some(existing) } else { .None }
+            (nm, found_opt)
+        } else {
+            stage_plugin_aar_in_project(p, req.project_dir, android_dir, runtime_pkg_json, build_in_platforms)?
+        }
         let aar_rel = match aar_abs_opt {
             .Some(aar_abs) => ns.core.gradle_facts.normalize_facts_path(android_dir, aar_abs)
             .None => ""
@@ -284,10 +296,6 @@ pub fn prepare(
             options: p.plugin_variables.clone(),
         })
     }
-
-    let runtime_pkg = cfg.runtime_package(.Android)
-    let runtime_pkg_json = ns.fs.join_path3(req.project_dir, "node_modules/$runtime_pkg", "package.json")
-    let runtime_ver = ns.fs.read_package_version(runtime_pkg_json) ?? "9.0.0"
 
     let facts = ns.core.gradle_facts.GradleFacts {
         schema_version: ns.core.gradle_facts.GRADLE_FACTS_SCHEMA_VERSION,

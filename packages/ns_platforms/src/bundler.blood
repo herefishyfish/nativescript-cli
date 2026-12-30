@@ -165,7 +165,7 @@ pub fn detect_project_bundler(
 }
 
 priv fn resolve_local_bin(project_dir: str, bin_name: str) -> Option<str> needs { std.sys.Fs } {
-    let bin_dir = ns.fs.join_path(project_dir, "node_modules/.bin")
+    let bin_dir = ns.fs.join_path3(project_dir, "node_modules", ".bin")
     if std.os.target() is .Windows {
         let cmd_path = ns.fs.join_path(bin_dir, "$bin_name.cmd")
         if ns.fs.path_exists(cmd_path) {

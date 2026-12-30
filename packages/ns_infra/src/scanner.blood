@@ -372,11 +372,34 @@ priv fn inspect_plugin_package(pkg_name: str, pkg_dir: str) -> Option<ns.core.pl
     })
 }
 
+priv fn strip_win_verbatim(p: str) -> str {
+    if std.os.target() is .Windows && p.starts_with("\\\\?\\") {
+        let v: view str = p[4..]
+        return v.to_owned()
+    }
+    p.clone()
+}
+
 priv fn find_project_root_impl(
     start_dir: str,
     config_override: Option<str>,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    let cur = std.path.normalize_in(std.path.host_flavor(), start_dir.trim())
+    let raw = start_dir.trim()
+    if raw.is_empty() {
+        return .None
+    }
+    let resolved_start = if std.path.is_abs_in(std.path.host_flavor(), raw)
+        || raw.starts_with("/")
+        || raw.starts_with("\\")
+    {
+        raw
+    } else {
+        match (try std.sys.Fs.resolve(raw)).ok() {
+            .Some(abs) if !abs.is_empty() => strip_win_verbatim(abs)
+            _ => raw
+        }
+    }
+    let cur = std.path.normalize_in(std.path.host_flavor(), resolved_start)
     if cur.is_empty() {
         return .None
     }

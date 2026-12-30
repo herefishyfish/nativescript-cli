@@ -139,6 +139,31 @@ test "ProcessRunnerLive runs real streaming command and resolves which on MemFs"
         }
         let inherit_code = ns.core.ports.ProcessRunner.run_streaming(inherit_spec)?
         assert inherit_code == 0
+
+        if is_win {
+            let tmp = std.r#test.TempDir.with_prefix("ns-win-cmd-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let bin_dir = ns.fs.join_path3(tmp.path(), "node_modules", ".bin")
+            std.sys.Fs.make_dir_all(bin_dir)?
+            let bat = ns.fs.join_path(bin_dir, "probe.cmd")
+            std.sys.write_text(bat, "@echo off\r\necho probe-ok %*\r\n")?
+
+            let res_bs = try ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
+                program: bat.clone(),
+                args: ["--env", "android"],
+                cwd: .Some(tmp.path()),
+                stream_tag: .Some("probe"),
+            })
+            let mixed = "${tmp.path()}\\node_modules/.bin\\probe.cmd"
+            let res_mix = try ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
+                program: mixed,
+                args: ["--env", "android"],
+                cwd: .Some(tmp.path()),
+                stream_tag: .Some("probe"),
+            })
+            assert res_bs.is_ok()
+            assert res_mix.is_ok()
+        }
     }
 
     let saw_streamed = std.sync.Shared.with_mutex(shared_events, |mut st| {

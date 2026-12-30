@@ -66,19 +66,89 @@ priv fn build_merged_env(overrides: Map<str, str>) -> Vec<str> needs { std.sys.E
     out
 }
 
-priv fn build_raw_command(spec: ns.core.ports.ProcessSpec) -> std.sys.RawCommand needs { std.sys.Env } {
+priv fn normalize_host_program_path(raw: str) -> str {
+    if std.os.target() is .Windows && raw.contains("/") {
+        raw.replace("/", "\\")
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn is_windows_batch_file(prog: str) -> bool {
+    let trimmed = prog.trim()
+    while !trimmed.is_empty() && (trimmed.ends_with(".") || trimmed.ends_with(" ")) {
+        let v: view str = trimmed[0..(trimmed.len() - 1u64)]
+        trimmed = v.to_owned()
+    }
+    let low = std.text.ascii_lower_str(trimmed)
+    low.ends_with(".cmd") || low.ends_with(".bat")
+}
+
+priv fn resolve_host_exec(
+    program: str,
+    args: Vec<str>,
+    cwd: Option<str>,
+) -> (str, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    if !(std.os.target() is .Windows) {
+        return (program.clone(), args.clone())
+    }
+    let norm = normalize_host_program_path(program)
+    let batch_target: Option<str> = if is_windows_batch_file(norm) {
+        .Some(norm.clone())
+    } else if !norm.contains("\\") && !std.text.ascii_lower_str(norm).ends_with(".exe") {
+        match resolve_which(norm) {
+            .Some(found) if is_windows_batch_file(found) => .Some(normalize_host_program_path(found))
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    match batch_target {
+        .Some(batch) => {
+            let final_batch = if cwd.is_some()
+                && batch.contains("\\")
+                && !std.path.is_abs_in(std.path.host_flavor(), batch)
+            {
+                match (try std.sys.Fs.resolve(batch)).ok() {
+                    .Some(abs_raw) if !abs_raw.is_empty() => {
+                        let cleaned = if abs_raw.starts_with("\\\\?\\") {
+                            let v: view str = abs_raw[4..]
+                            v.to_owned()
+                        } else {
+                            abs_raw
+                        }
+                        let abs = normalize_host_program_path(cleaned)
+                        if ns.fs.is_file(abs) { abs } else { batch }
+                    }
+                    _ => batch
+                }
+            } else {
+                batch
+            }
+            let wrapped: Vec<str> = ["/d", "/c", final_batch]
+            for a in args {
+                wrapped.push(a.clone())
+            }
+            ("cmd.exe", wrapped)
+        }
+        .None => (norm, args.clone())
+    }
+}
+
+priv fn build_raw_command(spec: ns.core.ports.ProcessSpec) -> std.sys.RawCommand needs { std.sys.Env, std.sys.Fs } {
+    let (exec_prog, exec_args) = resolve_host_exec(spec.program, spec.args, spec.cwd)
     let argv: Vec<std.bytes.Bytes> = []
     let prog_b = std.bytes.Bytes.new()
-    prog_b.push_str(spec.program)
+    prog_b.push_str(exec_prog)
     argv.push(move prog_b)
-    for a in spec.args {
+    for a in exec_args {
         let ab = std.bytes.Bytes.new()
         ab.push_str(a)
         argv.push(move ab)
     }
     let raw = std.sys.RawCommand.new(move argv)
     if spec.cwd is .Some(dir) {
-        raw.in_dir(dir)
+        raw.in_dir(normalize_host_program_path(dir))
     }
     if !spec.env.is_empty() {
         let pairs = build_merged_env_pairs(spec.env)
@@ -109,13 +179,14 @@ priv fn ensure_zero_exit(
     res
 }
 
-priv fn build_command(spec: ns.core.ports.ProcessSpec) -> std.sys.Command needs { std.sys.Env } {
-    let cmd = std.sys.command(spec.program)
-    for a in spec.args {
+priv fn build_command(spec: ns.core.ports.ProcessSpec) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    let (exec_prog, exec_args) = resolve_host_exec(spec.program, spec.args, spec.cwd)
+    let cmd = std.sys.command(exec_prog)
+    for a in exec_args {
         std.sys.arg(mut cmd, a)
     }
     if spec.cwd is .Some(dir) {
-        cmd.cwd = dir.clone()
+        cmd.cwd = normalize_host_program_path(dir)
     }
     if spec.timeout_ms is .Some(ms) {
         cmd.timeout_ns = ms * 1_000_000u64
@@ -282,7 +353,7 @@ priv fn resolve_which(program: str) -> Option<str> needs { std.sys.Env, std.sys.
 
 priv fn run_live_status(
     spec: ns.core.ports.ProcessSpec,
-) -> ns.core.ports.ProcessOutput needs { std.sys.Process, std.sys.Env } fails { ns.core.error.CliError } {
+) -> ns.core.ports.ProcessOutput needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { ns.core.error.CliError } {
     if spec.inherit_stdio && spec.timeout_ms.is_none() {
         let raw = build_raw_command(spec)
         let exit = try {

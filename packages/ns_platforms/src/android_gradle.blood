@@ -5,6 +5,7 @@ priv struct AndroidDepEntry {
     pub name: str
     pub directory: str
     pub depth: u32 = 0
+    pub dependencies: Vec<str> = []
 }
 
 /// Extracts the `package` attribute from an `AndroidManifest.xml` document using `xml.Scanner`.
@@ -240,6 +241,7 @@ pub fn encode_dependencies_json(plugins: Vec<ns.core.plugins.PluginPackageInfo>,
             name: p.name.clone(),
             directory: ns.core.gradle_facts.normalize_facts_path(android_dir, p.package_dir),
             depth: 0u32,
+            dependencies: p.dependencies.clone(),
         })
     }
     let raw = std.json.encode(entries)
@@ -275,8 +277,190 @@ priv struct AarStageSpec {
     pub work_dir: str
     pub dest_dir: str
     pub build_stage: str
+    pub project_dir: Option<str> = .None
+    pub android_dir: Option<str> = .None
+    pub runtime_gradle_ver: str = "8.11.1"
+    pub runtime_agp_ver: str = "8.7.3"
     pub gradle_path: Option<str> = .None
     pub gradle_args: Option<str> = .None
+}
+
+priv fn read_runtime_gradle_versions(runtime_pkg_json: str) -> (str, str) needs { std.sys.Fs } {
+    let default_gradle = "8.11.1"
+    let default_agp = "8.7.3"
+    let .Some(val) = (try ns.fs.read_json_value(runtime_pkg_json)).ok() else {
+        return (default_gradle, default_agp)
+    }
+    let gver: Option<str> = .None
+    let agp: Option<str> = .None
+    if val.get_view("version_info") is .Some(vi) {
+        let vi_obj = vi.to_owned()
+        if vi_obj.get_view("gradle") is .Some(v) { gver = v.to_owned().as_str() }
+        if vi_obj.get_view("gradleAndroid") is .Some(v) { agp = v.to_owned().as_str() }
+    }
+    if val.get_view("gradle") is .Some(gr) {
+        let gr_obj = gr.to_owned()
+        if gver.is_none() {
+            if gr_obj.get_view("version") is .Some(v) { gver = v.to_owned().as_str() }
+        }
+        if agp.is_none() {
+            if gr_obj.get_view("android") is .Some(v) { agp = v.to_owned().as_str() }
+        }
+    }
+    (gver ?? default_gradle, agp ?? default_agp)
+}
+
+priv fn strip_manifest_package_attr(xml_text: str) -> str {
+    let .Some(pkg_idx) = (try xml_text.find("package=")).ok() else {
+        return xml_text.clone()
+    }
+    let q_pos = pkg_idx + 8
+    if q_pos >= xml_text.len() {
+        return xml_text.clone()
+    }
+    let q = xml_text.byte(q_pos)
+    if q != '"' && q != '\'' {
+        return xml_text.clone()
+    }
+    let i = q_pos + 1
+    while i < xml_text.len() && xml_text.byte(i) != q {
+        i += 1
+    }
+    if i >= xml_text.len() {
+        return xml_text.clone()
+    }
+    let cut_start = pkg_idx
+    if cut_start > 0 && xml_text.byte(cut_start - 1) == ' ' {
+        cut_start -= 1
+    }
+    let before_v: view str = xml_text[0..cut_start]
+    let after_v: view str = xml_text[(i + 1)..]
+    "${before_v.to_owned()}${after_v.to_owned()}"
+}
+
+priv fn extract_gradle_named_blocks(text: str, block_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let b_len = block_name.len()
+    let i: u64 = 0
+    while i + b_len < n {
+        let slice_v: view str = text[i..(i + b_len)]
+        if slice_v.to_owned() == block_name {
+            let prev_ok = i == 0 || text.byte(i - 1) == '\n' || text.byte(i - 1) == '\r' || text.byte(i - 1) == ' ' || text.byte(i - 1) == '\t'
+            if prev_ok {
+                let j = i + b_len
+                while j < n && (text.byte(j) == ' ' || text.byte(j) == '\t' || text.byte(j) == '\r' || text.byte(j) == '\n') {
+                    j += 1
+                }
+                if j < n && text.byte(j) == '{' {
+                    let depth: u64 = 1
+                    let k = j + 1
+                    while k < n && depth > 0 {
+                        let ch = text.byte(k)
+                        if ch == '{' { depth += 1 }
+                        else if ch == '}' { depth -= 1 }
+                        k += 1
+                    }
+                    if depth == 0 {
+                        let blk_v: view str = text[i..k]
+                        out.push(blk_v.to_owned())
+                        i = k
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn hydrate_plugin_gradle_template(
+    spec: AarStageSpec,
+    pkg_name: str,
+    aar_name: str,
+) needs { std.sys.Fs } fails { ns.core.error.CliError } {
+    let main_src = ns.fs.join_path(spec.build_stage, "src/main")
+    ns.fs.ensure_dir(main_src)?
+
+    for sub in ["java", "kotlin", "res", "assets", "jniLibs", "libs"] {
+        let src_sub = ns.fs.join_path(spec.work_dir, sub)
+        if ns.fs.is_dir(src_sub) {
+            let _ = ns.fs.copy_dir_recursive(src_sub, ns.fs.join_path(main_src, sub))?
+        }
+    }
+
+    let manifest_src = ns.fs.join_path(spec.work_dir, "AndroidManifest.xml")
+    let manifest_dst = ns.fs.join_path(main_src, "AndroidManifest.xml")
+    let ns_pkg = "org.nativescript.${aar_name.replace("-", "_")}"
+    if ns.fs.read_text_opt(manifest_src) is .Some(mtxt) {
+        if parse_manifest_package(mtxt) is .Some(parsed_pkg) && !parsed_pkg.trim().is_empty() {
+            ns_pkg = parsed_pkg.trim()
+        }
+        ns.fs.write_text_atomic(manifest_dst, strip_manifest_package_attr(mtxt))?
+    } else {
+        ns.fs.write_text_atomic(
+            manifest_dst,
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n</manifest>\n",
+        )?
+    }
+
+    let bg_path = ns.fs.join_path(spec.build_stage, "build.gradle")
+    if ns.fs.read_text_opt(bg_path) is .Some(bg) {
+        let updated = bg
+            .replace("{{pluginName}}", pkg_name)
+            .replace("{{pluginNamespace}}", ns_pkg)
+            .replace("{{runtimeAndroidPluginVersion}}", spec.runtime_agp_ver)
+        let inc_path = ns.fs.join_path(spec.work_dir, "include.gradle")
+        if ns.fs.read_text_opt(inc_path) is .Some(inc_txt) {
+            let extra = std.bytes.Bytes.new()
+            extra.push_str(updated)
+            for blk in extract_gradle_named_blocks(inc_txt, "repositories") {
+                extra.push_str("\n\n")
+                extra.push_str(blk)
+            }
+            for blk in extract_gradle_named_blocks(inc_txt, "dependencies") {
+                extra.push_str("\n\n")
+                extra.push_str(blk)
+            }
+            updated = extra.to_str() ?? updated
+        }
+        if updated != bg {
+            ns.fs.write_text_atomic(bg_path, updated)?
+        }
+    }
+
+    let sg_path = ns.fs.join_path(spec.build_stage, "settings.gradle")
+    if ns.fs.read_text_opt(sg_path) is .Some(sg) {
+        let substituted = sg.replace("{{pluginName}}", pkg_name)
+        let updated = if substituted.contains("rootProject.name") {
+            substituted
+        } else {
+            "rootProject.name = \"$aar_name\"\n$substituted"
+        }
+        if updated != sg {
+            ns.fs.write_text_atomic(sg_path, updated)?
+        }
+    }
+
+    let props_path = ns.fs.join_path(spec.build_stage, "gradle/wrapper/gradle-wrapper.properties")
+    if ns.fs.read_text_opt(props_path) is .Some(props) {
+        let updated = props.replace("{{runtimeGradleVersion}}", spec.runtime_gradle_ver)
+        if updated != props {
+            ns.fs.write_text_atomic(props_path, updated)?
+        }
+    }
+}
+
+priv fn find_built_plugin_aar(build_stage: str, aar_name: str) -> Option<str> needs { std.sys.Fs } {
+    let aar_dir = ns.fs.join_path(build_stage, "build/outputs/aar")
+    for cand_name in ["$aar_name-release.aar", "app-release.aar"] {
+        let cand = ns.fs.join_path(aar_dir, cand_name)
+        if ns.fs.is_file(cand) {
+            return .Some(cand)
+        }
+    }
+    find_prebuilt_aar_in_dir(aar_dir, "$aar_name-release")
 }
 
 priv fn run_plugin_aar_stage(
@@ -287,6 +471,11 @@ priv fn run_plugin_aar_stage(
 } fails { ns.core.error.CliError } {
     let _ = ns.fs.copy_dir_recursive(spec.gp_src, spec.build_stage)?
 
+    let pkg_name = ns.fs.read_package_name(ns.fs.join_path(spec.plugin_dir, "package.json"))
+        ?? ns.fs.file_basename(spec.plugin_dir)
+    let aar_name = sanitize_aar_name(pkg_name)
+    hydrate_plugin_gradle_template(spec, pkg_name, aar_name)?
+
     let gradle_exe = resolve_gradle_executable(spec.build_stage, spec.gradle_path)
     let args: Vec<str> = ["assembleRelease", "-PpluginDir=${spec.work_dir}"]
     if spec.gradle_args is .Some(extra) && !extra.trim().is_empty() {
@@ -294,11 +483,19 @@ priv fn run_plugin_aar_stage(
             args.push(tok.clone())
         }
     }
+    let env: Map<str, str> = Map.new()
+    if spec.project_dir is .Some(pd) && !pd.is_empty() {
+        env.insert("USER_PROJECT_ROOT", pd.clone())
+    }
+    if spec.android_dir is .Some(ad) && !ad.is_empty() {
+        env.insert("USER_PROJECT_PLATFORMS_ANDROID", ad.clone())
+    }
 
     let code = ns.core.ports.ProcessRunner.run_streaming(ns.core.ports.ProcessSpec {
         program: gradle_exe,
         args,
         cwd: .Some(spec.build_stage.clone()),
+        env,
         stream_tag: .Some("gradle-plugin"),
     })?
     if code != 0 {
@@ -309,15 +506,12 @@ priv fn run_plugin_aar_stage(
         )
     }
 
-    let pkg_name = ns.fs.read_package_name(ns.fs.join_path(spec.plugin_dir, "package.json"))
-        ?? ns.fs.file_basename(spec.plugin_dir)
-    let aar_name = sanitize_aar_name(pkg_name)
-    let built_aar = ns.fs.join_path(spec.build_stage, "build/outputs/aar/app-release.aar")
-    if !ns.fs.is_file(built_aar) {
-        fail ns.core.error.CliError.new(
+    let built_aar = match find_built_plugin_aar(spec.build_stage, aar_name) {
+        .Some(p) => p
+        .None => fail ns.core.error.CliError.new(
             .PluginError,
             "NS_PLUGIN_AAR_MISSING",
-            "Plugin AAR Gradle build completed without producing expected output: $built_aar",
+            "Plugin AAR Gradle build completed without producing expected output in ${ns.fs.join_path(spec.build_stage, "build/outputs/aar")}",
         )
     }
     let dest_aar = ns.fs.join_path(spec.dest_dir, "$aar_name.aar")
@@ -328,6 +522,26 @@ priv fn run_plugin_aar_stage(
 pub fn build_plugin_aar_into(
     plugin_dir: str,
     dest_dir_override: Option<str>,
+    gradle_path: Option<str>,
+    gradle_args: Option<str>,
+) -> str needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    ns.core.ports.ProcessRunner,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    build_plugin_aar_with_context(plugin_dir, dest_dir_override, .None, .None, "8.11.1", "8.7.3", gradle_path, gradle_args)?
+}
+
+priv fn build_plugin_aar_with_context(
+    plugin_dir: str,
+    dest_dir_override: Option<str>,
+    project_dir: Option<str>,
+    android_dir: Option<str>,
+    runtime_gradle_ver: str,
+    runtime_agp_ver: str,
     gradle_path: Option<str>,
     gradle_args: Option<str>,
 ) -> str needs {
@@ -362,6 +576,10 @@ pub fn build_plugin_aar_into(
         work_dir,
         dest_dir,
         build_stage: build_stage.clone(),
+        project_dir: project_dir.clone(),
+        android_dir: android_dir.clone(),
+        runtime_gradle_ver: runtime_gradle_ver.clone(),
+        runtime_agp_ver: runtime_agp_ver.clone(),
         gradle_path: gradle_path.clone(),
         gradle_args: gradle_args.clone(),
     })
@@ -379,11 +597,28 @@ pub fn build_plugin_aar_into(
     }
 }
 
-/// Resolves or builds a real existing plugin `.aar`. Never fabricates a nonexistent `.aar` path:
-/// returns `(aar_name, .Some(real_aar_path))` when an `.aar` file exists on disk, or `(aar_name, .None)`.
 pub fn stage_plugin_aar(
     plugin: ns.core.plugins.PluginPackageInfo,
     android_dir: str,
+    build_in_platforms: bool,
+) -> (str, Option<str>) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    ns.core.ports.ProcessRunner,
+    ns.core.progress.ProgressSink,
+} fails { ns.core.error.CliError } {
+    stage_plugin_aar_in_project(plugin, "", android_dir, "", build_in_platforms)?
+}
+
+/// Resolves or builds a real existing plugin `.aar`. Never fabricates a nonexistent `.aar` path:
+/// returns `(aar_name, .Some(real_aar_path))` when an `.aar` file exists on disk, or `(aar_name, .None)`.
+pub fn stage_plugin_aar_in_project(
+    plugin: ns.core.plugins.PluginPackageInfo,
+    project_dir: str,
+    android_dir: str,
+    runtime_pkg_json: str,
     build_in_platforms: bool,
 ) -> (str, Option<str>) needs {
     std.sys.Fs,
@@ -423,8 +658,24 @@ pub fn stage_plugin_aar(
             .None => false
         } || ns.fs.embedded_asset_exists(ns.fs.ASSET_GRADLE_PLUGIN_DIR)
         if has_gradle_plugin {
+            let (gradle_ver, agp_ver) = if runtime_pkg_json.is_empty() {
+                ("8.11.1", "8.7.3")
+            } else {
+                read_runtime_gradle_versions(runtime_pkg_json)
+            }
             let target_override: Option<str> = if build_in_platforms { .Some(out_dir) } else { .None }
-            match try build_plugin_aar_into(plugin.package_dir, target_override, .None, .None) {
+            let proj_opt: Option<str> = if project_dir.is_empty() { .None } else { .Some(project_dir.clone()) }
+            let and_opt: Option<str> = if android_dir.is_empty() { .None } else { .Some(android_dir.clone()) }
+            match try build_plugin_aar_with_context(
+                plugin.package_dir,
+                target_override,
+                proj_opt,
+                and_opt,
+                gradle_ver,
+                agp_ver,
+                .None,
+                .None,
+            ) {
                 .Ok(built) => {
                     if ns.fs.is_file(built) {
                         return (aar_name, .Some(built.clone()))
